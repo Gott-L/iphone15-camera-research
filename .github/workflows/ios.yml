@@ -45,6 +45,8 @@ jobs:
           mkdir -p work/Package/Payload
           ditto work/Device/Build/Products/Release-iphoneos/PaletteCamera.app work/Package/Payload/PaletteCamera.app
           ditto -c -k --sequesterRsrc --keepParent work/Package/Payload work/PaletteCamera-unsigned.ipa
+      - name: Verify device IPA runtime dependency paths
+        run: python3 scripts/validate_ipa.py work/PaletteCamera-unsigned.ipa
       - uses: actions/upload-artifact@v4
         if: always()
         with:
