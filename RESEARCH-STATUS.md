@@ -1,3 +1,3 @@
-# iPhone 15 camera research
+# Research status
 
-Experimental project. No device installation or photo writes have been performed. Native rendering, live Photographic Styles preview, ISP algorithm equivalence and target-device behavior remain unverified. Raw photos, firmware and pairing records are not stored in this repository.
+Source and project structure prepared. Swift has not yet been compiled. Cloud build workflow and binary profile resources are pending review; no successful IPA is claimed. Public upstream profile resources include derived auxiliary maps and style metadata. No user photos, acquired reference HEICs, firmware, pairing records, credentials or signing keys are included. Device USB/lockdown connection is not established yet. Live Photographic Styles preview and iPhone 16 ISP equivalence remain unverified.
