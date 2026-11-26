@@ -12,6 +12,13 @@ struct CameraHomeView: View {
     @State private var showLibrary = false
     @State private var pendingRecord: CaptureRecord?
     @State private var showExposure = false
+    @State private var showControls = false
+    @State private var showZoom = false
+    @State private var timerSeconds = 0
+    @State private var countdown: Int?
+    @State private var countdownTask: Task<Void, Never>?
+    @State private var movies: [MovieRecord] = []
+    @AppStorage("camera.grid") private var showGrid = false
 
     private var layoutPreview: Bool {
 #if targetEnvironment(simulator)
@@ -35,15 +42,31 @@ struct CameraHomeView: View {
                 .allowsHitTesting(false)
                 VStack(spacing: 18) {
                     header
+                    if camera.isRecording {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(recordingTime(at: context.date))
+                                .font(.system(.title2, design: .monospaced).weight(.semibold))
+                                .padding(.horizontal, 14).padding(.vertical, 5)
+                                .background(.red, in: Capsule())
+                        }
+                        if !camera.recordsAudio { Text("无声录像").font(.caption).foregroundStyle(.white) }
+                    }
+                    if camera.focusLocked { Text("自动曝光 / 自动对焦锁定").font(.caption).foregroundStyle(.yellow) }
                     Spacer(minLength: 20)
+                    if showControls { controlsPanel }
                     if showExposure {
                         exposureControl
                             .padding(12)
                             .background(.black.opacity(0.55), in: Capsule())
                     }
+                    if showZoom {
+                        Slider(value: Binding(get: { camera.zoomFactor }, set: camera.setZoom),
+                               in: (camera.currentLens == .front ? 1 : 0.5)...10)
+                            .tint(.yellow).accessibilityLabel("连续变焦")
+                    }
                     lensPicker
+                    modePicker
                     shutterRow
-                    Text("照片").font(.caption.weight(.semibold)).foregroundStyle(.yellow)
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -56,12 +79,14 @@ struct CameraHomeView: View {
             camera.onCapture = { [weak camera, weak model] data in
                 guard let model else { return }
                 let source = "相机 · \(camera?.resolutionSummary ?? "实际尺寸见诊断")"
-                Task { await model.ingest(data, source: source) }
+                Task { await model.ingest(data, source: source, openEditor: false) }
             }
+            camera.onMovie = { _ in refreshMovies() }
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, !layoutPreview {
                 camera.start()
             }
             await model.reloadRecords()
+            refreshMovies()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, model.editor == nil,
@@ -73,6 +98,13 @@ struct CameraHomeView: View {
             if id != nil { camera.stop() }
         }
         .onChange(of: exposure) { _, value in camera.setExposure(value) }
+        .onChange(of: camera.mode) { _, _ in cancelCountdown() }
+        .onChange(of: showLibrary) { _, showing in
+            if showing { camera.stop() }
+            else if pendingRecord == nil, model.editor == nil { camera.start() }
+        }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { cancelCountdown() } }
+        .onDisappear { cancelCountdown() }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
@@ -117,42 +149,83 @@ struct CameraHomeView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 16) {
-            Menu {
-                Button { showFileImporter = true } label: {
-                    Label("导入原始文件", systemImage: "doc.badge.plus")
+        HStack {
+            if camera.mode == .photo {
+                Menu {
+                    ForEach(FlashChoice.allCases) { choice in
+                        Button(choice.label) { camera.setFlash(choice) }
+                    }
+                } label: {
+                    Image(systemName: camera.flash == .off ? "bolt.slash.fill" : "bolt.fill")
+                        .foregroundStyle(camera.flash == .off ? .white : .yellow)
+                        .frame(width: 44, height: 44).background(.black.opacity(0.3), in: Circle())
                 }
-                Text("全屏预览会裁切显示；原片保留相机输出比例。")
-                Text("拍摄先存入 App，编辑页可另存到系统照片。")
-            } label: {
-                Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+                .disabled(!camera.flashAvailable || camera.isCapturing)
+                .accessibilityLabel("闪光灯：\(camera.flash.label)")
+            } else {
+                Button { camera.setTorch(!camera.torchOn) } label: {
+                    Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash.fill")
+                        .foregroundStyle(camera.torchOn ? .yellow : .white)
+                        .frame(width: 44, height: 44).background(.black.opacity(0.3), in: Circle())
+                }
+                .disabled(!camera.torchAvailable)
+                .accessibilityLabel("视频补光灯")
             }
-            .accessibilityLabel("更多选项")
             Spacer()
-            VStack(spacing: 3) {
-                Text("PALETTE").font(.system(size: 15, weight: .semibold, design: .rounded)).tracking(3)
-                Text("全屏取景").font(.caption2).foregroundStyle(.white.opacity(0.7))
+            Button { withAnimation { showControls.toggle() } } label: {
+                Image(systemName: showControls ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(width: 32, height: 32).background(.black.opacity(0.35), in: Circle())
             }
+            .accessibilityLabel("拍摄控制")
             Spacer()
-            Button { withAnimation { showExposure.toggle() } } label: {
-                Image(systemName: "plusminus.circle")
-                    .font(.title3).frame(width: 44, height: 44)
+            if camera.mode == .video {
+                HStack(spacing: 10) {
+                    Menu(camera.videoResolution.label) {
+                        ForEach(VideoResolution.allCases) { value in
+                            Button(value.label) { camera.setVideo(resolution: value, fps: camera.videoFPS) }
+                        }
+                    }
+                    Menu(String(camera.videoFPS)) {
+                        ForEach(camera.supportedVideoFPS, id: \.self) { fps in
+                            Button(String(fps)) { camera.setVideo(resolution: camera.videoResolution, fps: fps) }
+                        }
+                    }
+                }
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .disabled(camera.isRecording || camera.isPreparingRecording)
+            } else {
+                Menu {
+                    Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
+                    PhotosPicker(selection: $pickerItem, matching: .all(of: [.images, .not(.livePhotos)]), preferredItemEncoding: .current) {
+                        Label("导入照片", systemImage: "photo")
+                    }
+                    Text("全屏预览会裁切显示，原片保留相机输出比例。")
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                        .background(.black.opacity(0.3), in: Circle())
+                }
+                .accessibilityLabel("更多")
             }
-            .accessibilityLabel("曝光补偿")
-            .tint(showExposure ? .yellow : .white)
-            .disabled(model.isBusy)
         }
+        .font(.system(size: 18))
         .foregroundStyle(.white)
+        .tint(.white)
     }
 
     private var viewfinder: some View {
         ZStack {
-            CameraPreview(session: camera.session, onFocus: camera.focus)
+            CameraPreview(session: camera.session, onFocus: camera.focus,
+                          onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor)
+            if showGrid {
+                CameraGrid().stroke(.white.opacity(0.45), lineWidth: 0.5).allowsHitTesting(false)
+            }
+            if let countdown { Text(String(countdown)).font(.system(size: 92, weight: .light)).foregroundStyle(.white) }
             if !camera.isRunning {
                 VStack(spacing: 10) {
                     Image(systemName: "camera").font(.largeTitle)
                     Text(camera.authorizationGranted ? "正在准备相机" : "允许相机访问后开始拍摄")
-                    Text("也可使用左下角的照片按钮导入").font(.caption).foregroundStyle(.secondary)
+                    Text("也可从右上角导入照片").font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(layoutPreview ? Color(white: 0.16) : .black.opacity(0.75))
@@ -163,21 +236,57 @@ struct CameraHomeView: View {
     }
 
     private var lensPicker: some View {
-        HStack(spacing: 12) {
-            ForEach(CameraLens.allCases) { lens in
+        HStack(spacing: 10) {
+            ForEach(camera.currentLens == .front ? [.front] : [CameraLens.ultraWide, .wide, .telephoto2x]) { lens in
                 Button { camera.setLens(lens) } label: {
-                    Text(lens.label)
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minWidth: 42)
-                        .padding(.vertical, 8)
-                        .background(camera.currentLens == lens ? Color.accentColor.opacity(0.2) : .white.opacity(0.07),
-                                    in: Capsule())
+                    Text(lens == camera.currentLens ? String(format: "%g×", camera.zoomFactor) : (lens == .front ? "1×" : lens.label))
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 43, height: 43)
+                        .background(.black.opacity(0.4), in: Circle())
                 }
-                .tint(camera.currentLens == lens ? .accentColor : .white)
+                .tint(camera.currentLens == lens ? .yellow : .white)
+                .onLongPressGesture { withAnimation { showZoom.toggle() } }
             }
         }
-        .disabled(camera.isCapturing || model.isBusy)
+        .disabled(camera.isCapturing || model.isBusy || camera.isRecording || camera.isPreparingRecording || countdown != nil)
         .accessibilityHint("2倍为主摄裁切变焦，不是独立长焦镜头")
+    }
+
+    private var controlsPanel: some View {
+        HStack(spacing: 22) {
+            Button { withAnimation { showExposure.toggle() } } label: { Image(systemName: "plusminus.circle") }
+                .accessibilityLabel("曝光补偿")
+            Menu {
+                ForEach([0, 3, 5, 10], id: \.self) { value in
+                    Button(value == 0 ? "关闭定时器" : "\(value) 秒") { timerSeconds = value }
+                }
+            } label: {
+                Label(timerSeconds == 0 ? "" : "\(timerSeconds)s", systemImage: "timer")
+            }
+            .disabled(camera.mode != .photo)
+            Button { showGrid.toggle() } label: { Image(systemName: "grid") }
+                .tint(showGrid ? .yellow : .white).accessibilityLabel("网格")
+            Button { if let latest = model.records.first { Task { await model.open(latest) } } } label: {
+                Image(systemName: "square.3.layers.3d")
+            }
+            .disabled(model.records.isEmpty || camera.isRecording)
+            .accessibilityLabel("编辑最近照片的风格")
+        }
+        .font(.title3).foregroundStyle(.white)
+        .padding(16).background(.black.opacity(0.65), in: Capsule())
+    }
+
+    private var modePicker: some View {
+        HStack(spacing: 30) {
+            ForEach(CaptureMode.allCases) { mode in
+                Button { camera.setMode(mode) } label: {
+                    Text(mode.label).font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(camera.mode == mode ? .yellow : .white)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .disabled(camera.isRecording || camera.isPreparingRecording || camera.isCapturing || countdown != nil)
     }
 
     private var exposureControl: some View {
@@ -193,43 +302,56 @@ struct CameraHomeView: View {
 
     private var shutterRow: some View {
         HStack {
-            PhotosPicker(selection: $pickerItem,
-                         matching: .all(of: [.images, .not(.livePhotos)]),
-                         preferredItemEncoding: .current) {
-                Image(systemName: "photo.on.rectangle")
-                    .font(.title2).frame(width: 52, height: 52)
-                    .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
-            }
-            .accessibilityLabel("导入照片")
-            .disabled(model.isBusy || camera.isCapturing)
-            Spacer()
-            Button { camera.capture() } label: {
-                Circle().fill(.white)
-                    .frame(width: 66, height: 66)
-                    .padding(5)
-                    .overlay(Circle().stroke(.white, lineWidth: 2))
-                    .overlay { if camera.isCapturing { ProgressView().tint(.black) } }
-            }
-            .disabled(!camera.isRunning || camera.isCapturing || model.isBusy)
-            .accessibilityLabel("拍摄照片")
-            Spacer()
             Button { showLibrary = true } label: {
                 ZStack {
-                    Image(systemName: "square.stack").font(.title2)
-                    if model.isBusy { ProgressView().tint(.white) }
+                    if let image = model.thumbnail { Image(uiImage: image).resizable().scaledToFill() }
+                    else { Image(systemName: "photo").font(.title2) }
+                    if model.isBusy { ProgressView() }
                 }
-                .frame(width: 52, height: 52)
-                .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
+                .frame(width: 48, height: 48).background(.black.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
             }
-            .accessibilityLabel("App 内原片")
-            .disabled(model.isBusy)
+            .accessibilityLabel("照片与视频")
+            .disabled(model.isBusy || camera.isCapturing || camera.isRecording)
+            Spacer()
+            Button { shutterPressed() } label: {
+                ZStack {
+                    Circle().stroke(.white, lineWidth: 3).frame(width: 78, height: 78)
+                    if camera.isRecording {
+                        RoundedRectangle(cornerRadius: 6).fill(.red).frame(width: 32, height: 32)
+                    } else {
+                        Circle().fill(camera.mode == .photo ? .white : .red).frame(width: 65, height: 65)
+                    }
+                    if camera.isCapturing || camera.isPreparingRecording { ProgressView().tint(.gray) }
+                }
+            }
+            .disabled(!camera.isRunning || camera.isCapturing || model.isBusy || camera.isPreparingRecording)
+            .accessibilityLabel(camera.mode == .photo ? "拍摄照片" : (camera.isRecording ? "停止录像" : "开始录像"))
+            Spacer()
+            Button { camera.setLens(camera.currentLens == .front ? .wide : .front) } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 23, weight: .medium)).frame(width: 48, height: 48)
+                    .background(.black.opacity(0.4), in: Circle())
+            }
+            .accessibilityLabel("切换前后摄像头")
+            .disabled(camera.isCapturing || camera.isRecording || camera.isPreparingRecording || countdown != nil)
         }
         .tint(.white)
+        .padding(.bottom, 20)
     }
 
     private var library: some View {
         NavigationStack {
             List {
+                if !movies.isEmpty {
+                    Section("视频") {
+                        ForEach(movies) { record in
+                            NavigationLink { MovieDetailView(record: record) } label: {
+                                Label(record.date.formatted(date: .abbreviated, time: .shortened), systemImage: "play.rectangle")
+                            }
+                        }
+                    }
+                }
                 if model.records.isEmpty {
                     Text("还没有本地原片。拍摄或导入后会出现在这里。")
                         .foregroundStyle(.secondary)
@@ -247,9 +369,49 @@ struct CameraHomeView: View {
                     }
                 }
             }
-            .navigationTitle("App 内原片")
+            .navigationTitle("照片与视频")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showLibrary = false } } }
-            .task { await model.reloadRecords() }
+            .task { await model.reloadRecords(); refreshMovies() }
+        }
+    }
+
+    private func shutterPressed() {
+        if camera.mode == .video { camera.toggleRecording(); return }
+        if countdown != nil { cancelCountdown(); return }
+        guard timerSeconds > 0 else { camera.capture(); return }
+        let seconds = timerSeconds
+        countdownTask = Task { @MainActor in
+            for value in stride(from: seconds, through: 1, by: -1) {
+                countdown = value
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            countdown = nil
+            camera.capture()
+        }
+    }
+
+    private func cancelCountdown() { countdownTask?.cancel(); countdownTask = nil; countdown = nil }
+
+    private func recordingTime(at date: Date) -> String {
+        let elapsed = max(0, Int(date.timeIntervalSince(camera.recordingStarted ?? date)))
+        return String(format: "%02d:%02d:%02d", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
+    }
+
+    private func refreshMovies() {
+        Task {
+            do { movies = try await Task.detached(priority: .utility) { try MovieLibrary.records() }.value }
+            catch { model.message = error.localizedDescription }
+        }
+    }
+}
+
+private struct CameraGrid: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            for fraction in [CGFloat(1) / 3, CGFloat(2) / 3] {
+                path.move(to: CGPoint(x: rect.width * fraction, y: 0)); path.addLine(to: CGPoint(x: rect.width * fraction, y: rect.height))
+                path.move(to: CGPoint(x: 0, y: rect.height * fraction)); path.addLine(to: CGPoint(x: rect.width, y: rect.height * fraction))
+            }
         }
     }
 }

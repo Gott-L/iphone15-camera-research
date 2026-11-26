@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ImageIO
 import Photos
 import UniformTypeIdentifiers
@@ -140,6 +141,28 @@ actor PhotoStore {
 
     func directoryURL(for record: CaptureRecord) -> URL {
         baseDirectory.appendingPathComponent(record.id.uuidString, isDirectory: true)
+    }
+
+    /// Preserve the exact generated container for repeatable local research.
+    func saveStyleExperiment(data: Data, original: Data, record: CaptureRecord,
+                             allowSDR: Bool, seconds: Double, warnings: [String]) throws {
+        let captureDirectory = try checkedDirectory(for: record)
+        let directory = captureDirectory.appendingPathComponent("Experiments", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: directory.appendingPathComponent("apple-styles.heic"), options: .atomic)
+        let hash: (Data) -> String = { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+        let report: [String: Any] = [
+            "createdAt": ISO8601DateFormatter().string(from: Date()),
+            "originalSHA256": hash(original), "outputSHA256": hash(data),
+            "originalBytes": original.count, "outputBytes": data.count,
+            "allowSDR": allowSDR, "conversionSeconds": seconds,
+            "warnings": warnings, "operatingSystem": ProcessInfo.processInfo.operatingSystemVersionString,
+            "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            "scope": "Generated container before Photos import; does not prove Photos rendering equivalence"
+        ]
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: directory.appendingPathComponent("report.json"), options: .atomic)
     }
 
     /// Adds exactly the caller's chosen bytes as a new asset; never reads, replaces or deletes assets.

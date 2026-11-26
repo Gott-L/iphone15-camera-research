@@ -9,9 +9,10 @@
     <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleVersion</key><string>4</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSCameraUsageDescription</key><string>用于拍摄照片，并把原片保存在此 App 内。</string>
+    <key>NSMicrophoneUsageDescription</key><string>用于在录制视频时保存声音。</string>
     <key>NSPhotoLibraryAddUsageDescription</key><string>仅在你点击保存时，把所选原片或风格副本添加到系统照片。</string>
     <key>UIFileSharingEnabled</key><true/>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>

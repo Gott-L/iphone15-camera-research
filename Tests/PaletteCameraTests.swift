@@ -66,6 +66,31 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertFalse(StylePorter.version.isEmpty)
     }
 
+    func testStyleExperimentArchiveKeepsExactBytesAndOriginal() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = PhotoStore(baseDirectory: base)
+        let original = try fixture()
+        let record = try await store.create(original: original, recipe: JSONEncoder().encode(StyleRecipe()))
+        // An archive must preserve even a failed experimental container, without silently re-encoding it.
+        let output = Data([0x00, 0x01, 0x02, 0xff])
+        for _ in 0..<2 {
+            try await store.saveStyleExperiment(data: output, original: original, record: record,
+                allowSDR: false, seconds: 0.125, warnings: [])
+        }
+        let root = base.appendingPathComponent(record.id.uuidString).appendingPathComponent("Experiments")
+        let runs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertEqual(runs.count, 2, "Repeated experiments must append independent runs")
+        for run in runs {
+            XCTAssertEqual(try Data(contentsOf: run.appendingPathComponent("apple-styles.heic")), output)
+            let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: run.appendingPathComponent("report.json"))) as? [String: Any])
+            XCTAssertEqual(report["allowSDR"] as? Bool, false)
+            XCTAssertEqual(report["conversionSeconds"] as? Double, 0.125)
+        }
+        let unchanged = try await store.originalData(for: record)
+        XCTAssertEqual(unchanged, original)
+    }
+
     private func fixture(orientation: Int = 1) throws -> Data {
         let width = 32
         let height = 16

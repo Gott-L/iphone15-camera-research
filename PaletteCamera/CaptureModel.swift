@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import ImageIO
+import UIKit
 
 struct PhotoDocument: Identifiable {
     let record: CaptureRecord
@@ -19,15 +21,19 @@ final class CaptureModel: ObservableObject {
     @Published var records: [CaptureRecord] = []
     @Published var isBusy = false
     @Published var message: String?
+    @Published var thumbnail: UIImage?
 
-    func ingest(_ data: Data, source: String) async {
+    func ingest(_ data: Data, source: String, openEditor: Bool = true) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
         do {
             let recipe = StyleRecipe()
             let record = try await store.create(original: data, recipe: JSONEncoder().encode(recipe))
-            editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source)
+            if openEditor {
+                editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source)
+            }
+            thumbnail = await Task.detached(priority: .utility) { Self.makeThumbnail(data) }.value
             await reloadRecords()
         } catch {
             message = error.localizedDescription
@@ -61,7 +67,23 @@ final class CaptureModel: ObservableObject {
     }
 
     func reloadRecords() async {
-        do { records = try await store.records() }
+        do {
+            records = try await store.records()
+            if thumbnail == nil, let latest = records.first {
+                let data = try await store.originalData(for: latest)
+                thumbnail = await Task.detached(priority: .utility) { Self.makeThumbnail(data) }.value
+            }
+        }
         catch { message = error.localizedDescription }
+    }
+
+    nonisolated private static func makeThumbnail(_ data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 160
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

@@ -34,13 +34,30 @@ final class CameraService: NSObject, ObservableObject {
     @Published private(set) var authorizationGranted = false
     @Published private(set) var exposureBias: Double = 0
     @Published var errorMessage: String?
+    @Published private(set) var mode: CaptureMode = .photo
+    @Published private(set) var flash: FlashChoice = .off
+    @Published private(set) var flashAvailable = false
+    @Published private(set) var zoomFactor: Double = 1
+    @Published private(set) var focusLocked = false
+    @Published private(set) var isRecording = false
+    @Published private(set) var recordsAudio = false
+    @Published private(set) var videoResolution: VideoResolution = .hd
+    @Published private(set) var videoFPS = 30
+    @Published private(set) var recordingStarted: Date?
+    @Published private(set) var isPreparingRecording = false
+    @Published private(set) var torchOn = false
+    @Published private(set) var torchAvailable = false
+    @Published private(set) var supportedVideoFPS: [Int] = [24, 30, 60]
 
     /// Called on the main queue, once, only after the entire capture succeeds.
     /// Data is AVCapturePhoto's original file representation, without re-encoding.
     var onCapture: ((Data) -> Void)?
+    var onMovie: ((URL) -> Void)?
 
     private let sessionQueue = DispatchQueue(label: "PaletteCamera.capture", qos: .userInitiated)
     private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var audioInput: AVCaptureDeviceInput?
     private var videoInput: AVCaptureDeviceInput?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var isConfigured = false
@@ -48,6 +65,11 @@ final class CameraService: NSObject, ObservableObject {
     private var selectedLens: CameraLens = .wide
     private var requestedExposure: Float = 0
     private var captureState: CaptureState?
+    private var selectedMode: CaptureMode = .photo
+    private var selectedFlash: FlashChoice = .off
+    private var selectedVideoResolution: VideoResolution = .hd
+    private var selectedVideoFPS = 30
+    private var recordingRequested = false
 
     private struct CaptureState {
         let id: Int64
@@ -62,6 +84,7 @@ final class CameraService: NSObject, ObservableObject {
         case inputUnavailable
         case outputUnavailable
         case resolutionUnavailable
+        case videoFormatUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -69,6 +92,7 @@ final class CameraService: NSObject, ObservableObject {
             case .inputUnavailable: return "无法连接摄像头，请稍后重试。"
             case .outputUnavailable: return "无法配置照片输出。"
             case .resolutionUnavailable: return "当前摄像头没有适用的静态照片分辨率。"
+            case .videoFormatUnavailable: return "当前摄像头不支持所选视频分辨率与帧率组合。"
             }
         }
     }
@@ -85,6 +109,7 @@ final class CameraService: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.wantsToRun = false
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
             if self.session.isRunning { self.session.stopRunning() }
             self.publish { $0.isRunning = false }
         }
@@ -93,11 +118,15 @@ final class CameraService: NSObject, ObservableObject {
     func setLens(_ lens: CameraLens) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard self.captureState == nil else { return }
+            guard self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
             // Keep the selection if the user changes it before granting access.
             guard self.isConfigured else {
                 self.selectedLens = lens
-                self.publish { $0.currentLens = lens }
+                self.publish {
+                    $0.currentLens = lens
+                    $0.zoomFactor = lens == .ultraWide ? 0.5 : (lens == .telephoto2x ? 2 : 1)
+                    $0.focusLocked = false
+                }
                 return
             }
             do {
@@ -107,6 +136,166 @@ final class CameraService: NSObject, ObservableObject {
             } catch {
                 self.report(error.localizedDescription)
             }
+        }
+    }
+
+    func setMode(_ mode: CaptureMode) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
+            guard self.selectedMode != mode else { return }
+            let previous = self.selectedMode
+            self.selectedMode = mode
+            do {
+                if self.isConfigured { try self.reconfigureOutput() }
+                self.publish { $0.mode = mode; $0.focusLocked = false }
+            } catch {
+                self.selectedMode = previous
+                try? self.reconfigureOutput()
+                self.report(error.localizedDescription)
+            }
+        }
+    }
+
+    func setFlash(_ value: FlashChoice) {
+        sessionQueue.async { [weak self] in
+            self?.selectedFlash = value
+            self?.publish { $0.flash = value }
+        }
+    }
+
+    func setTorch(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device, device.hasTorch,
+                  device.isTorchModeSupported(enabled ? .on : .off) else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.torchMode = enabled ? .on : .off
+                self.publish { $0.torchOn = enabled }
+            } catch { self.report(error.localizedDescription) }
+        }
+    }
+
+    func setVideo(resolution: VideoResolution, fps: Int) {
+        guard [24, 30, 60].contains(fps) else { return }
+        sessionQueue.async { [weak self] in
+            guard let self, !self.movieOutput.isRecording, !self.recordingRequested else { return }
+            let previous = (self.selectedVideoResolution, self.selectedVideoFPS)
+            self.selectedVideoResolution = resolution
+            self.selectedVideoFPS = fps
+            do {
+                if self.selectedMode == .video, self.isConfigured { try self.reconfigureOutput() }
+                self.publish { $0.videoResolution = resolution; $0.videoFPS = fps }
+            } catch {
+                (self.selectedVideoResolution, self.selectedVideoFPS) = previous
+                try? self.reconfigureOutput()
+                self.report(error.localizedDescription)
+            }
+        }
+    }
+
+    func setZoom(_ value: Double) {
+        guard value.isFinite else { return }
+        sessionQueue.async { [weak self] in
+            guard let self, self.captureState == nil, !self.recordingRequested else { return }
+            let zoom = min(max(value, self.selectedLens == .front ? 1 : 0.5), 10)
+            do {
+                if !self.movieOutput.isRecording, self.selectedLens != .front {
+                    let lens: CameraLens = zoom < 1 ? .ultraWide : .wide
+                    if lens != self.selectedLens { try self.changeInput(to: lens); self.selectedLens = lens }
+                }
+                guard let device = self.videoInput?.device else { return }
+                try device.lockForConfiguration()
+                let base = self.selectedLens == .ultraWide ? 0.5 : 1.0
+                let actual = min(max(CGFloat(zoom / base), device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+                device.videoZoomFactor = actual
+                device.unlockForConfiguration()
+                let lens = self.selectedLens
+                self.publish { $0.zoomFactor = Double(actual) * base; $0.currentLens = lens }
+            } catch { self.report(error.localizedDescription) }
+        }
+    }
+
+    func lockFocus(at point: CGPoint) {
+        focus(at: point)
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                self.publish { $0.focusLocked = true }
+            } catch { self.report(error.localizedDescription) }
+        }
+    }
+
+    func toggleRecording() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.selectedMode == .video, self.isConfigured, self.session.isRunning else { return }
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording(); return }
+            guard !self.recordingRequested else { return }
+            self.recordingRequested = true
+            self.publish { $0.isPreparingRecording = true }
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    self?.sessionQueue.async { self?.beginMovie(withAudio: granted) }
+                }
+            } else {
+                self.beginMovie(withAudio: status == .authorized)
+            }
+        }
+    }
+
+    private func beginMovie(withAudio: Bool) {
+        guard recordingRequested, wantsToRun, selectedMode == .video, session.isRunning else {
+            recordingRequested = false
+            publish { $0.isPreparingRecording = false }
+            return
+        }
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            if withAudio, audioInput == nil, let device = AVCaptureDevice.default(for: .audio) {
+                audioInput = try AVCaptureDeviceInput(device: device)
+            }
+            if withAudio, let audioInput, !session.inputs.contains(audioInput), session.canAddInput(audioInput) {
+                session.addInput(audioInput)
+            }
+        } catch {
+            recordingRequested = false
+            publish { $0.isPreparingRecording = false }
+            report(error.localizedDescription)
+            return
+        }
+        guard let connection = movieOutput.connection(with: .video) else {
+            recordingRequested = false
+            publish { $0.isPreparingRecording = false }
+            report("视频输出尚未就绪。")
+            return
+        }
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = selectedLens == .front
+        }
+        if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .standard }
+        if movieOutput.availableVideoCodecTypes.contains(.hevc) {
+            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+        }
+        do {
+            let directory = URL.documentsDirectory.appendingPathComponent("Movies", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+            let audio = withAudio && audioInput.map { session.inputs.contains($0) } == true
+            publish { $0.recordsAudio = audio }
+            movieOutput.startRecording(to: url, recordingDelegate: self)
+        } catch {
+            recordingRequested = false
+            publish { $0.isPreparingRecording = false }
+            report(error.localizedDescription)
         }
     }
 
@@ -120,6 +309,7 @@ final class CameraService: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
                 self.applyExposure(to: device)
+                self.publish { $0.focusLocked = false }
             } catch {
                 self.report(error.localizedDescription)
             }
@@ -158,7 +348,7 @@ final class CameraService: NSObject, ObservableObject {
     func capture() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard self.isConfigured, self.session.isRunning else {
+            guard self.selectedMode == .photo, self.isConfigured, self.session.isRunning else {
                 self.report("相机尚未就绪，请先允许相机访问并稍后重试。")
                 return
             }
@@ -173,7 +363,7 @@ final class CameraService: NSObject, ObservableObject {
             if dimensions.width > 0, dimensions.height > 0 {
                 settings.maxPhotoDimensions = dimensions
             }
-            settings.flashMode = .off
+            settings.flashMode = self.supportsFlash(self.photoOutput.supportedFlashModes, self.selectedFlash.mode) ? self.selectedFlash.mode : .off
 
             // Explicitly request an embedded HEVC thumbnail for HEIF output.
             // A JPEG fallback is used only if the active configuration lacks HEVC.
@@ -272,7 +462,15 @@ final class CameraService: NSObject, ObservableObject {
         }
         videoInput = input
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
-        isConfigured = true
+        do {
+            if selectedMode == .video { try configureOutputWithinConfiguration() }
+            isConfigured = true
+        } catch {
+            for output in session.outputs { session.removeOutput(output) }
+            session.removeInput(input)
+            videoInput = nil
+            throw error
+        }
         let lens = selectedLens
         publish { $0.currentLens = lens }
     }
@@ -296,7 +494,8 @@ final class CameraService: NSObject, ObservableObject {
         session.addInput(replacement)
         do {
             try configureDevice(replacement.device, lens: lens)
-            try configurePhotoOutput(for: replacement.device)
+            if selectedMode == .photo { try configurePhotoOutput(for: replacement.device) }
+            else { try configureVideoDevice(replacement.device) }
         } catch {
             session.removeInput(replacement)
             session.addInput(previous)
@@ -337,6 +536,8 @@ final class CameraService: NSObject, ObservableObject {
             device.whiteBalanceMode = .continuousAutoWhiteBalance
         }
         applyExposure(to: device)
+        let hasTorch = device.hasTorch
+        publish { $0.torchAvailable = hasTorch; $0.torchOn = false }
     }
 
     private func applyExposure(to device: AVCaptureDevice) {
@@ -354,7 +555,75 @@ final class CameraService: NSObject, ObservableObject {
         // No proxy delivery: all callbacks below handle final still images only.
         photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
         photoOutput.maxPhotoDimensions = dimensions
-        publish { $0.resolutionSummary = "最高请求 \(Self.dimensionDescription(dimensions))" }
+        let available = supportsFlash(photoOutput.supportedFlashModes, .on)
+        publish { $0.resolutionSummary = "最高请求 \(Self.dimensionDescription(dimensions))"; $0.flashAvailable = available }
+    }
+
+    private func supportsFlash(_ values: [NSNumber], _ mode: AVCaptureDevice.FlashMode) -> Bool {
+        values.contains(NSNumber(value: mode.rawValue))
+    }
+
+    private func supportsFlash(_ values: [AVCaptureDevice.FlashMode], _ mode: AVCaptureDevice.FlashMode) -> Bool {
+        values.contains(mode)
+    }
+
+    private func reconfigureOutput() throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        try configureOutputWithinConfiguration()
+    }
+
+    private func configureOutputWithinConfiguration() throws {
+        guard let device = videoInput?.device else { throw CameraError.inputUnavailable }
+        if selectedMode == .photo {
+            if session.outputs.contains(movieOutput) { session.removeOutput(movieOutput) }
+            if let audioInput, session.inputs.contains(audioInput) { session.removeInput(audioInput) }
+            guard session.canSetSessionPreset(.photo) else { throw CameraError.outputUnavailable }
+            session.sessionPreset = .photo
+            if !session.outputs.contains(photoOutput) {
+                guard session.canAddOutput(photoOutput) else { throw CameraError.outputUnavailable }
+                session.addOutput(photoOutput)
+            }
+            try configurePhotoOutput(for: device)
+        } else {
+            if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
+            guard session.canSetSessionPreset(selectedVideoResolution.preset) else { throw CameraError.videoFormatUnavailable }
+            session.sessionPreset = selectedVideoResolution.preset
+            if !session.outputs.contains(movieOutput) {
+                guard session.canAddOutput(movieOutput) else { throw CameraError.outputUnavailable }
+                session.addOutput(movieOutput)
+            }
+            try configureVideoDevice(device)
+        }
+    }
+
+    private func configureVideoDevice(_ device: AVCaptureDevice) throws {
+        let targetWidth: Int32 = selectedVideoResolution == .uhd ? 3840 : 1920
+        let targetHeight: Int32 = selectedVideoResolution == .uhd ? 2160 : 1080
+        let rate = Double(selectedVideoFPS)
+        let supports: (AVCaptureDevice.Format) -> Bool = { format in
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return dimensions.width == targetWidth && dimensions.height == targetHeight &&
+                format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= rate && $0.maxFrameRate >= rate }
+        }
+        guard let format = supports(device.activeFormat) ? device.activeFormat : device.formats.first(where: supports) else {
+            throw CameraError.videoFormatUnavailable
+        }
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        if device.activeFormat !== format { device.activeFormat = format }
+        let duration = CMTime(value: 1, timescale: CMTimeScale(selectedVideoFPS))
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
+        let label = "\(selectedVideoResolution.label) · \(selectedVideoFPS)"
+        let available = [24, 30, 60].filter { fps in
+            device.formats.contains { format in
+                let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return d.width == targetWidth && d.height == targetHeight &&
+                    format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
+            }
+        }
+        publish { $0.resolutionSummary = label; $0.flashAvailable = false; $0.supportedVideoFPS = available }
     }
 
     private func preferredDimensions(_ supported: [CMVideoDimensions]) -> CMVideoDimensions? {
@@ -382,6 +651,31 @@ final class CameraService: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             change(self)
+        }
+    }
+}
+
+extension CameraService: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
+                    from connections: [AVCaptureConnection]) {
+        sessionQueue.async { [weak self] in
+            self?.recordingRequested = false
+            self?.publish { $0.isPreparingRecording = false; $0.isRecording = true; $0.recordingStarted = Date() }
+        }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo fileURL: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.recordingRequested = false
+            let nsError = error as NSError?
+            let finished = error == nil || (nsError?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
+            self.publish {
+                $0.isPreparingRecording = false; $0.isRecording = false; $0.recordingStarted = nil
+                if finished { $0.onMovie?(fileURL) }
+                else { $0.errorMessage = error?.localizedDescription ?? "录像未完成。原始文件保留在 App。" }
+            }
         }
     }
 }

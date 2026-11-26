@@ -5,9 +5,12 @@ import UIKit
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var onFocus: ((CGPoint) -> Void)? = nil
+    var onLock: ((CGPoint) -> Void)? = nil
+    var onZoom: ((Double) -> Void)? = nil
+    var zoomFactor: Double = 1
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onFocus: onFocus)
+        Coordinator(onFocus: onFocus, onLock: onLock, onZoom: onZoom, zoomFactor: zoomFactor)
     }
 
     func makeUIView(context: Context) -> PreviewView {
@@ -17,6 +20,10 @@ struct CameraPreview: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                         action: #selector(Coordinator.didTap(_:)))
         view.addGestureRecognizer(tap)
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didHold(_:)))
+        view.addGestureRecognizer(hold)
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didPinch(_:))))
         view.isUserInteractionEnabled = true
         view.accessibilityLabel = "相机取景器"
         view.accessibilityHint = "轻点画面以对焦和测光"
@@ -25,6 +32,9 @@ struct CameraPreview: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
         context.coordinator.onFocus = onFocus
+        context.coordinator.onLock = onLock
+        context.coordinator.onZoom = onZoom
+        context.coordinator.zoomFactor = zoomFactor
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
         }
@@ -33,9 +43,16 @@ struct CameraPreview: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var onFocus: ((CGPoint) -> Void)?
+        var onLock: ((CGPoint) -> Void)?
+        var onZoom: ((Double) -> Void)?
+        var zoomFactor: Double
+        var initialZoom: Double = 1
 
-        init(onFocus: ((CGPoint) -> Void)?) {
+        init(onFocus: ((CGPoint) -> Void)?, onLock: ((CGPoint) -> Void)?, onZoom: ((Double) -> Void)?, zoomFactor: Double) {
             self.onFocus = onFocus
+            self.onLock = onLock
+            self.onZoom = onZoom
+            self.zoomFactor = zoomFactor
         }
 
         @objc func didTap(_ gesture: UITapGestureRecognizer) {
@@ -44,15 +61,47 @@ struct CameraPreview: UIViewRepresentable {
             let layerPoint = gesture.location(in: view)
             // This accounts for aspect-fill cropping, rotation and mirroring.
             let normalizedPoint = view.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+            view.showFocus(at: layerPoint, locked: false)
             onFocus?(normalizedPoint)
+        }
+
+        @objc func didHold(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let view = gesture.view as? PreviewView else { return }
+            let point = gesture.location(in: view)
+            view.showFocus(at: point, locked: true)
+            onLock?(view.previewLayer.captureDevicePointConverted(fromLayerPoint: point))
+        }
+
+        @objc func didPinch(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .began { initialZoom = zoomFactor }
+            if gesture.state == .changed { onZoom?(initialZoom * Double(gesture.scale)) }
         }
     }
 
     final class PreviewView: UIView {
+        private let focusBox = CALayer()
+        private var focusRevision = 0
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
         var previewLayer: AVCaptureVideoPreviewLayer {
             layer as! AVCaptureVideoPreviewLayer
+        }
+
+        func showFocus(at point: CGPoint, locked: Bool) {
+            focusRevision += 1
+            let revision = focusRevision
+            if focusBox.superlayer == nil { layer.addSublayer(focusBox) }
+            focusBox.borderColor = UIColor.systemYellow.cgColor
+            focusBox.borderWidth = 1.5
+            focusBox.frame = CGRect(x: min(max(point.x - 35, 0), max(bounds.width - 70, 0)),
+                                    y: min(max(point.y - 35, 0), max(bounds.height - 70, 0)), width: 70, height: 70)
+            focusBox.opacity = 1
+            if !locked {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+                    guard let self, self.focusRevision == revision else { return }
+                    self.focusBox.opacity = 0
+                }
+            }
         }
 
         override func layoutSubviews() {

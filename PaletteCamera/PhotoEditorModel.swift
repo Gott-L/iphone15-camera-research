@@ -143,7 +143,12 @@ final class PhotoEditorModel: ObservableObject {
     func saveAppleStyleCopy() async {
         let sdr = allowSDR
         await perform {
+            let start = ContinuousClock.now
             let output = try await self.transfer.addAppleStyles(to: self.document.original, allowSDR: sdr)
+            let elapsed = start.duration(to: .now)
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            try await self.store.saveStyleExperiment(data: output.data, original: self.document.original,
+                record: self.document.record, allowSDR: sdr, seconds: seconds, warnings: output.warnings)
             try await PhotoStore.saveToPhotos(data: output.data, filename: "Palette-apple-styles.heic")
             return (["已添加实验副本。请到系统“照片”→编辑→风格检查；此 App 不渲染苹果风格，能否编辑以实机结果为准。"] + output.warnings)
                 .joined(separator: "\n\n")
