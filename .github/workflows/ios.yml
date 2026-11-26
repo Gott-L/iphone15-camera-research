@@ -49,6 +49,7 @@ jobs:
         run: python3 scripts/validate_ipa.py work/PaletteCamera-unsigned.ipa
       - name: Capture simulator layout for visual review
         run: |
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
           xcrun simctl install "$SIMULATOR_ID" work/Simulator/Build/Products/Debug-iphonesimulator/PaletteCamera.app
           SIMCTL_CHILD_PALETTE_LAYOUT_PREVIEW=1 xcrun simctl launch --terminate-running-process "$SIMULATOR_ID" local.palettecamera.prototype
           sleep 2
