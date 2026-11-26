@@ -47,6 +47,12 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent work/Package/Payload work/PaletteCamera-unsigned.ipa
       - name: Verify device IPA runtime dependency paths
         run: python3 scripts/validate_ipa.py work/PaletteCamera-unsigned.ipa
+      - name: Capture simulator layout for visual review
+        run: |
+          xcrun simctl install "$SIMULATOR_ID" work/Simulator/Build/Products/Debug-iphonesimulator/PaletteCamera.app
+          SIMCTL_CHILD_PALETTE_LAYOUT_PREVIEW=1 xcrun simctl launch --terminate-running-process "$SIMULATOR_ID" local.palettecamera.prototype
+          sleep 2
+          xcrun simctl io "$SIMULATOR_ID" screenshot work/Camera-layout-simulator.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -54,5 +60,6 @@ jobs:
           path: |
             work/PaletteCamera-unsigned.ipa
             work/*.log
+            work/*.png
             work/Tests.xcresult
           if-no-files-found: warn

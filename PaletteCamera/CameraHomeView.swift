@@ -11,23 +11,44 @@ struct CameraHomeView: View {
     @State private var showFileImporter = false
     @State private var showLibrary = false
     @State private var pendingRecord: CaptureRecord?
+    @State private var showExposure = false
+
+    private var layoutPreview: Bool {
+#if targetEnvironment(simulator)
+        ProcessInfo.processInfo.environment["PALETTE_LAYOUT_PREVIEW"] == "1"
+#else
+        false
+#endif
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                header
-                viewfinder
-                lensPicker
-                exposureControl
-                shutterRow
-                importRow
-                Text("拍摄后先存入 App；点保存按钮才添加到系统“照片”。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+            ZStack {
+                viewfinder.ignoresSafeArea()
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.65), location: 0),
+                    .init(color: .clear, location: 0.22),
+                    .init(color: .clear, location: 0.62),
+                    .init(color: .black.opacity(0.8), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                VStack(spacing: 18) {
+                    header
+                    Spacer(minLength: 20)
+                    if showExposure {
+                        exposureControl
+                            .padding(12)
+                            .background(.black.opacity(0.55), in: Capsule())
+                    }
+                    lensPicker
+                    shutterRow
+                    Text("照片").font(.caption.weight(.semibold)).foregroundStyle(.yellow)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 12)
             .background(Color.black)
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -37,14 +58,15 @@ struct CameraHomeView: View {
                 let source = "相机 · \(camera?.resolutionSummary ?? "实际尺寸见诊断")"
                 Task { await model.ingest(data, source: source) }
             }
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, !layoutPreview {
                 camera.start()
             }
             await model.reloadRecords()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, model.editor == nil,
-               ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { camera.start() }
+               ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+               !layoutPreview { camera.start() }
             else { camera.stop() }
         }
         .onChange(of: model.editor?.id) { _, id in
@@ -95,43 +117,49 @@ struct CameraHomeView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("PALETTE").font(.system(size: 25, weight: .semibold, design: .rounded)).tracking(3)
-                Text("原生拍摄 · 风格实验室").font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 16) {
+            Menu {
+                Button { showFileImporter = true } label: {
+                    Label("导入原始文件", systemImage: "doc.badge.plus")
+                }
+                Text("全屏预览会裁切显示；原片保留相机输出比例。")
+                Text("拍摄先存入 App，编辑页可另存到系统照片。")
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("更多选项")
+            Spacer()
+            VStack(spacing: 3) {
+                Text("PALETTE").font(.system(size: 15, weight: .semibold, design: .rounded)).tracking(3)
+                Text("全屏取景").font(.caption2).foregroundStyle(.white.opacity(0.7))
             }
             Spacer()
-            Button { showLibrary = true } label: {
-                Label("本地原片", systemImage: "square.stack")
-                    .font(.caption)
+            Button { withAnimation { showExposure.toggle() } } label: {
+                Image(systemName: "plusminus.circle")
+                    .font(.title3).frame(width: 44, height: 44)
             }
+            .accessibilityLabel("曝光补偿")
+            .tint(showExposure ? .yellow : .white)
             .disabled(model.isBusy)
         }
-        .padding(.top, 10)
+        .foregroundStyle(.white)
     }
 
     private var viewfinder: some View {
-        ZStack(alignment: .bottomLeading) {
+        ZStack {
             CameraPreview(session: camera.session, onFocus: camera.focus)
             if !camera.isRunning {
                 VStack(spacing: 10) {
                     Image(systemName: "camera").font(.largeTitle)
                     Text(camera.authorizationGranted ? "正在准备相机" : "允许相机访问后开始拍摄")
-                    Text("也可从下方导入单张照片").font(.caption).foregroundStyle(.secondary)
+                    Text("也可使用左下角的照片按钮导入").font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black.opacity(0.75))
+                .background(layoutPreview ? Color(white: 0.16) : .black.opacity(0.75))
             }
-            Text(camera.resolutionSummary)
-                .font(.caption2.monospacedDigit())
-                .padding(9)
-                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-                .padding(10)
         }
-        .aspectRatio(3 / 4, contentMode: .fit)
-        .frame(maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 22))
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.14)))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
     }
 
     private var lensPicker: some View {
@@ -165,8 +193,16 @@ struct CameraHomeView: View {
 
     private var shutterRow: some View {
         HStack {
-            Text("2× 主摄裁切\n24MP 不作保证")
-                .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            PhotosPicker(selection: $pickerItem,
+                         matching: .all(of: [.images, .not(.livePhotos)]),
+                         preferredItemEncoding: .current) {
+                Image(systemName: "photo.on.rectangle")
+                    .font(.title2).frame(width: 52, height: 52)
+                    .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
+            }
+            .accessibilityLabel("导入照片")
+            .disabled(model.isBusy || camera.isCapturing)
+            Spacer()
             Button { camera.capture() } label: {
                 Circle().fill(.white)
                     .frame(width: 66, height: 66)
@@ -176,23 +212,19 @@ struct CameraHomeView: View {
             }
             .disabled(!camera.isRunning || camera.isCapturing || model.isBusy)
             .accessibilityLabel("拍摄照片")
-            Text("轻点画面对焦\n高质量优先")
-                .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity)
-        }
-    }
-
-    private var importRow: some View {
-        HStack(spacing: 20) {
-            Button { showFileImporter = true } label: { Label("原始文件", systemImage: "doc.badge.plus") }
-            PhotosPicker(selection: $pickerItem,
-                         matching: .all(of: [.images, .not(.livePhotos)]),
-                         preferredItemEncoding: .current) {
-                Label("选择单张", systemImage: "photo")
+            Spacer()
+            Button { showLibrary = true } label: {
+                ZStack {
+                    Image(systemName: "square.stack").font(.title2)
+                    if model.isBusy { ProgressView().tint(.white) }
+                }
+                .frame(width: 52, height: 52)
+                .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
             }
-            if model.isBusy { ProgressView() }
+            .accessibilityLabel("App 内原片")
+            .disabled(model.isBusy)
         }
-        .font(.subheadline)
-        .disabled(model.isBusy || camera.isCapturing)
+        .tint(.white)
     }
 
     private var library: some View {
