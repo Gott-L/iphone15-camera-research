@@ -319,8 +319,12 @@ public enum RasterImport {
         let exifIFD = ifd0 + 2 + 12 + 4
         let dataStart = exifIFD + 2 + 12 * entries.count + 4
         var tiff: Bytes = Bytes("MM".utf8) + [0, 42] + bigEndianBytes(ifd0, count: 4)
-        tiff += bigEndianBytes(1, count: 2) + bigEndianBytes(0x8769, count: 2) + bigEndianBytes(4, count: 2)
-            + bigEndianBytes(1, count: 4) + bigEndianBytes(exifIFD, count: 4) + [0, 0, 0, 0]
+        tiff += bigEndianBytes(1, count: 2)
+        tiff += bigEndianBytes(0x8769, count: 2)
+        tiff += bigEndianBytes(4, count: 2)
+        tiff += bigEndianBytes(1, count: 4)
+        tiff += bigEndianBytes(exifIFD, count: 4)
+        tiff += [0, 0, 0, 0]
         var table: Bytes = []
         var area: Bytes = []
         for entry in entries {

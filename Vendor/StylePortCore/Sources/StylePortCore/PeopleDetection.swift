@@ -113,7 +113,10 @@ enum PeopleDetection {
     /// A matte at the photo's aspect with the long edge native mattes have; even sides.
     static func matteSize(width: Int, height: Int) -> (Int, Int) {
         let long = matteLongEdge
-        let short = max(2, Int((Double(long) * Double(min(width, height)) / Double(max(width, height)) / 2).rounded()) * 2)
+        let minimumSide: Double = Double(min(width, height))
+        let maximumSide: Double = Double(max(width, height))
+        let halfShort: Double = Double(long) * minimumSide / maximumSide / 2.0
+        let short: Int = max(2, Int(halfShort.rounded()) * 2)
         return width >= height ? (long, short) : (short, long)
     }
 

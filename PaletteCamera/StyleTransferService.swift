@@ -19,7 +19,7 @@ enum StyleTransferError: LocalizedError, Sendable {
         case .emptyPhoto:
             return "照片数据为空，无法添加摄影风格。"
         case .unsupportedPhoto:
-            return "这张照片的 HEIC 结构暂不支持摄影风格移植。请尝试相机拍摄的原始 HEIC；没有 HDR 数据的照片需要手动开启实验性 SDR 模式。原片未被修改。"
+            return "这张照片的 HEIC 结构暂不支持常规移植。部分带单图 HDR 增益图的原片也会被组件拒绝；实验性兼容模式需要手动开启。原片未被修改。"
         case .alreadyStyled:
             return "这张照片已经包含摄影风格，无需重复移植。可在系统“照片”的编辑界面查看。"
         case .missingResources:
@@ -88,7 +88,7 @@ actor StyleTransferService {
 
     private static func chineseWarning(_ message: String) -> String {
         if message.hasPrefix("SDR photo:") {
-            return "本次使用实验性 SDR 模式；照片没有 HDR 增益图，也不会生成 HDR 数据。"
+            return "本次放宽了组件的 HDR 结构检查；原片可能仍含单图 HDR 增益图。不会生成新的 HDR 数据，请在系统照片中核实效果。"
         }
         if message.hasPrefix("Palette analysis failed") {
             return "未能完成这张照片的色调分析，已使用兼容参数，调色效果可能有差异。"
