@@ -1,0 +1,116 @@
+原始 HEIC 与新摄影风格数据取证
+检查日期：2026-11-26
+
+1. 来源与范围
+
+Shalielie 固定源码：d8bb7ad593fcab0f6a98c2e13a131477d1b6598b，工具版本 0.7.5。
+该仓库的 .gitignore 明确不分发开发用的个人完整 HEIC；tests/graph.py、tests/web/compare.mjs
+依赖本地被忽略的 noSmartStyle/Smartstyle 等目录。本次没有把缺失样图的上游测试算作通过。
+
+本次取得 43 张公开 HEIC，仅本地分析，没有上传照片，也没有访问真机：
+- 论文作者官方仓库 https://github.com/dvazquezpadin/apple-sdnp
+  论文 DOI 10.1109/TIFS.2026.3653213。
+  D81：标准 iPhone 15，选择性 HTTP Range 提取 3 张，未下载完整 77MB 包。
+  D84：标准 iPhone 15，2 张，785266 字节完整 ZIP。
+  D88：标准 iPhone 16，35 张，27844706 字节完整 ZIP。
+- PhotoPrism 开发测试样本：
+  https://dl.photoprism.app/samples/Brands/Apple/Apple%20iPhone%2015%20Pro/iphone_15_pro.heic
+  1 张 iPhone 15 Pro。
+- libheif 开发者缺陷报告 https://github.com/strukturag/libheif/issues/1190
+  https://github.com/user-attachments/files/15864812/IMG_1159.zip
+  1 张 iPhone 15 Pro / iOS 18。
+- ExifTool 开发者讨论 https://github.com/exiftool/exiftool/discussions/480
+  https://github.com/user-attachments/files/32863591/spatial-samples.zip
+  仅提取 IMG_8619.HEIC，未提取其 MOV。
+
+完整下载 URL、ZIP 内成员路径、字节数及 SHA256 见：
+samples/academic-downloads.json、samples/D81-downloads.json、samples/archive-downloads.json。
+所有输入文件本身的 SHA256 及 EXIF/HEIF 矩阵见 sample-matrix.json；每个 item 的载荷 SHA256、
+辅助图尺寸及图像引用关系见 inspection/*.json。没有保存 GPS、所有者、序列号或资产唯一标识。
+EXIF 的 Software 作为 iOS 字符串；未提取到权威系统 Build 字段，不从版本号猜 Build。
+
+2. 代表样片矩阵
+
+文件                                      EXIF 型号       Software  主图存储尺寸  item数 风格/线性缩略图/Delta HDR     语义/深度
+D81_iPhone15_IMG_2873.HEIC                 iPhone 15       17.3.1    3024x4032    66     无/无/无            单 hvc1 5/1
+D84_iPhone15_IMG_1277.HEIC                 iPhone 15       17.0.3    3024x4032    56     无/无/无            单 hvc1 0/1
+D88_iPhone16_IMG_0036.HEIC                 iPhone 16       18.5      4032x3024    112    有/有/有            12 tiles 6/0
+D88_iPhone16_IMG_0003.HEIC                 iPhone 16       18.5      3024x4032    58     无/无/无            无       2/1
+photoprism_iphone15pro.heic                iPhone 15 Pro   17.1      4032x3024    53     无/无/无            单 hvc1 0/0
+libheif_iphone15pro_ios18_IMG_1159.HEIC     iPhone 15 Pro   18.0      4032x3024    79     无/无/无            12 tiles 0/0
+exiftool_iphone16pro_spatial_IMG_8619.HEIC   iPhone 16 Pro   27.0      5712x4284    123    无/无/无            15 tiles 0/1
+
+D88 的 35 张中只有 IMG_0036 具有原生 styles；其余多为带深度的人像照片，不能根据 Model=16
+就断言文件带有摄影风格。IMG_0036 的原生 MakerNote 0x54 为 109 字节 8 键 bplist，散列：
+fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505。
+
+IMG_0036 原生辅助内容包括 HDR、linearthumbnail、styledeltamap、styles、天空/人像效果/
+皮肤/头发/牙齿/眼镜蒙版。基础字段系数和曲线不等于项目的 identity 值。
+
+3. 实际执行的移植验证
+
+工具代码未修改，所有输出使用 --texture off --graph photo。
+复现脚本：verify_port.py。结果：verification-summary.json，逐 tile 散列：verification/*.json。
+
+A. D84_iPhone15_IMG_1277.HEIC：
+   --sdr --linear-thumb reuse-thumbnail --scene-stats donor --light-maps flat
+   items 56 -> 89；新增 33 项。所有原有载荷只有 Exif item 55 改变。
+B. D81_iPhone15_IMG_2873.HEIC：
+   同 A 参数；items 66 -> 99；所有原有载荷只有 Exif item 65 改变。
+C. libheif_iphone15pro_ios18_IMG_1159.HEIC：
+   --linear-thumb generate --scene-stats target --light-maps target
+   没有使用 --sdr。原件缺普通缩略图，photo-graph 路线直接生成 linear thumbnail；输出仍无
+   普通 thmb 引用，不能将本轮结果写成“普通缩略图已补齐”。
+   items 79 -> 112；所有原有载荷只有 Exif item 50 改变。
+
+三项均满足：
+- 原主图全部 HEVC tile 的逐项 SHA256 完全一致。
+- 主图及 HDR tile 的 hvcC/colr/ispe/pixi 属性均不变（分别检查 192/192/240 项）。
+- 所有原有非 Exif item 的载荷均保持相同，包含 HDR、深度及语义数据。
+- 使用 pillow-heif/libheif 解码的 RGB 尺寸、字节 SHA256 完全相同。
+- 原始文件没有 styles/linearthumbnail/StyleDeltaMap/0x54；输出新增这些字段。
+- 0x54 的值与本次原生 iPhone 16 样片默认 pad 的 8 键记录一致。
+
+解码像素比较是相同 libheif 的 SDR RGB 解码路径，不是 Apple 屏幕 EDR/HDR 渲染验证。
+载荷/属性不变是保留原始编码图像的独立证据，但不等于所有查看器渲染必然相同。
+没有在用户手机上的 Apple Photos 打开这些输出；不能把文件层面通过写成真机调色已验证。
+
+4. 发现的兼容边界
+
+上游 discover_heic 把带 HDR URI 的单个 hvc1 gain-map item 识别为 hdr_grid，但 hdr_tiles=[]。
+discover_target / Swift StylePorter.isSDR 再以 “无 grid tiles” 判断为 SDR。
+D81、D84 与 PhotoPrism 的 iOS 17 原始 iPhone 15 系列文件均有真实 HDR aux，但默认被拒。
+本次 A/B 因此必须显式使用实验性的 --sdr；这个标记是工具分类限制，并非原件真的没有 HDR。
+原有 HDR item 仍逐字节保留。此路径的 Apple Photos 风格与 HDR 交互尚未真机验证。
+
+iOS18 的 IMG_1159 缺普通缩略图，网页版/Core 的常规复用缩略图路径可能拒绝；命令行编码器
+路径可以直接生成 linearthumbnail，不依赖普通 thmb。因此“HEIC 原片都能用”并不成立，
+必须检查实际文件结构。
+
+5. 为什么这仍不是完整 iPhone 16 拍摄算法移植
+
+对比文件 style-field-comparison.json：
+- 原生 IMG_0036 的 styles key 1（51840 字节系数）与 key 3（516 字节曲线）非 identity。
+- 三张移植照片的这些字段用的是项目合成的 identity 系数、identity 曲线。
+- --light-maps flat 的 c/d 为常数，标准差为 0；原生样片对应标准差约 0.252/0.280。
+- --light-maps target 能从目标照片近似重建 c/d，但不能据此证明与相机采集时统计相同。
+- 项目的 h 等值仍有 donor 来源；仅 EXIF Model 保持真实，并没有加入 A18 的 ISP 输出。
+
+这些差异说明项目在文件层面激活可编辑性，部分输入数据依赖估计/中性值；目前证据没有证明
+它重建了 iPhone 16 的完整传感器读出、多帧合成、原生分区系数或相机实时渲染。
+本次场景不是同机位成对照片，不对跨样片 ΔE/清晰度差异作没有意义的比较。
+
+6. 复现环境与下一步
+
+Python 3.11.4（上游声明 >=3.12，但本轮脚本实际可运行）、Pillow 13.0.0、pillow-heif 1.9.0。
+解码依赖只装在本目录 deps；使用已存在的 FFmpeg 和已阅读的上游 heif-convert shim。
+完整样本留在 work，切勿把第三方照片随新 App 源码上传到 GitHub。
+
+下一步最有价值的真机实验：
+- 将 D88 原生 IMG_0036 作为阳性对照，D84 原件作为阴性对照，D84 移植版作为实验组，
+  在同一台 iPhone 15 同一 iOS 的 Apple Photos 里比较菜单、可见调节、保存/重开。
+- 再用用户当前 iPhone 15 原生相机新拍的 HEIC 复现，以排除旧 iOS/公开数据集的容器差异。
+- 应独立验证人像/背景分离、HDR 显示、相同参数的调节幅度；不能只检查菜单是否出现。
+
+未取得或未完成：系统 Build、同场景 iPhone15/16 成对原片、Apple Photos 真机输出、真实 A18
+ISP/计算摄影固件移植或私有相机框架运行。这些均不以推测填补。

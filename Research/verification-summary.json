@@ -1,0 +1,310 @@
+[
+  {
+    "source": "D84_iPhone15_IMG_1277.HEIC",
+    "command_flags": [
+      "--sdr",
+      "--linear-thumb",
+      "reuse-thumbnail",
+      "--scene-stats",
+      "donor",
+      "--light-maps",
+      "flat"
+    ],
+    "exit_code": 0,
+    "experimental_SDR_flag": true,
+    "comparison": {
+      "source": "D84_iPhone15_IMG_1277.HEIC",
+      "output": "D84_iPhone15_IMG_1277_ported.HEIC",
+      "primary_tile_payloads_byte_identical": true,
+      "decoded_pixels_identical": true,
+      "decoded_input": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "fe2f2d7f36fc882a87fab9668089dd68d0788daae48f6aaccd3648fed92d01d2"
+      },
+      "decoded_output": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "fe2f2d7f36fc882a87fab9668089dd68d0788daae48f6aaccd3648fed92d01d2"
+      },
+      "encoded_image_properties_identical": true,
+      "encoded_property_comparisons": 192,
+      "original_item_count": 56,
+      "output_item_count": 89,
+      "changed_existing_items": [
+        {
+          "id": 55,
+          "type": "Exif",
+          "sha256": "dd857529982a6ddcd68cde486720bd45301ec3e182170705f9e53b794486a8d9",
+          "output_sha256": "4220777f4e83b7dc0e668c6a6598458352b7b8c47d6c0fa6883867c45802c938"
+        }
+      ],
+      "new_item_ids": [
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89
+      ],
+      "new_styles": {
+        "styles_id": 89,
+        "linear_thumbnail_id": 57,
+        "style_delta_id": 88,
+        "makernote_0x54": {
+          "type": 7,
+          "bytes": 109,
+          "sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+          "plist": {
+            "7": 0,
+            "3": 1.0,
+            "4": 1,
+            "0": 1,
+            "5": 1,
+            "1": 0.0,
+            "6": 4,
+            "2": 0.0
+          }
+        }
+      }
+    }
+  },
+  {
+    "source": "D81_iPhone15_IMG_2873.HEIC",
+    "command_flags": [
+      "--sdr",
+      "--linear-thumb",
+      "reuse-thumbnail",
+      "--scene-stats",
+      "donor",
+      "--light-maps",
+      "flat"
+    ],
+    "exit_code": 0,
+    "experimental_SDR_flag": true,
+    "comparison": {
+      "source": "D81_iPhone15_IMG_2873.HEIC",
+      "output": "D81_iPhone15_IMG_2873_ported.HEIC",
+      "primary_tile_payloads_byte_identical": true,
+      "decoded_pixels_identical": true,
+      "decoded_input": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "8889f9dfb8aa6c7185ec2f9c2c74c417a831511a7dcae73a59c8feb119ef4be9"
+      },
+      "decoded_output": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "8889f9dfb8aa6c7185ec2f9c2c74c417a831511a7dcae73a59c8feb119ef4be9"
+      },
+      "encoded_image_properties_identical": true,
+      "encoded_property_comparisons": 192,
+      "original_item_count": 66,
+      "output_item_count": 99,
+      "changed_existing_items": [
+        {
+          "id": 65,
+          "type": "Exif",
+          "sha256": "0387d75f6c5fcc25f9b3a2ce1c493e40b1c312236f2ddf2c00006b805ee93af5",
+          "output_sha256": "d22e98e1aececb3b46da28e12690ae281eb03e3b02a24ce68124733e5d936ee2"
+        }
+      ],
+      "new_item_ids": [
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99
+      ],
+      "new_styles": {
+        "styles_id": 99,
+        "linear_thumbnail_id": 67,
+        "style_delta_id": 98,
+        "makernote_0x54": {
+          "type": 7,
+          "bytes": 109,
+          "sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+          "plist": {
+            "7": 0,
+            "3": 1.0,
+            "4": 1,
+            "0": 1,
+            "5": 1,
+            "1": 0.0,
+            "6": 4,
+            "2": 0.0
+          }
+        }
+      }
+    }
+  },
+  {
+    "source": "libheif_iphone15pro_ios18_IMG_1159.HEIC",
+    "command_flags": [
+      "--linear-thumb",
+      "generate",
+      "--scene-stats",
+      "target",
+      "--light-maps",
+      "target"
+    ],
+    "exit_code": 0,
+    "experimental_SDR_flag": false,
+    "comparison": {
+      "source": "libheif_iphone15pro_ios18_IMG_1159.HEIC",
+      "output": "libheif_iphone15pro_ios18_IMG_1159_ported.HEIC",
+      "primary_tile_payloads_byte_identical": true,
+      "decoded_pixels_identical": true,
+      "decoded_input": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "66401292f30cd8f5d68cb00caadf821bc87a6cf9072487420ee2b51caa049fca"
+      },
+      "decoded_output": {
+        "size": [
+          3024,
+          4032
+        ],
+        "mode": "RGB",
+        "sha256": "66401292f30cd8f5d68cb00caadf821bc87a6cf9072487420ee2b51caa049fca"
+      },
+      "encoded_image_properties_identical": true,
+      "encoded_property_comparisons": 240,
+      "original_item_count": 79,
+      "output_item_count": 112,
+      "changed_existing_items": [
+        {
+          "id": 50,
+          "type": "Exif",
+          "sha256": "0d2670a360729fdeb69ea58680be47cc2803a090bf8f0b8ea7d2e9992e713b53",
+          "output_sha256": "a0e470ea427384df1360b49377275b427bcf3d093f1a9408a0fe7baf7c34e7fe"
+        }
+      ],
+      "new_item_ids": [
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112
+      ],
+      "new_styles": {
+        "styles_id": 112,
+        "linear_thumbnail_id": 80,
+        "style_delta_id": 111,
+        "makernote_0x54": {
+          "type": 7,
+          "bytes": 109,
+          "sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+          "plist": {
+            "7": 0,
+            "3": 1.0,
+            "4": 1,
+            "0": 1,
+            "5": 1,
+            "1": 0.0,
+            "6": 4,
+            "2": 0.0
+          }
+        }
+      }
+    }
+  }
+]

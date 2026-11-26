@@ -4,7 +4,7 @@
 
 ## 当前验证状态
 
-在 Windows 上完成源码集成、Xcode 工程生成和结构检查。**尚未在 Mac 编译、模拟器运行或 iPhone 真机验证；没有提供已验证可安装的 IPA。** 工程内的 CI 是待执行的构建流程，不代表已经运行成功。
+已完成 Windows 结构检查和 GitHub macOS/Xcode 16.4 云构建。2026-11-26 的 Actions run 45849752053：5 项模拟器测试全部通过，iPhoneOS Release 编译与未签名 IPA 打包成功。构建提交为 b7bd7cea719f40ae4234cfc9df3df29093399307。IPA 仍需签名；未在目标 iPhone 上安装或验证摄影风格。没有苹果摄影风格实时取景预览，也没有证明复现 iPhone 16 色彩或降噪算法。
 
 ## 使用流程
 
@@ -56,7 +56,7 @@ xcodebuild build -project PaletteCamera.xcodeproj -scheme PaletteCamera \
   -derivedDataPath work/Device CODE_SIGNING_ALLOWED=NO
 ```
 
-`.github/workflows/ios.yml` 在 `macos-15` 上执行结构验证、选择可用 iPhone 模拟器跑测试、编译设备 App，然后打包 `PaletteCamera-unsigned.ipa`。这是未签名构建产物；普通 iPhone 不能直接安装，仍需合适的签名与部署流程。没有执行上传、发布或接触用户设备。
+`.github/workflows/ios.yml` 在 `macos-15` 上执行结构验证、选择可用 iPhone 模拟器跑测试、编译设备 App，然后打包 `PaletteCamera-unsigned.ipa`。这是未签名构建产物；普通 iPhone 不能直接安装，仍需合适的签名与部署流程。工程和用户明确批准的公开派生资源已上传私有研究仓库，原始照片、固件与配对记录未上传；没有安装手机 App 或写入照片。
 
 添加、删除 Swift 文件后重新运行生成器。`--check` 模式验证现有 PBX 工程与源文件清单一致。生成器只使用 Python 标准库。
 
