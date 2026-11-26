@@ -84,9 +84,9 @@ def scheme(app_target, tests_target):
 
 
 def generate():
-    app_sources = sorted(ROOT.glob("PaletteCamera/*.swift"))
-    core_sources = sorted(ROOT.glob("Vendor/StylePortCore/Sources/StylePortCore/*.swift"))
-    test_sources = sorted(ROOT.glob("Tests/*.swift"))
+    app_sources = sorted(ROOT.glob("PaletteCamera/*.swift"), key=lambda p: p.as_posix())
+    core_sources = sorted(ROOT.glob("Vendor/StylePortCore/Sources/StylePortCore/*.swift"), key=lambda p: p.as_posix())
+    test_sources = sorted(ROOT.glob("Tests/*.swift"), key=lambda p: p.as_posix())
     if not app_sources or not core_sources or not test_sources:
         raise RuntimeError("Missing app, framework, or test sources")
     groups = []

@@ -318,16 +318,6 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "86331F970BC84EE6C1956924";
 		};
-		"DDDAD341277B367E7982B2D0" = {
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"path" = "Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift";
-			"sourceTree" = "SOURCE_ROOT";
-		};
-		"0F91D221D1DB701060233FFA" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "DDDAD341277B367E7982B2D0";
-		};
 		"15CD6ED08C04A0DEFE313A8F" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -337,6 +327,16 @@
 		"9628DC0302620539CF6C44B8" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "15CD6ED08C04A0DEFE313A8F";
+		};
+		"DDDAD341277B367E7982B2D0" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"0F91D221D1DB701060233FFA" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "DDDAD341277B367E7982B2D0";
 		};
 		"973DA33887C67DA56256343D" = {
 			"isa" = "PBXFileReference";
@@ -367,8 +367,8 @@
 				"8F7D1DDE8F05884A4CAE0E55",
 				"D4A53D70ACF53EBF871F7AE0",
 				"86331F970BC84EE6C1956924",
-				"DDDAD341277B367E7982B2D0",
 				"15CD6ED08C04A0DEFE313A8F",
+				"DDDAD341277B367E7982B2D0",
 				"973DA33887C67DA56256343D",
 				"A010DA93C36633F4E8CC8449",
 				"8988DBCC4FCCBD24D2841766",
@@ -396,8 +396,8 @@
 				"20FA39A16707C64D584E6332",
 				"725C9A0A04663B7019AAACC4",
 				"0851A9B8883691FF4CA0B501",
-				"0F91D221D1DB701060233FFA",
 				"9628DC0302620539CF6C44B8",
+				"0F91D221D1DB701060233FFA",
 				"F3F4B62261F637FB6F98D19F",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
