@@ -1,25 +1,25 @@
 # iPhone 15 摄影风格与成像研究：阶段报告
 
-研究目标：iPhone15,4 / A16；参考：iPhone17,3 / A18；对照：iPhone17,5（16e）。日期：2026-11-26。本报告为进行中的实证记录，不是项目完成或算法移植成功声明。
+研究目标：iPhone15,4 / A16；参考：iPhone17,3 / A18；对照：iPhone17,5（16e）。更新：2026-11-27。本报告为进行中的实证记录，不是项目完成或算法移植成功声明。
 
 ## 设备连接
 
-Windows PnP 已实测识别 Apple iPhone，状态 OK。pymobiledevice3 11.64.0 已安装到本项目虚拟环境，依赖版本已锁定。已从有效 Apple Inc. 签名安装包单独安装 Mobile Device Support，服务正在运行；USB mux 已能响应，但设备列表仍为 0。用户已重新插拔、解锁并确认信任。实际 PnP 证据显示手机仍绑定 wpdmtp.inf / WUDFWpdMtp，而非 Apple USB 驱动。正在检查官方历史安装包内 USB 驱动组件，不降级手机或已安装配对服务。尚未取得本机 ProductVersion、BuildVersion 或开发者服务结果。
+已从苹果官方安装包取得 Mobile Device Support 与 Apple USB 驱动，验证签名后安装，解决原先仅绑定 MTP 驱动、usbmux 枚举为 0 的问题。pymobiledevice3 11.64.0 已实际配对，读到 ProductType=iPhone15,4、HardwareModel=D37AP、ProductVersion=26.2、BuildVersion=23C55。配对记录仅在本机研究目录保存，不上传仓库。
 
-没有启用开发者模式、挂载开发者镜像、安装手机 App、导入照片、替换文件、刷机或擦除数据。Windows 能列出 WPD 设备不等于 lockdown 已连接。
+用户已明确批准真机验证，并亲自开启开发者模式、重启确认、在本机签名安装原型、信任开发者证书。已用 userspace USB tunnel 连接 RSD 并实际建立 DVT；未挂载开发者镜像。没有刷机、降级、擦除数据或替换系统文件。初版原型启动闪退，详见下文；尚未验证拍摄或导入实验照片。
 
 ## 固件与静态证据
 
-已整理三个机型共 113 条固件索引，找到 25 个共同 Build。IPSW.me 仅作为第三方下载索引；实际小文件来自 Apple CDN。由于目标手机 Build 未知，24B156 仅为公共共同 Build 实验，绝非用户手机版本。
+已整理三个机型共 113 条固件索引，找到 25 个共同 Build。IPSW.me 仅作为第三方下载索引；实际文件来自 Apple CDN。初期 24B156 为公共共同 Build 实验，绝非用户手机版本；确认真机后，已获取三个机型的 23C55 BuildManifest/Restore，并开始下载 15/16 的完整 23C55 IPSW。未完成整包 SHA256 验证前，不标记整包下载成功。
 
-已通过 HTTP 206、ZIP CRC 提取三个 BuildManifest、Restore 清单及 DeviceTree，并保留来源范围与文件摘要。已验证官方 blacktop/ipsw 3.1.752 发行包 SHA256，并用其解析设备树。
+初期 24B156 已通过 HTTP 206、ZIP CRC 提取三个 BuildManifest、Restore 清单及 DeviceTree，并保留来源范围与文件摘要。已验证官方 blacktop/ipsw 3.1.752 发行包 SHA256，并用其解析设备树。以下四项设备树/16MiB AppOS 观察属于 24B156，不能当作 23C55 二进制比较：
 
 - 三机 Cryptex1,AppOS 在 Apple 清单中的路径、摘要及尺寸相同。只下载了一份 16MiB 组件，并验证本地 SHA384 匹配清单；未声称三份本地文件逐字节比较。
 - OS 与 SystemOS 的 AEA 封装摘要不同。封装不同不能证明解密后的 Camera.app 或框架代码不同。
 - iPhone 15 与 16 的 `/product/camera` 粗能力属性排除句柄后相同；这些属性不足以定位新摄影风格的启用条件。
 - ISP 节点与固件标识不同。iPhone 15 为 h13-generic；iPhone 16 为 isp-generic-ex，并有额外 ISP/exclave 相关节点。这证明相关硬件/固件层有差异，不能单独证明摄影风格 2 必须依赖 A18。
 
-范围读取实际开始访问内部镜像，但尚未获得可供完整比较的 Camera.app、CameraUI、CameraKit、AVFoundation 或 dyld 成像框架。因此目前没有二进制相同、调用关系或完整降噪算法已定位的结论。完整 IPSW 尚未下载，不能将小文件提取称作整包固件取证。
+23C55 的 15/16/16e AppOS 清单路径、摘要、尺寸相同，SystemOS AEA 尺寸均为 1,912,602,624 字节，但密文摘要不同。23C55 范围提取已取得 iPhone 15 的 SystemVersion.plist；首次 fs 镜像精确路径搜索没有返回 Camera 文件，不能据此断言相机不存在。正在查找其他系统镜像路径，尚未获得可供完整比较的 Camera.app、CameraUI、CameraKit、AVFoundation 或 dyld 成像框架。因此目前没有二进制相同、调用关系或完整降噪算法已定位的结论。
 
 ## HEIC 文件实验
 
@@ -39,9 +39,13 @@ Windows PnP 已实测识别 Apple iPhone，状态 OK。pymobiledevice3 11.64.0 �
 
 ## 可行性边界与下一步
 
-1. 先建立只读 lockdown 连接，确认真实系统 Build，再进行匹配固件比较。
+### 启动缺陷修复状态
+
+初版虽然编译与模拟器测试通过，实际真机 build 1 在 dyld 阶段崩溃：嵌入的 StylePortCore 被错误链接到 /Library/Frameworks 绝对路径。已从真机提取五份本 App 的崩溃报告并在旧 IPA 的 Mach-O 中复现问题。build 2 已修正 @rpath，云端 5 项测试、真机编译和打包后依赖检查通过，本机检查一致。修复版待用户覆盖签名安装后继续真机验证，不能把此次构建成功视为启动成功。证据与 IPA 摘要见 LAUNCH-CRASH.md。
+
+1. 已确认真实系统 26.2/23C55，继续同 Build 固件比较。
 2. 比较实际 Camera/框架代码、能力配置与资源；相同文件优先追能力条件，不做文件替换。
-3. 取得可安装原型后，先说明签名、App 沙盒原片备份、卸载恢复及照片副本移除方案，再请求真机写入确认。
+3. 真机写入范围与备份恢复方案已获用户明确批准；先修复并验证独立原型启动，再采集实验照片。
 4. 用原生 16 HEIC、15 原片、15 移植版分别作为阳性、阴性、实验组，验证换风格、二维盘、保存重开、人物背景响应、HDR 与崩溃日志。
 5. 实时预览和拍摄降噪必须另行定位输入、接口、权限及 ISP 依赖；不能从照片编辑算法可运行推导整个采集链可移植。
 
