@@ -6,6 +6,12 @@ struct NativeCameraLab: View {
     @State private var requestStyles = false
     @State private var report = "尚未读取"
     @State private var showNative = false
+    private let automaticOpen: Bool
+
+    init(automaticOpen: Bool = false, requestStyles: Bool = false) {
+        self.automaticOpen = automaticOpen
+        _requestStyles = State(initialValue: requestStyles)
+    }
 
     var body: some View {
         NavigationStack {
@@ -29,7 +35,14 @@ struct NativeCameraLab: View {
             }
             .navigationTitle("原生相机适配")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .task { refresh() }
+            .task {
+                refresh()
+                if automaticOpen {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    log(["stage": "before_native_controller", "requestedStyles": requestStyles, "launchArgumentTest": true])
+                    showNative = true
+                }
+            }
             .fullScreenCover(isPresented: $showNative, onDismiss: {
                 PaletteNativeBridge.restoreCapabilities()
                 log(["stage": "native_controller_dismissed_and_flags_restored"])

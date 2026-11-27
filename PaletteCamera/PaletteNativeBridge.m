@@ -34,7 +34,14 @@ static NSString *PaletteLoadError;
         PaletteCapabilities = ((id (*)(id, SEL))objc_msgSend)(cls, factory);
         if (!PaletteCapabilities) { report[@"error"] = @"Capability factory returned nil"; return report; }
         if (!PaletteOriginalFlags) { PaletteOriginalFlags = [NSMutableDictionary dictionary]; }
-        NSArray<NSString *> *styleKeys = @[@"smartStylesSupported", @"allowSystemSmartStylesInPicker", @"smartStylesShowExtraControls"];
+        // 23C55 initWithHostProcess: assigns support=0xf and version=1 in its
+        // Smart Style branch. These are requested values derived from code,
+        // not claimed iPhone 16 runtime observations or hardware capabilities.
+        NSDictionary<NSString *, NSNumber *> *requestedValues = @{@"smartStylesSupported": @YES,
+            @"allowSystemSmartStylesInPicker": @YES, @"smartStylesShowExtraControls": @YES,
+            @"semanticStylesSupport": @15, @"semanticStylesVersion": @1};
+        NSArray<NSString *> *styleKeys = @[@"semanticStylesSupport", @"semanticStylesVersion", @"smartStylesSupported",
+            @"allowSystemSmartStylesInPicker", @"smartStylesShowExtraControls"];
         NSMutableDictionary *before = [NSMutableDictionary dictionary];
         for (NSString *key in styleKeys) {
             if (![PaletteCapabilities respondsToSelector:NSSelectorFromString(key)]) { continue; }
@@ -47,8 +54,11 @@ static NSString *PaletteLoadError;
             // Backing ivar and BOOL encoding must match the statically inspected interface.
             Ivar ivar = class_getInstanceVariable(cls, [[@"_" stringByAppendingString:key] UTF8String]);
             const char *encoding = ivar ? ivar_getTypeEncoding(ivar) : NULL;
-            if (!encoding || (strcmp(encoding, "B") != 0 && strcmp(encoding, "c") != 0) || !PaletteOriginalFlags[key]) { continue; }
-            [PaletteCapabilities setValue:request ? @YES : PaletteOriginalFlags[key] forKey:key];
+            BOOL expectedType = encoding && (strcmp(encoding, "B") == 0 || strcmp(encoding, "c") == 0);
+            if ([key isEqualToString:@"semanticStylesSupport"]) { expectedType = encoding && strcmp(encoding, "Q") == 0; }
+            if ([key isEqualToString:@"semanticStylesVersion"]) { expectedType = encoding && strcmp(encoding, "q") == 0; }
+            if (!expectedType || !PaletteOriginalFlags[key]) { continue; }
+            [PaletteCapabilities setValue:request ? requestedValues[key] : PaletteOriginalFlags[key] forKey:key];
             if (request) { [changes addObject:key]; }
         }
         report[@"processLocalFlagsRequested"] = changes;
@@ -109,8 +119,9 @@ static NSString *PaletteLoadError;
 }
 
 + (void)restoreCapabilities {
-    @try {
-        for (NSString *key in PaletteOriginalFlags) { [PaletteCapabilities setValue:PaletteOriginalFlags[key] forKey:key]; }
-    } @catch (__unused NSException *exception) { }
+    for (NSString *key in PaletteOriginalFlags) {
+        @try { [PaletteCapabilities setValue:PaletteOriginalFlags[key] forKey:key]; }
+        @catch (__unused NSException *exception) { }
+    }
 }
 @end
