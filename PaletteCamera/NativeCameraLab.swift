@@ -186,6 +186,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         child.didMove(toParent: self)
         view.layoutIfNeeded()
         PaletteStyleDiagnostics.startTracing(controller: child)
+        NativeLabLog.write(PaletteStyleDiagnostics.inventory())
         inspectStyles()
         styleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard UIApplication.shared.applicationState == .active else { return }

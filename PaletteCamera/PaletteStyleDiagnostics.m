@@ -68,6 +68,7 @@ static IMP PaletteOriginalCapture;
 static IMP PaletteOriginalSession;
 static BOOL PaletteTracing;
 static NSUInteger PaletteTraceCount;
+static NSDictionary *PaletteTraceInstallation;
 
 static void PaletteTraceEvent(NSString *method, id style) {
     @synchronized(PaletteStyleDiagnostics.class) {
@@ -135,6 +136,11 @@ static void PaletteSessionUpdate(id object, SEL selector, id style) {
             @"deviceGates": PaletteScalars(device, @[@"imageControlMode"])}];
     }
     report[@"inputs"] = inputs;
+    report[@"sessionRuntimeClass"] = session ? NSStringFromClass(object_getClass(session)) : @"nil";
+    @synchronized(self) {
+        report[@"traceInstallation"] = PaletteTraceInstallation ?: @{};
+        report[@"tracingEnabled"] = @(PaletteTracing);
+    }
     report[@"limitation"] = @"Getter values and trace calls are not proof of rendered pixel changes";
     return report;
 }
@@ -191,17 +197,21 @@ static void PaletteSessionUpdate(id object, SEL selector, id style) {
         {"CAMViewfinderViewController", "_updateSmartStyleOnSession", (IMP)PaletteViewfinderUpdate, &PaletteOriginalViewfinder, 2},
         {"CUCaptureController", "changeToSmartStyle:", (IMP)PaletteCaptureUpdate, &PaletteOriginalCapture, 3},
         {"AVCaptureSession", "setSmartStyle:", (IMP)PaletteSessionUpdate, &PaletteOriginalSession, 3}};
+    NSMutableDictionary *installation = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < 3; i++) {
         Class cls = NSClassFromString(@(hooks[i].className));
         SEL selector = NSSelectorFromString(@(hooks[i].method));
         Method method = class_getInstanceMethod(cls, selector);
         NSMethodSignature *signature = method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+        installation[@(hooks[i].method)] = @{@"installed": @NO,
+            @"encoding": method ? @(method_getTypeEncoding(method)) : @"missing"};
         if (!signature || signature.numberOfArguments != hooks[i].arguments || strcmp(signature.methodReturnType, "v") != 0) { continue; }
         if (hooks[i].arguments == 3 && strcmp([signature getArgumentTypeAtIndex:2], "@") != 0) { continue; }
         *hooks[i].original = method_getImplementation(method);
         method_setImplementation(method, hooks[i].hook);
+        installation[@(hooks[i].method)] = @{@"installed": @YES, @"encoding": @(method_getTypeEncoding(method))};
     }
-    @synchronized(self) { PaletteTraceCount = 0; PaletteTracing = YES; }
+    @synchronized(self) { PaletteTraceInstallation = installation; PaletteTraceCount = 0; PaletteTracing = YES; }
 }
 
 + (void)stopTracing {
