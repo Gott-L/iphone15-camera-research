@@ -295,8 +295,9 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
             linear = [linear imageByColorMatchingColorSpaceToWorkingSpace:linearP3];
             NSMutableArray *runs = [NSMutableArray array]; NSMutableArray<NSData *> *pixels = [NSMutableArray array];
             BOOL allNative = YES;
-            for (NSUInteger index = 0; index < 2; index++) {
+            for (NSUInteger index = 0; index < 3; index++) {
                 @autoreleasepool {
+                    BOOL altered = index == 1;
                     CIFilter *filter = [[filterClass alloc] init];
                     NSDictionary *values = @{@"inputImage": primary,
                         @"inputSubjectMatteImage": PNIScaled(images[@"personMatte"], bounds),
@@ -309,14 +310,15 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
                         @"inputLightMapData": styles[@"c"], @"inputLinearLightMapData": styles[@"d"],
                         @"inputLightMapWidth": styles[@"e"], @"inputLightMapHeight": styles[@"f"],
                         @"baseGain": styles[@"h"], @"faceBasedGlobalExposureBoostRatio": styles[@"j"],
-                        @"inputToneBias": index ? @0.75 : @0, @"inputColorBias": index ? @-0.75 : @0,
+                        @"inputToneBias": altered ? @0.75 : @0, @"inputColorBias": altered ? @-0.75 : @0,
                         @"inputIntensity": @1, @"useStyleEngine": @YES};
                     for (NSString *key in values) [filter setValue:values[key] forKey:key];
-                    void *castPointer = dlsym(imagingHandle, index ? "CMISmartStyleCastTypeWarmAuthentic" : "CMISmartStyleCastTypeStandard");
+                    void *castPointer = dlsym(imagingHandle, altered ? "CMISmartStyleCastTypeWarmAuthentic" : "CMISmartStyleCastTypeStandard");
                     NSString *cast = castPointer ? *((id __unsafe_unretained *)castPointer) : nil;
                     if (!cast) { result[@"reason"] = @"Native cast constant missing"; return result; }
                     [filter setValue:cast forKey:@"inputCast"];
                     if (styles[@"8"]) [filter setValue:styles[@"8"] forKey:@"inputSRLCurveParameter"];
+                    [context clearCaches];
                     atomic_store(&PNIMetalCalls, 0); atomic_store(&PNIEngineCalls, 0); atomic_store(&PNINativeFailures, 0);
                     CFTimeInterval started = CACurrentMediaTime();
                     CIImage *output = filter.outputImage;
@@ -331,8 +333,8 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
                         sentinel += b[p] == 0xa5 && b[p+1] == 0xa5 && b[p+2] == 0xa5 && b[p+3] == 0xa5;
                     }
                     BOOL verified = output && metal > 0 && engine > 0 && failures == 0 && maximum > minimum && sentinel == 0;
-                    NSDictionary *record = @{@"variant": variant, @"index": @(index), @"tone": index ? @0.75 : @0,
-                        @"color": index ? @-0.75 : @0, @"cast": cast, @"useStyleEngine": [filter valueForKey:@"useStyleEngine"],
+                    NSDictionary *record = @{@"variant": variant, @"index": @(index), @"tone": altered ? @0.75 : @0,
+                        @"color": altered ? @-0.75 : @0, @"cast": cast, @"useStyleEngine": [filter valueForKey:@"useStyleEngine"],
                         @"milliseconds": @((CACurrentMediaTime() - started) * 1000), @"metalProcessCalls": @(metal),
                         @"styleEngineProcessCalls": @(engine), @"nativeFailures": @(failures), @"pixelSHA256": PNISHA(data),
                         @"minimumRGB": @(minimum), @"maximumRGB": @(maximum), @"sentinelPixels": @(sentinel), @"verified": @(verified)};
@@ -340,19 +342,26 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
                     eventLogger(@{@"stage": @"native_render_output", @"runID": runID, @"output": record});
                 }
             }
-            size_t changed = 0; double absolute = 0;
-            if (pixels.count == 2) {
+            size_t changed = 0, repeatedChanged = 0; double absolute = 0, repeatedAbsolute = 0;
+            if (pixels.count == 3) {
                 const uint8_t *a = pixels[0].bytes, *b = pixels[1].bytes;
+                const uint8_t *repeat = pixels[2].bytes;
                 for (NSUInteger p = 0; p < pixels[0].length; p += 4) {
-                    BOOL differs = NO;
-                    for (NSUInteger c = 0; c < 3; c++) { int delta = abs((int)a[p+c] - (int)b[p+c]); absolute += delta; differs |= delta != 0; }
+                    BOOL differs = NO, repeatedDiffers = NO;
+                    for (NSUInteger c = 0; c < 3; c++) {
+                        int delta = abs((int)a[p+c] - (int)b[p+c]); absolute += delta; differs |= delta != 0;
+                        int control = abs((int)a[p+c] - (int)repeat[p+c]); repeatedAbsolute += control; repeatedDiffers |= control != 0;
+                    }
                     changed += differs;
+                    repeatedChanged += repeatedDiffers;
                 }
             }
-            BOOL verified = allNative && changed > 0;
+            double mean = absolute / (1024.0 * 768 * 3), noise = repeatedAbsolute / (1024.0 * 768 * 3);
+            BOOL verified = allNative && pixels.count == 3 && changed > 1024 * 768 / 100 && mean > MAX(0.25, noise * 3 + 0.05);
             anyVerified |= verified;
             [variants addObject:@{@"variant": variant, @"outputs": runs, @"changedPixels": @(changed),
-                @"meanAbsoluteRGBDifference": @(absolute / (1024.0 * 768 * 3)), @"nativeParameterResponseVerified": @(verified)}];
+                @"meanAbsoluteRGBDifference": @(mean), @"repeatedBaselineMeanAbsoluteDifference": @(noise),
+                @"repeatedBaselineChangedPixels": @(repeatedChanged), @"nativeParameterResponseVerified": @(verified)}];
         }
         result[@"variants"] = variants;
         result[@"nativeRenderVerified"] = @(anyVerified);
