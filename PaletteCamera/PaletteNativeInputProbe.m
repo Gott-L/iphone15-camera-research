@@ -209,7 +209,7 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
 - (void)setOutputStyledPixelBuffer:(CVPixelBufferRef)buffer;
 @end
 @protocol PNINativeCurveConverter <NSObject>
-+ (NSData *)globalToneCurveDataFromCaptureMetadata:(NSData *)data error:(NSError **)error;
++ (NSData *)globalToneCurveDataFromCaptureMetadata:(NSData *)data error:(out NSError **)error;
 @end
 
 static BOOL PNIMethodABI(Class cls, NSString *name, BOOL classMethod, const char *returns, NSArray<NSString *> *arguments) {
@@ -414,7 +414,10 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
         }
         step(@"convert_capture_curve_with_native_neutrino");
         Class converter = NSClassFromString(@"_NUSemanticStyleProperties");
-        BOOL curveABI = PNIMethodABI(converter, @"globalToneCurveDataFromCaptureMetadata:error:", YES, "@", @[@"@", @"^@"]);
+        Method curveMethod = class_getClassMethod(converter, @selector(globalToneCurveDataFromCaptureMetadata:error:));
+        result[@"nativeCurveConverterClassPresent"] = @(converter != Nil);
+        result[@"nativeCurveConverterMethod"] = curveMethod ? @(method_getTypeEncoding(curveMethod)) : @"missing";
+        BOOL curveABI = PNIMethodABI(converter, @"globalToneCurveDataFromCaptureMetadata:error:", YES, "@", @[@"@", @"o^@"]);
         result[@"nativeCurveConversionABI"] = @(curveABI);
         if (!curveABI) { result[@"reason"] = @"Native capture-to-render curve conversion unavailable"; return result; }
         NSData *storedCurve = styles[@"3"];
