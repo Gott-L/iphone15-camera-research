@@ -123,14 +123,14 @@ static NSString *PaletteSHA(NSData *data) {
     NSDictionary *_status;
     NSString *_engine;
 }
-+ (NSDictionary<NSString *, id> *)probeNativeProcessorWithLog:(void (^)(NSDictionary<NSString *, id> *))log {
++ (NSDictionary<NSString *, id> *)probeNativeProcessorWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
     NSString *runID = NSUUID.UUID.UUIDString;
     NSMutableDictionary *result = [@{@"stage": @"native_processor_result", @"runID": runID,
         @"setupResourcesVerified": @NO, @"renderingTested": @NO, @"released": @NO, @"ispSession": @"nil",
         @"configurationPath": @"native nonaccelerated streaming"} mutableCopy];
     void (^step)(NSString *) = ^(NSString *name) {
         result[@"lastStep"] = name;
-        log(@{@"stage": @"native_processor_step", @"runID": runID, @"step": name});
+        eventLogger(@{@"stage": @"native_processor_step", @"runID": runID, @"step": name});
     };
     @try {
         step(@"load_system_bundle");
@@ -198,7 +198,7 @@ static NSString *PaletteSHA(NSData *data) {
         // Log before releasing the instance; its native dealloc performs cleanup.
         NSMutableDictionary *checkpoint = [result mutableCopy];
         checkpoint[@"stage"] = @"native_processor_setup_checkpoint";
-        log(checkpoint);
+        eventLogger(checkpoint);
         step(@"release_processor");
         processor = nil;
         result[@"released"] = @YES;
