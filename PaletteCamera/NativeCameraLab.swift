@@ -68,6 +68,12 @@ struct NativeCameraLab: View {
                             Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
                         }
                     }
+                    ForEach(Array(nativeProcessor.previewImages.enumerated()), id: \.offset) { index, image in
+                        VStack(alignment: .leading) {
+                            Text(["固定参考图", "原生输出：标准", "原生输出：暖色参数"][index]).font(.caption)
+                            Image(uiImage: image).resizable().scaledToFit()
+                        }
+                    }
                     Button("独立原生软件风格验证") { showSoftware = true }
                         .disabled(metadataAudit.running || nativeProcessor.running)
                     Button("重新读取能力与接口") { refresh() }
@@ -192,6 +198,7 @@ private final class NativeProcessorProbeModel: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var status = "尚未验证原生引擎初始化。"
     @Published private(set) var report = ""
+    @Published private(set) var previewImages: [UIImage] = []
     private let queue = DispatchQueue(label: "PaletteCamera.native-processor-probe")
 
     func startInputs(rendering: Bool) {
@@ -199,6 +206,7 @@ private final class NativeProcessorProbeModel: ObservableObject {
         running = true
         status = "正在核对固定参考样片…"
         report = ""
+        previewImages = []
         queue.async {
             let logger: ([String: Any]) -> Void = { event in
                 NativeLabLog.write(event)
@@ -216,8 +224,17 @@ private final class NativeProcessorProbeModel: ObservableObject {
             let passed = rendering ? "观察到原生风格引擎、Metal 处理和实际像素变化。实时相机、HDR 与输入解释仍待验证。"
                 : "4 项真实辅助图已完成原生解码，曲线结构已验证。线性数据含义及风格渲染尚待验证。"
             let message = success ? passed : "\(rendering ? "原生像素实验" : "输入验证")未通过：\(value["reason"] as? String ?? "请查看详细日志")"
+            var previews: [UIImage] = []
+            if rendering, let run = value["runID"] as? String, UUID(uuidString: run) != nil,
+               let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let directory = documents.appendingPathComponent("NativeRenderLab").appendingPathComponent(run)
+                let files = ["original.png", "appleLogInverse-engine-0.png", "appleLogInverse-engine-1.png"]
+                let loaded = files.compactMap { UIImage(contentsOfFile: directory.appendingPathComponent($0).path) }
+                if loaded.count == 3 { previews = loaded }
+            }
             DispatchQueue.main.async {
                 self.report = details
+                self.previewImages = previews
                 self.status = message
                 self.running = false
             }

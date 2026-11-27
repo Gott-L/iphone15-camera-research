@@ -208,6 +208,9 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
 - (void)setInputLearningTargetThumbnailPixelBuffer:(CVPixelBufferRef)buffer;
 - (void)setOutputStyledPixelBuffer:(CVPixelBufferRef)buffer;
 @end
+@protocol PNINativeCurveConverter <NSObject>
++ (NSData *)globalToneCurveDataFromCaptureMetadata:(NSData *)data error:(NSError **)error;
+@end
 
 static BOOL PNIMethodABI(Class cls, NSString *name, BOOL classMethod, const char *returns, NSArray<NSString *> *arguments) {
     Method method = classMethod ? class_getClassMethod(cls, NSSelectorFromString(name)) : class_getInstanceMethod(cls, NSSelectorFromString(name));
@@ -409,6 +412,27 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
         if (!abi || !PNITraceABI(metalMethod) || !PNITraceABI(engineMethod)) {
             result[@"reason"] = @"Unexpected native filter or process ABI; no rendering attempted"; return result;
         }
+        step(@"convert_capture_curve_with_native_neutrino");
+        Class converter = NSClassFromString(@"_NUSemanticStyleProperties");
+        BOOL curveABI = PNIMethodABI(converter, @"globalToneCurveDataFromCaptureMetadata:error:", YES, "@", @[@"@", @"^@"]);
+        result[@"nativeCurveConversionABI"] = @(curveABI);
+        if (!curveABI) { result[@"reason"] = @"Native capture-to-render curve conversion unavailable"; return result; }
+        NSData *storedCurve = styles[@"3"];
+        NSError *curveError = nil;
+        NSData *renderCurve = [(Class<PNINativeCurveConverter>)converter globalToneCurveDataFromCaptureMetadata:storedCurve error:&curveError];
+        if (renderCurve.length != 256 * sizeof(float) || curveError) {
+            result[@"reason"] = curveError.localizedDescription ?: @"Unexpected native float curve length"; return result;
+        }
+        float curveMinimum = INFINITY, curveMaximum = -INFINITY;
+        for (NSUInteger i=0; i<256; i++) {
+            float value; memcpy(&value, (const uint8_t *)renderCurve.bytes + i*sizeof(float), sizeof(float));
+            if (!isfinite(value)) { result[@"reason"] = @"Nonfinite native curve output"; return result; }
+            curveMinimum = MIN(curveMinimum,value); curveMaximum = MAX(curveMaximum,value);
+        }
+        result[@"nativeCurveConversion"] = @{@"sourceSHA256":PNISHA(storedCurve), @"sourceBytes":@(storedCurve.length),
+            @"outputSHA256":PNISHA(renderCurve), @"outputBytes":@(renderCurve.length), @"floatSamples":@256,
+            @"minimum":@(curveMinimum), @"maximum":@(curveMaximum), @"sourceWasModified":@NO,
+            @"evidence":@"NeutrinoCore 0x1c08a1de4 converts capture uint16 to linear float32; PhotoImaging curveImageWithData 0x1c7f6d2f0-0x1c7f6d394 consumes Rf"};
         linearP3 = CGColorSpaceCreateWithName(kCGColorSpaceLinearDisplayP3);
         outputSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CIContext *context = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()
@@ -450,8 +474,10 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
         for (NSString *variant in @[@"storedLinear", @"appleLogInverse"]) {
             step([@"render_" stringByAppendingString:variant]);
             CIImage *linear = images[@"linearThumbnail"];
-            if ([variant isEqual:@"appleLogInverse"]) linear = [linear imageByApplyingFilter:@"CIAppleLogToLinear"];
+            BOOL inverse = [variant isEqual:@"appleLogInverse"];
+            if (inverse) linear = [linear imageByApplyingFilter:@"CIAppleLogToLinear"];
             if (!linear) { [variants addObject:@{@"variant": variant, @"reason": @"Native linear decoder filter unavailable"}]; continue; }
+            if (inverse) {
             linear = [linear imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
                 @"inputRVector": [CIVector vectorWithX:1/gain Y:0 Z:0 W:0],
                 @"inputGVector": [CIVector vectorWithX:0 Y:1/gain Z:0 W:0],
@@ -460,6 +486,7 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
             linear = [linear imageByApplyingFilter:@"CIColorClamp" withInputParameters:@{
                 @"inputMinComponents": [CIVector vectorWithX:rangeMin Y:rangeMin Z:rangeMin W:0],
                 @"inputMaxComponents": [CIVector vectorWithX:rangeMax Y:rangeMax Z:rangeMax W:1]}];
+            }
             linear = [linear imageByColorMatchingColorSpaceToWorkingSpace:linearP3];
             NSMutableArray *runs = [NSMutableArray array]; NSMutableArray<NSData *> *pixels = [NSMutableArray array];
             BOOL allNative = YES;
@@ -474,7 +501,7 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
                         @"inputLinearThumbnailImage": PNIScaled(linear, bounds),
                         @"inputGainMapImage": [[CIImage imageWithColor:CIColor.blackColor] imageByCroppingToRect:bounds],
                         @"inputSceneType": styles[@"5"], @"inputStatistics": styles[@"6"], @"inputExtendedStatistics": styles[@"7"],
-                        @"inputBaselineExposure": styles[@"4"], @"inputTRCData": styles[@"3"],
+                        @"inputBaselineExposure": styles[@"4"], @"inputTRCData": renderCurve,
                         @"inputLightMapData": styles[@"c"], @"inputLinearLightMapData": styles[@"d"],
                         @"inputLightMapWidth": styles[@"e"], @"inputLightMapHeight": styles[@"f"],
                         @"baseGain": styles[@"h"], @"faceBasedGlobalExposureBoostRatio": styles[@"j"],
