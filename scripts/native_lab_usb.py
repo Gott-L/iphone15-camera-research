@@ -2,7 +2,7 @@
 """Restricted USB diagnostic commands for the Palette prototype (pymobiledevice3 11.64).
 
 No launch, other-app access, photo writes, system writes or arbitrary API dispatch.
-Open build 6 manually, enter the native camera lab and leave the phone unlocked.
+Open build 6 or later manually, enter the native camera lab and leave the phone unlocked.
 """
 import argparse
 import asyncio
@@ -12,7 +12,8 @@ import sys
 import uuid
 
 ACTIONS = ("inspect", "hardware", "openBaseline", "openStyles", "snapshot",
-           "sessionOn", "sessionOff", "showStylePicker", "close")
+           "sessionOn", "sessionOff", "showStylePicker", "close", "styleState",
+           "styleFormats", "syncStyles", "traceStylesOn", "traceStylesOff")
 
 
 async def main(args):
@@ -32,6 +33,8 @@ async def main(args):
         bundle, info = next(iter(matching.items()))
         if int(info.get("CFBundleVersion", "0")) < 6:
             raise RuntimeError("USB commands require build 6 or later")
+        if args.action in ("styleState", "styleFormats", "syncStyles", "traceStylesOn", "traceStylesOff") and int(info.get("CFBundleVersion", "0")) < 7:
+            raise RuntimeError("Style pipeline commands require build 7 or later")
         async with await HouseArrestService.create(client, bundle, documents_only=True) as house:
             root = None
             for candidate in ("/Documents/NativeCameraLab", "/NativeCameraLab"):
@@ -61,7 +64,10 @@ async def main(args):
                     raise RuntimeError("Unexpected diagnostic log larger than 1 MiB")
                 data = await house.get_file_contents(root + "/" + name)
                 report = json.loads(data)
-                (args.output / name).write_bytes(data)
+                local = args.output / name
+                if local.exists() and local.read_bytes() == data:
+                    continue
+                local.write_bytes(data)
                 # Keep console compact; complete evidence stays local.
                 print(json.dumps({"file": name, "stage": report.get("stage"),
                                   "timestamp": report.get("timestamp"),

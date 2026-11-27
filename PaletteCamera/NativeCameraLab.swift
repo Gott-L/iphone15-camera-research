@@ -59,6 +59,7 @@ struct NativeCameraLab: View {
             }
             .fullScreenCover(isPresented: $showNative, onDismiss: {
                 PaletteNativeBridge.restoreCapabilities()
+                PaletteStyleDiagnostics.stopTracing()
                 host = nil
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
@@ -104,6 +105,11 @@ struct NativeCameraLab: View {
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
         case "hardware": log(PaletteNativeBridge.inspectHardware())
+        case "styleState": host?.inspectStyles()
+        case "styleFormats": log(PaletteStyleDiagnostics.inventory())
+        case "syncStyles": host?.syncStyles()
+        case "traceStylesOn": host?.traceStyles(true)
+        case "traceStylesOff": host?.traceStyles(false)
         default: log(["commandID": id, "result": "unsupported action"]); return
         }
         log(["commandID": id, "action": action, "result": "dispatched; inspect subsequent logs for outcome"])
@@ -142,6 +148,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     var close: (() -> Void)?
     private var native: UIViewController?
     private var installed = false
+    private var styleTimer: Timer?
+    private var lastStyleData: Data?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -177,6 +185,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         ])
         child.didMove(toParent: self)
         view.layoutIfNeeded()
+        PaletteStyleDiagnostics.startTracing(controller: child)
+        inspectStyles()
+        styleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard UIApplication.shared.applicationState == .active else { return }
+            self?.inspectStyles(onlyChanges: true)
+        }
         snapshot(stage: "native_embedded")
         for seconds in [1.0, 3.0, 8.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.snapshot(stage: "native_after_\(Int(seconds))s") }
@@ -200,6 +214,32 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         guard let native else { return }
         NativeLabLog.write(PaletteNativeBridge.requestStylePicker(controller: native))
         snapshot(stage: "after_style_picker_request")
+    }
+
+    func inspectStyles(onlyChanges: Bool = false) {
+        guard let native else { return }
+        let report = PaletteStyleDiagnostics.inspect(controller: native)
+        guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
+        if !onlyChanges || data != lastStyleData { NativeLabLog.write(report); lastStyleData = data }
+    }
+
+    func syncStyles() {
+        guard let native else { return }
+        inspectStyles()
+        NativeLabLog.write(PaletteStyleDiagnostics.refresh(controller: native))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectStyles() }
+    }
+
+    func traceStyles(_ enabled: Bool) {
+        if enabled, let native { PaletteStyleDiagnostics.startTracing(controller: native) }
+        else { PaletteStyleDiagnostics.stopTracing() }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        styleTimer?.invalidate()
+        styleTimer = nil
+        PaletteStyleDiagnostics.stopTracing()
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

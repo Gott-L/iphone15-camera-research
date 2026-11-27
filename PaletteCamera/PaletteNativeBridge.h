@@ -10,4 +10,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)inspectHardware NS_SWIFT_NAME(inspectHardware());
 + (void)restoreCapabilities NS_SWIFT_NAME(restoreCapabilities());
 @end
+
+@interface PaletteStyleDiagnostics : NSObject
++ (NSDictionary<NSString *, id> *)inspectController:(UIViewController *)controller NS_SWIFT_NAME(inspect(controller:));
++ (NSDictionary<NSString *, id> *)inventory NS_SWIFT_NAME(inventory());
++ (NSDictionary<NSString *, id> *)refreshController:(UIViewController *)controller NS_SWIFT_NAME(refresh(controller:));
++ (void)startTracingController:(UIViewController *)controller NS_SWIFT_NAME(startTracing(controller:));
++ (void)stopTracing NS_SWIFT_NAME(stopTracing());
+@end
 NS_ASSUME_NONNULL_END
