@@ -188,6 +188,159 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
     return [image imageByApplyingTransform:CGAffineTransformMakeScale(target.size.width / extent.size.width, target.size.height / extent.size.height)];
 }
 
+// Native type 5 = learn | apply. Type 13 additionally generates its own target.
+// Here the target comes from the separately traced Apple PhotoImaging renderer.
+@protocol PNIFullProcessor <NSObject>
++ (id)getDefaultProcessorConfigurationForStreaming;
+- (id)initWithOptionalMetalCommandQueue:(id<MTLCommandQueue>)queue;
+- (void)setConfiguration:(id)configuration;
+- (void)setInputOutput:(id)inputOutput;
+- (int)setup;
+- (int)prepareToProcess:(unsigned)type;
+- (int)process;
+- (int)finishProcessing;
+@end
+@protocol PNIFullInputOutput <NSObject>
+- (void)setInputSmartStyle:(id)style;
+- (void)setInputUnstyledPixelBuffer:(CVPixelBufferRef)buffer;
+- (void)setInputUnstyledThumbnailPixelBuffer:(CVPixelBufferRef)buffer;
+- (void)setInputLearningTargetPixelBuffer:(CVPixelBufferRef)buffer;
+- (void)setInputLearningTargetThumbnailPixelBuffer:(CVPixelBufferRef)buffer;
+- (void)setOutputStyledPixelBuffer:(CVPixelBufferRef)buffer;
+@end
+
+static BOOL PNIMethodABI(Class cls, NSString *name, BOOL classMethod, const char *returns, NSArray<NSString *> *arguments) {
+    Method method = classMethod ? class_getClassMethod(cls, NSSelectorFromString(name)) : class_getInstanceMethod(cls, NSSelectorFromString(name));
+    NSMethodSignature *sig = method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+    if (!sig || sig.numberOfArguments != 2 + arguments.count || strcmp(sig.methodReturnType, returns)) return NO;
+    for (NSUInteger i = 0; i < arguments.count; i++) if (strcmp([sig getArgumentTypeAtIndex:i+2], arguments[i].UTF8String)) return NO;
+    return YES;
+}
+static CVPixelBufferRef PNIRGBABuffer(NSData *rgba) {
+    if (rgba && rgba.length != 1024 * 768 * 4) return NULL;
+    CVPixelBufferRef buffer = NULL;
+    NSDictionary *attributes = @{(id)kCVPixelBufferMetalCompatibilityKey:@YES, (id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+    if (CVPixelBufferCreate(NULL, 1024, 768, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes, &buffer)) return NULL;
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+    if (CVPixelBufferLockBaseAddress(buffer, 0)) { CVPixelBufferRelease(buffer); return NULL; }
+    const uint8_t *src = rgba.bytes;
+    uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
+    for (size_t y = 0; y < 768; y++) {
+        uint8_t *row = base + y * CVPixelBufferGetBytesPerRow(buffer);
+        for (size_t x = 0; x < 1024; x++) {
+            if (!src) { memset(row+x*4, 0xa5, 4); continue; }
+            size_t i = (y*1024+x)*4;
+            row[x*4] = src[i+2]; row[x*4+1] = src[i+1]; row[x*4+2] = src[i]; row[x*4+3] = src[i+3];
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    return buffer;
+}
+static NSData *PNIReadRGBA(CVPixelBufferRef buffer) {
+    if (!buffer || CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly)) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:1024*768*4];
+    uint8_t *out = data.mutableBytes;
+    const uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
+    for (size_t y=0; y<768; y++) {
+        const uint8_t *row = base+y*CVPixelBufferGetBytesPerRow(buffer);
+        for (size_t x=0; x<1024; x++) {
+            size_t i=(y*1024+x)*4;
+            out[i]=row[x*4+2]; out[i+1]=row[x*4+1]; out[i+2]=row[x*4]; out[i+3]=row[x*4+3];
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return data;
+}
+static BOOL PNISaveRGBA(NSData *data, NSURL *url, CGColorSpaceRef space) {
+    if (data.length != 1024*768*4) return NO;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    CGImageRef image = CGImageCreate(1024, 768, 8, 32, 4096, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, NULL, false, kCGRenderingIntentDefault);
+    CGImageDestinationRef destination = image ? CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL) : NULL;
+    if (destination) CGImageDestinationAddImage(destination, image, NULL);
+    BOOL saved = destination && CGImageDestinationFinalize(destination);
+    if (destination) CFRelease(destination);
+    if (image) CGImageRelease(image);
+    if (provider) CGDataProviderRelease(provider);
+    return saved;
+}
+static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSData **rendered) {
+    NSMutableDictionary *report = [@{@"verified":@NO, @"processingType":@5,
+        @"scope":@"Native bundle learn/apply using an independently rendered Apple target; source primary may already be styled"} mutableCopy];
+    CVPixelBufferRef input = NULL, goal = NULL, output = NULL;
+    __attribute__((objc_precise_lifetime)) id<PNIFullProcessor> processor = nil;
+    @try {
+        NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/VideoProcessors/SmartStyleV1.bundle"];
+        NSError *error = nil;
+        if (!bundle || (!bundle.isLoaded && ![bundle loadAndReturnError:&error])) { report[@"reason"] = error.localizedDescription ?: @"Bundle load failed"; return report; }
+        Class cls = [bundle classNamed:@"CMISmartStyleProcessorV1"];
+        Class ioClass = [bundle classNamed:@"CMISmartStyleProcessorInputOutputV1"];
+        BOOL abi = cls && ioClass && [[NSBundle bundleForClass:cls].bundlePath isEqual:bundle.bundlePath];
+        abi &= PNIMethodABI(cls, @"getDefaultProcessorConfigurationForStreaming", YES, "@", @[]);
+        abi &= PNIMethodABI(cls, @"initWithOptionalMetalCommandQueue:", NO, "@", @[@"@"]);
+        for (NSString *name in @[@"setConfiguration:", @"setInputOutput:"]) abi &= PNIMethodABI(cls, name, NO, "v", @[@"@"]);
+        for (NSString *name in @[@"setup", @"process", @"finishProcessing"]) abi &= PNIMethodABI(cls, name, NO, "i", @[]);
+        abi &= PNIMethodABI(cls, @"prepareToProcess:", NO, "i", @[@"I"]);
+        abi &= PNIMethodABI(ioClass, @"setInputSmartStyle:", NO, "v", @[@"@"]);
+        for (NSString *name in @[@"setInputUnstyledPixelBuffer:", @"setInputUnstyledThumbnailPixelBuffer:", @"setInputLearningTargetPixelBuffer:", @"setInputLearningTargetThumbnailPixelBuffer:", @"setOutputStyledPixelBuffer:"]) {
+            abi &= PNIMethodABI(ioClass, name, NO, "v", @[@(@encode(CVPixelBufferRef))]);
+        }
+        report[@"abiValidated"] = @(abi);
+        if (!abi) { report[@"reason"] = @"Unexpected native bundle input/output ABI"; return report; }
+        input = PNIRGBABuffer(source); goal = PNIRGBABuffer(target); output = PNIRGBABuffer(nil);
+        if (!input || !goal || !output) { report[@"reason"] = @"Native BGRA buffer allocation failed"; return report; }
+        id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+        processor = [(id<PNIFullProcessor>)[cls alloc] initWithOptionalMetalCommandQueue:queue];
+        if (!processor || !queue) { report[@"reason"] = @"Native processor initializer failed"; return report; }
+        [processor setConfiguration:[(Class<PNIFullProcessor>)cls getDefaultProcessorConfigurationForStreaming]];
+        int setup = [processor setup]; report[@"setupStatus"] = @(setup);
+        if (setup) return report;
+        int prepare = [processor prepareToProcess:5]; report[@"prepareStatus"] = @(prepare);
+        if (prepare) return report;
+        NSMutableDictionary *flags = [NSMutableDictionary dictionary];
+        for (NSString *name in @[@"_shouldGenerateTarget", @"_shouldLearn", @"_shouldApply", @"_shouldIntegrate"]) {
+            Ivar ivar = class_getInstanceVariable(cls, name.UTF8String);
+            if (!ivar || strcmp(ivar_getTypeEncoding(ivar), "B")) { report[@"reason"] = @"Unknown native processing flag ABI"; return report; }
+            const uint8_t *bytes = (const uint8_t *)(__bridge void *)processor;
+            flags[name] = @(*(const BOOL *)(bytes + ivar_getOffset(ivar)));
+        }
+        report[@"nativeFlags"] = flags;
+        if ([flags[@"_shouldGenerateTarget"] boolValue] || ![flags[@"_shouldLearn"] boolValue] || ![flags[@"_shouldApply"] boolValue]) {
+            report[@"reason"] = @"Native processing type did not select external-target learn/apply"; return report;
+        }
+        id<PNIFullInputOutput> io = [[ioClass alloc] init];
+        [io setInputSmartStyle:style];
+        [io setInputUnstyledPixelBuffer:input]; [io setInputUnstyledThumbnailPixelBuffer:input];
+        [io setInputLearningTargetPixelBuffer:goal]; [io setInputLearningTargetThumbnailPixelBuffer:goal];
+        [io setOutputStyledPixelBuffer:output]; [processor setInputOutput:io];
+        unsigned before = atomic_load(&PNIEngineCalls);
+        int status = [processor process]; report[@"processStatus"] = @(status);
+        report[@"engineCalls"] = @(atomic_load(&PNIEngineCalls) - before);
+        int finish = [processor finishProcessing]; report[@"finishStatus"] = @(finish);
+        NSData *data = PNIReadRGBA(output);
+        size_t sentinel = 0; uint8_t minimum = 255, maximum = 0;
+        const uint8_t *p = data.bytes;
+        for (size_t i=0; i<data.length; i+=4) {
+            sentinel += p[i]==0xa5 && p[i+1]==0xa5 && p[i+2]==0xa5 && p[i+3]==0xa5;
+            for (size_t c=0; c<3; c++) { minimum=MIN(minimum,p[i+c]); maximum=MAX(maximum,p[i+c]); }
+        }
+        report[@"sentinelPixels"] = @(sentinel); report[@"minimumRGB"] = @(minimum); report[@"maximumRGB"] = @(maximum);
+        report[@"pixelSHA256"] = data ? PNISHA(data) : @"missing";
+        BOOL verified = !status && !finish && [report[@"engineCalls"] unsignedIntValue] > 0 && data.length==1024*768*4 && !sentinel && maximum>minimum;
+        report[@"verified"] = @(verified);
+        if (verified && rendered) *rendered = data;
+    } @catch (NSException *exception) {
+        report[@"exception"] = exception.name; report[@"reason"] = exception.reason ?: @"Native bundle exception";
+    } @finally {
+        processor = nil;
+        if (input) CVPixelBufferRelease(input);
+        if (goal) CVPixelBufferRelease(goal);
+        if (output) CVPixelBufferRelease(output);
+    }
+    return report;
+}
+
+
 @implementation PaletteNativeInputProbe
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
     NSString *runID = NSUUID.UUID.UUIDString;
@@ -265,6 +418,19 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
         }
         CGRect bounds = CGRectMake(0, 0, 1024, 768);
         primary = PNIScaled(primary, bounds);
+        NSMutableData *originalPixels = [NSMutableData dataWithLength:1024*768*4];
+        [context render:primary toBitmap:originalPixels.mutableBytes rowBytes:4096 bounds:bounds format:kCIFormatRGBA8 colorSpace:outputSpace];
+        NSURL *renderRoot = [[root URLByDeletingLastPathComponent] URLByAppendingPathComponent:[@"NativeRenderLab/" stringByAppendingString:runID] isDirectory:YES];
+        NSError *directoryError = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtURL:renderRoot withIntermediateDirectories:YES attributes:nil error:&directoryError]) {
+            result[@"reason"] = directoryError.localizedDescription; return result;
+        }
+        result[@"outputDirectory"] = [@"NativeRenderLab/" stringByAppendingString:runID];
+        result[@"originalPNGWritten"] = @(PNISaveRGBA(originalPixels, [renderRoot URLByAppendingPathComponent:@"original.png"], outputSpace));
+        result[@"pipeline"] = @"PISemanticStyleFilter -> CMISmartStyleMetalRendererV1 -> native target -> CMISmartStyleProcessorV1 type 5 -> CMIStyleEngineProcessor learn/apply";
+        result[@"photoPathUsesSeparateEngine"] = @NO;
+        result[@"photoPathEvidence"] = @"D37 PISemanticStyleRenderer prepareProcessor 0x1c7f68270-0x1c7f68544 constructs only CMISmartStyleMetalRendererV1";
+        result[@"nativeTypeEvidence"] = @"D37 CMISmartStyleProcessorV1 prepareToProcess 0x15d0-0x15f8: 8 generates target, 1 learns, 2 integrates, 4 applies";
         NSDictionary *encoding = styles[@"i"];
         double gain = [encoding[@"Gain"] doubleValue];
         double rangeMin = [encoding[@"OriginalRangeMin"] doubleValue], rangeMax = [encoding[@"OriginalRangeMax"] doubleValue];
@@ -325,19 +491,37 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
                     NSMutableData *data = [NSMutableData dataWithLength:1024 * 768 * 4];
                     memset(data.mutableBytes, 0xa5, data.length);
                     if (output) [context render:output toBitmap:data.mutableBytes rowBytes:1024 * 4 bounds:bounds format:kCIFormatRGBA8 colorSpace:outputSpace];
-                    unsigned metal = atomic_load(&PNIMetalCalls), engine = atomic_load(&PNIEngineCalls), failures = atomic_load(&PNINativeFailures);
+                    unsigned metal = atomic_load(&PNIMetalCalls);
+                    NSString *targetName = [NSString stringWithFormat:@"%@-target-%lu.png", variant, (unsigned long)index];
+                    BOOL targetSaved = PNISaveRGBA(data, [renderRoot URLByAppendingPathComponent:targetName], outputSpace);
+                    NSString *targetSHA = PNISHA(data);
+                    Class styleClass = NSClassFromString(@"CMISmartStyleV1");
+                    id style = [[styleClass alloc] init];
+                    [style setValue:cast forKey:@"castType"];
+                    [style setValue:(altered ? @0.75 : @0) forKey:@"toneBias"];
+                    [style setValue:(altered ? @-0.75 : @0) forKey:@"colorBias"];
+                    [style setValue:@1 forKey:@"castIntensity"];
+                    step([NSString stringWithFormat:@"native_bundle_learn_apply_%@_%lu", variant, (unsigned long)index]);
+                    NSData *enginePixels = nil;
+                    NSDictionary *engineReport = PNIFullEngine(originalPixels, data, style, &enginePixels);
+                    NSString *engineName = [NSString stringWithFormat:@"%@-engine-%lu.png", variant, (unsigned long)index];
+                    BOOL engineSaved = enginePixels && PNISaveRGBA(enginePixels, [renderRoot URLByAppendingPathComponent:engineName], outputSpace);
+                    if (enginePixels) data = [enginePixels mutableCopy];
+                    unsigned engine = atomic_load(&PNIEngineCalls), failures = atomic_load(&PNINativeFailures);
                     uint8_t minimum = 255, maximum = 0; size_t sentinel = 0;
                     const uint8_t *b = data.bytes;
                     for (NSUInteger p = 0; p < data.length; p += 4) {
                         for (NSUInteger c = 0; c < 3; c++) { minimum = MIN(minimum, b[p+c]); maximum = MAX(maximum, b[p+c]); }
                         sentinel += b[p] == 0xa5 && b[p+1] == 0xa5 && b[p+2] == 0xa5 && b[p+3] == 0xa5;
                     }
-                    BOOL verified = output && metal > 0 && engine > 0 && failures == 0 && maximum > minimum && sentinel == 0;
+                    BOOL verified = output && metal > 0 && engine > 0 && [engineReport[@"verified"] boolValue] && engineSaved && targetSaved && failures == 0 && maximum > minimum && sentinel == 0;
                     NSDictionary *record = @{@"variant": variant, @"index": @(index), @"tone": altered ? @0.75 : @0,
                         @"color": altered ? @-0.75 : @0, @"cast": cast, @"useStyleEngine": [filter valueForKey:@"useStyleEngine"],
                         @"milliseconds": @((CACurrentMediaTime() - started) * 1000), @"metalProcessCalls": @(metal),
                         @"styleEngineProcessCalls": @(engine), @"nativeFailures": @(failures), @"pixelSHA256": PNISHA(data),
-                        @"minimumRGB": @(minimum), @"maximumRGB": @(maximum), @"sentinelPixels": @(sentinel), @"verified": @(verified)};
+                        @"minimumRGB": @(minimum), @"maximumRGB": @(maximum), @"sentinelPixels": @(sentinel), @"verified": @(verified),
+                        @"nativeEngine": engineReport, @"nativeTargetPixelSHA256": targetSHA,
+                        @"targetPNG": targetName, @"targetPNGWritten": @(targetSaved), @"enginePNG": engineName, @"enginePNGWritten": @(engineSaved)};
                     allNative &= verified; [runs addObject:record]; [pixels addObject:data];
                     eventLogger(@{@"stage": @"native_render_output", @"runID": runID, @"output": record});
                 }
@@ -365,7 +549,7 @@ static CIImage *PNIScaled(CIImage *image, CGRect target) {
         }
         result[@"variants"] = variants;
         result[@"nativeRenderVerified"] = @(anyVerified);
-        result[@"reason"] = anyVerified ? @"Observed native engine and Metal processing with real pixel differences; linear variant correctness, HDR, original-style reversal and live capture remain unverified"
+        result[@"reason"] = anyVerified ? @"Observed separate native target rendering and bundle learn/apply with real pixel differences; linear variant correctness, HDR, original-style reversal and live capture remain unverified"
             : @"Native rendering or parameter-response evidence incomplete; inspect trace counts and output records";
     } @catch (NSException *exception) {
         result[@"exception"] = exception.name; result[@"reason"] = exception.reason ?: @"Native render exception";

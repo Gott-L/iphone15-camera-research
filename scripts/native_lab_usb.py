@@ -111,6 +111,30 @@ async def main(args):
                                 json.loads(data)
                             (local_root / name).write_bytes(data)
                         print(json.dumps({"syntheticRun": run_id, "local": str(local_root)}))
+            if args.native_render:
+                render_root = root.rsplit("/", 1)[0] + "/NativeRenderLab"
+                if await house.exists(render_root):
+                    runs = [name for name in await house.listdir(render_root)
+                            if re.fullmatch(r"[0-9A-Fa-f-]{36}", name)]
+                    if len(runs) > 20:
+                        raise RuntimeError("Native render run count exceeds bounded collection limit")
+                    allowed = ["original.png"] + [f"{variant}-{kind}-{i}.png"
+                        for variant in ("storedLinear", "appleLogInverse")
+                        for kind in ("target", "engine") for i in range(3)]
+                    for run_id in runs:
+                        local_root = args.output / "NativeRenderLab" / run_id
+                        local_root.mkdir(parents=True, exist_ok=True)
+                        for name in allowed:
+                            remote = render_root + "/" + run_id + "/" + name
+                            if not await house.exists(remote):
+                                continue
+                            if int((await house.stat(remote))["st_size"]) > 8 * 1024 * 1024:
+                                raise RuntimeError("Unexpected native PNG larger than 8 MiB")
+                            data = await house.get_file_contents(remote)
+                            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                                raise RuntimeError("Invalid native output PNG")
+                            (local_root / name).write_bytes(data)
+                        print(json.dumps({"nativeRenderRun": run_id, "local": str(local_root)}))
     finally:
         await client.close()
 
@@ -127,6 +151,7 @@ if __name__ == "__main__":
     parser.add_argument("--color", type=float)
     parser.add_argument("--intensity", type=float)
     parser.add_argument("--synthetic", action="store_true", help="Collect only generated color-chart reports/PNGs, never live camera images")
+    parser.add_argument("--native-render", action="store_true", help="Collect only fixed-reference diagnostic PNGs from NativeRenderLab, never camera captures")
     args = parser.parse_args()
     if not 0 <= args.wait <= 12:
         parser.error("wait must be 0..12 seconds")

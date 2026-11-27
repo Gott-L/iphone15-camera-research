@@ -59,7 +59,7 @@ struct NativeCameraLab: View {
                         .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text("只读取 USB 放入本 App 的固定参考样片，解码原生线性缩略图与语义辅助图；不访问系统照片。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("验证原生引擎实际像素输出") { probeNativeInputs(rendering: true) }
+                    Button("验证原生目标与风格学习输出") { probeNativeInputs(rendering: true) }
                         .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text("离线调用苹果拍后风格引擎，追踪原生处理调用并对比真实像素。尚不代表实时相机或 HDR 已适配。")
                         .font(.caption).foregroundStyle(.secondary)
