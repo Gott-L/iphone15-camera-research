@@ -715,7 +715,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "18";
+				"CURRENT_PROJECT_VERSION" = "19";
 			};
 			"name" = "Debug";
 		};
@@ -732,7 +732,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "18";
+				"CURRENT_PROJECT_VERSION" = "19";
 			};
 			"name" = "Release";
 		};
@@ -789,6 +789,7 @@
 		"4C67363B1901E4E1BCF61001" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.palettecamera.tests";
 				"PRODUCT_NAME" = "PaletteCameraTests";
 				"GENERATE_INFOPLIST_FILE" = "YES";
@@ -805,6 +806,7 @@
 		"0B29F8094FAC85B3BB079E84" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.palettecamera.tests";
 				"PRODUCT_NAME" = "PaletteCameraTests";
 				"GENERATE_INFOPLIST_FILE" = "YES";

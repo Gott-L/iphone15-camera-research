@@ -141,13 +141,27 @@ static NSDictionary *PaletteInputSummary(id value) {
 @implementation PaletteStyleDiagnostics
 + (NSDictionary *)inspectPhoto:(AVCapturePhoto *)photo {
     id privateMetadata = PaletteRead(photo, @"privateClientMetadata");
+    BOOL privatePresent = privateMetadata && privateMetadata != NSNull.null;
+    // AVCapturePhotoPrivateClientMetadata is an object, not NSDictionary. An
+    // unsupported summary must not be reported as absence of that object.
+    NSDictionary *privateReport = @{@"present":@(privatePresent),
+        @"class":privatePresent ? NSStringFromClass([privateMetadata class]) : @"nil",
+        @"inferenceAttachments":PaletteInputSummary(PaletteRead(privateMetadata, @"inferenceAttachments")),
+        @"detectedObjectInfo":PaletteInputSummary(PaletteRead(privateMetadata, @"detectedObjectInfo"))};
+    id internal = PaletteRead(photo, @"internal");
+    id rawMetadata = nil;
+    if ([NSStringFromClass([internal class]) isEqualToString:@"AVCapturePhotoInternal"]) {
+        Ivar ivar = class_getInstanceVariable([internal class], "metadata");
+        const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+        if (type && type[0] == '@') { rawMetadata = object_getIvar(internal, ivar); }
+    }
     NSMutableArray *mattes = NSMutableArray.new;
     for (AVSemanticSegmentationMatteType type in @[AVSemanticSegmentationMatteTypeSkin, AVSemanticSegmentationMatteTypeHair, AVSemanticSegmentationMatteTypeTeeth, AVSemanticSegmentationMatteTypeGlasses]) {
         AVSemanticSegmentationMatte *matte = [photo semanticSegmentationMatteForType:type];
         if (matte) { [mattes addObject:@{@"type":type,@"width":@(CVPixelBufferGetWidth(matte.mattingImage)),@"height":@(CVPixelBufferGetHeight(matte.mattingImage))}]; }
     }
     return @{@"stage":@"native_photo_input", @"captureID":[@(photo.resolvedSettings.uniqueID) stringValue],
-        @"semanticMattes":mattes, @"publicMetadata":PaletteInputSummary(photo.metadata), @"privateMetadata":PaletteInputSummary(privateMetadata),
+        @"semanticMattes":mattes, @"publicMetadata":PaletteInputSummary(photo.metadata), @"privateMetadata":privateReport, @"internalMetadata":PaletteInputSummary(rawMetadata),
         @"hasPixelBuffer":@(photo.pixelBuffer != NULL), @"hasPreviewPixelBuffer":@(photo.previewPixelBuffer != NULL),
         @"hasDepth":@(photo.depthData != nil), @"hasPortraitMatte":@(photo.portraitEffectsMatte != nil),
         @"scope":@"Actual capture metadata only; no donor auxiliaries, metadata values or image pixels exported"};
@@ -163,7 +177,7 @@ static NSDictionary *PaletteInputSummary(id value) {
     for (NSString *suffix in @[@"LTMThumbnail", @"PreLTMThumbnail", @"SmartStyleStreamingUnstyledThumbnail", @"SmartStyleStreamingLinearThumbnail", @"SmartStyleStreamingLearnedCoefficients", @"HumanFullBodiesMask", @"HumanSkinsMask", @"SkyMask", @"PostColorProcessingThumbnail", @"WeightSegmentMap"]) {
         CFStringRef *key = handle ? dlsym(handle, [[@"BWAttachedMediaKey_" stringByAppendingString:suffix] UTF8String]) : NULL;
         const void *item = getMedia && key && *key ? getMedia(sample, *key) : NULL;
-        NSMutableDictionary *entry = [@{@"keyResolved":@(key && *key), @"present":@(item != NULL)} mutableCopy];
+        NSMutableDictionary *entry = [@{@"keyResolved":@(key && *key), @"present":item ? @YES : (key && *key ? @NO : NSNull.null), @"resolution":key && *key ? @"resolved" : @"unresolved; absence cannot be concluded"} mutableCopy];
         if (item) {
             CFTypeID type = CFGetTypeID(item);
             CVPixelBufferRef pixel = NULL;

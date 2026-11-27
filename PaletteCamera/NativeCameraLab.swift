@@ -87,6 +87,7 @@ struct NativeCameraLab: View {
             .navigationTitle("原生相机适配")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .task {
+                UIApplication.shared.isIdleTimerDisabled = true
                 // Ignore commands left over from a prior lab visit or process.
                 if let data = try? Data(contentsOf: URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")),
                    let old = try? JSONSerialization.jsonObject(with: data) as? [String: String] { lastCommandID = old["id"] }
@@ -131,6 +132,7 @@ struct NativeCameraLab: View {
         }
         .onDisappear {
             metadataAudit.cancel()
+            UIApplication.shared.isIdleTimerDisabled = false
             if !showNative { PaletteNativeBridge.restoreCapabilities() }
             if !showSoftware { software.stop() }
         }
@@ -475,6 +477,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        UIApplication.shared.isIdleTimerDisabled = true
         guard !installed else { return }
         installed = true
         snapshot(stage: "host_visible_before_native_init")
@@ -548,6 +551,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
         styleTimer?.invalidate()
         styleTimer = nil
         PaletteStyleDiagnostics.stopTracing()

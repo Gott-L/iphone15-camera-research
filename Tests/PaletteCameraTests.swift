@@ -164,6 +164,28 @@ final class PaletteCameraTests: XCTestCase {
         do { _ = try await SlowMotionExport.makeCopy(from:url, sourceFPS:120); XCTFail("False high-frame-rate source accepted") } catch { }
     }
 
+    @MainActor
+    func testNativeStylePickerUsesChromeActionOutsideViewHierarchy() throws {
+        let chrome = PickerChromeStub()
+        let host = PickerHostStub(viewfinder:PickerViewfinderStub(chrome:chrome))
+        host.loadViewIfNeeded()
+        let result = PaletteNativeBridge.requestStylePicker(controller:host)
+        XCTAssertEqual(chrome.requests,1)
+        XCTAssertEqual(result["path"] as? String,"chromeConfigurator.showSmartStyleExpanded")
+        XCTAssertEqual(result["result"] as? String,"native style expansion requested")
+        XCTAssertNotNil(result["limitation"],"Returning from a UI method must not assert rendered success")
+    }
+
+    @MainActor
+    func testNativeStylePickerRejectsWrongReturnABI() throws {
+        let chrome = PickerWrongABIStub()
+        let host = PickerHostStub(viewfinder:PickerViewfinderStub(chrome:chrome))
+        host.loadViewIfNeeded()
+        let result = PaletteNativeBridge.requestStylePicker(controller:host)
+        XCTAssertEqual(chrome.requests,0,"A BOOL getter must not be called through a void action ABI")
+        XCTAssertEqual(result["result"] as? String,"verified view/selector combination not found")
+    }
+
     private func movieFrame(seconds:Double) throws -> CMSampleBuffer {
         var pixel: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault,64,48,kCVPixelFormatType_32BGRA,
@@ -205,4 +227,22 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return output as Data
     }
+}
+
+private final class PickerChromeStub: NSObject {
+    private(set) var requests = 0
+    @objc func showSmartStyleExpanded() { requests += 1 }
+}
+private final class PickerWrongABIStub: NSObject {
+    private(set) var requests = 0
+    @objc func showSmartStyleExpanded() -> Bool { requests += 1; return true }
+}
+private final class PickerViewfinderStub: NSObject {
+    @objc let chromeConfigurator:NSObject
+    init(chrome:NSObject) { chromeConfigurator=chrome; super.init() }
+}
+private final class PickerHostStub: UIViewController {
+    @objc let viewfinderViewController:NSObject
+    init(viewfinder:NSObject) { viewfinderViewController=viewfinder; super.init(nibName:nil,bundle:nil) }
+    required init?(coder:NSCoder) { fatalError("Not used") }
 }

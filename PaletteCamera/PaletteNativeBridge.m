@@ -11,6 +11,21 @@ static id PaletteCapabilities;
 static NSMutableDictionary<NSString *, id> *PaletteOriginalFlags;
 static NSString *PaletteLoadError;
 
+// Fixed getter allowlist at the call sites below. Validate ABI before dispatch.
+static id PaletteUIObject(id target, NSString *name) {
+    SEL selector = NSSelectorFromString(name);
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 || signature.methodReturnType[0] != '@') { return nil; }
+    return ((id (*)(id, SEL))objc_msgSend)(target, selector);
+}
+static BOOL PaletteUIVoid(id target, NSString *name) {
+    SEL selector = NSSelectorFromString(name);
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 || strcmp(signature.methodReturnType, "v") != 0) { return NO; }
+    ((void (*)(id, SEL))objc_msgSend)(target, selector);
+    return YES;
+}
+
 @implementation PaletteNativeBridge
 + (NSDictionary *)setAutomaticSession:(BOOL)enabled controller:(UIViewController *)controller {
     @try {
@@ -33,6 +48,19 @@ static NSString *PaletteLoadError;
 + (NSDictionary *)requestStylePicker:(UIViewController *)controller {
     @try {
         if (!controller.isViewLoaded) { return @{@"result": @"view not loaded"}; }
+        // iOS 26's SwiftUI Chrome does not place CAMFullscreenViewfinder in the
+        // visible UIView tree. Use the native configurator's own expansion action.
+        id viewfinder = PaletteUIObject(controller, @"viewfinderViewController");
+        id chrome = PaletteUIObject(viewfinder, @"chromeConfigurator");
+        if (PaletteUIVoid(chrome, @"showSmartStyleExpanded")) {
+            return @{@"result":@"native style expansion requested", @"path":@"chromeConfigurator.showSmartStyleExpanded",
+                @"limitation":@"Native UI action returned; visibility and rendered pixels still require observation"};
+        }
+        id fullscreen = PaletteUIObject(viewfinder, @"_fullscreenViewfinder");
+        if (PaletteUIVoid(fullscreen, @"_showSmartStylePicker")) {
+            return @{@"result":@"native style expansion requested", @"path":@"viewfinder._fullscreenViewfinder._showSmartStylePicker",
+                @"limitation":@"Native UI action returned; visibility and rendered pixels still require observation"};
+        }
         NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:controller.view];
         NSUInteger visited = 0;
         while (queue.count && visited++ < 500) {

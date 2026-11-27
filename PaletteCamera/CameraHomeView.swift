@@ -111,13 +111,14 @@ struct CameraHomeView: View {
             if id != nil { camera.stop() }
         }
         .onChange(of: exposure) { _, value in camera.setExposure(value) }
+        .onChange(of: camera.isRunning) { _, running in UIApplication.shared.isIdleTimerDisabled = running }
         .onChange(of: camera.mode) { _, _ in cancelCountdown() }
         .onChange(of: showLibrary) { _, showing in
             if showing { camera.stop() }
             else if pendingRecord == nil, model.editor == nil { camera.start() }
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { cancelCountdown() } }
-        .onDisappear { cancelCountdown() }
+        .onDisappear { cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
