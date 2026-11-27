@@ -311,7 +311,9 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
         id<PNIFullInputOutput> io = [[ioClass alloc] init];
         [io setInputSmartStyle:style];
         [io setInputUnstyledPixelBuffer:input]; [io setInputUnstyledThumbnailPixelBuffer:input];
-        [io setInputLearningTargetPixelBuffer:goal]; [io setInputLearningTargetThumbnailPixelBuffer:goal];
+        // A supplied thumbnail must exactly match the native engine's size.
+        // Passing only the full target invokes Apple's own downscaling branch.
+        [io setInputLearningTargetPixelBuffer:goal]; [io setInputLearningTargetThumbnailPixelBuffer:NULL];
         [io setOutputStyledPixelBuffer:output]; [processor setInputOutput:io];
         unsigned before = atomic_load(&PNIEngineCalls);
         int status = [processor process]; report[@"processStatus"] = @(status);
