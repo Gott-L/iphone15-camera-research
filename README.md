@@ -4,7 +4,7 @@
 
 ## 当前验证状态
 
-已完成 Windows 结构检查和 GitHub macOS/Xcode 16.4 云构建。2026-11-26 的 Actions run 45849752053：5 项模拟器测试全部通过，iPhoneOS Release 编译与未签名 IPA 打包成功。构建提交为 b7bd7cea719f40ae4234cfc9df3df29093399307。IPA 仍需签名；未在目标 iPhone 上安装或验证摄影风格。没有苹果摄影风格实时取景预览，也没有证明复现 iPhone 16 色彩或降噪算法。
+build 5 已通过 GitHub macOS/Xcode 16.4 编译、6 项模拟器测试及 IPA 依赖验证，并由用户签名覆盖安装。目标 iPhone15,4 / iOS 26.2 / 23C55 已验证全屏取景、48MP HEIC，以及风格副本在系统照片中使用原生二维调色盘、保存后重开继续编辑。build 6 增加原生控制器容器和 USB 诊断通道；其编译及真机状态单独记录，不能从代码存在推定成功。拍前苹果摄影风格实时预览及 iPhone 16 色彩/降噪算法仍未验证成功。
 
 ## 使用流程
 
@@ -16,7 +16,7 @@
 6. “允许 SDR”默认关闭。开启只放宽辅助数据移植条件，不会生成 HDR。失败会显示原因，并保留 App 内原片。
 7. “导出原片与配方供研究”通过系统分享面板导出原文件、配方和诊断 JSON。诊断包含运行系统、实际编码尺寸、EXIF 方向和两个 eligibility 结果。原片可能保留原有拍摄信息，导出给谁由你选择。
 
-相机的 2× 使用物理主摄裁切变焦，不是独立光学长焦。请求最大受支持的 12/48MP 类尺寸；48MP 的实际像素约为 48.8 百万。24MP 融合及 Live/deferred 交付未启用，实际输出尺寸以拍摄后的诊断为准。微距与额外硬件能力无法通过此 App 增加。
+相机的 2× 使用物理主摄裁切变焦，不是独立光学长焦。请求最大受支持的 12/48MP 类尺寸；48MP 的实际像素约为 48.8 百万。24MP 融合及 Live/deferred 交付未启用，实际输出尺寸以拍摄后的诊断为准。空间照片/视频、微距、超广角自动对焦作为独立实验继续探测，未宣称增加了光学或机械能力；所有原始硬件配置与标定保持不变。
 
 重要照片请主动导出。删除 App 会同时删除其本地原片。App 通过 Files 文件共享开放自己的 Documents 目录，不需要相册全库读取权限。
 
@@ -46,7 +46,7 @@ xcodebuild test -project PaletteCamera.xcodeproj -scheme PaletteCamera \
   -derivedDataPath work/Simulator CODE_SIGNING_ALLOWED=NO
 ```
 
-测试覆盖 EXIF 方向只应用一次、强度 0、导出解码和尺寸、修改配方不改原片字节、框架资源路径。测试不能替代相机、权限、HDR 辅助数据或系统照片风格编辑的实机检查。
+测试覆盖 EXIF 方向只应用一次、强度 0、导出解码和尺寸、修改配方不改原片字节、框架资源路径及实验容器归档保留原片。测试不能替代相机、权限、HDR 辅助数据或系统照片风格编辑的实机检查。
 
 ### 无签名设备构建
 
@@ -56,7 +56,7 @@ xcodebuild build -project PaletteCamera.xcodeproj -scheme PaletteCamera \
   -derivedDataPath work/Device CODE_SIGNING_ALLOWED=NO
 ```
 
-`.github/workflows/ios.yml` 在 `macos-15` 上执行结构验证、选择可用 iPhone 模拟器跑测试、编译设备 App，然后打包 `PaletteCamera-unsigned.ipa`。这是未签名构建产物；普通 iPhone 不能直接安装，仍需合适的签名与部署流程。工程和用户明确批准的公开派生资源已上传私有研究仓库，原始照片、固件与配对记录未上传；没有安装手机 App 或写入照片。
+`.github/workflows/ios.yml` 在 `macos-15` 上执行结构验证、选择可用 iPhone 模拟器跑测试、编译设备 App，然后打包 `PaletteCamera-unsigned.ipa`。这是未签名构建产物，安装前需本地签名。工程和用户明确批准的公开派生资源已上传私有研究仓库；原始照片、固件与配对记录未上传。已获用户授权安装独立测试 App、添加少量实验照片，原始照片不替换、不删除。
 
 添加、删除 Swift 文件后重新运行生成器。`--check` 模式验证现有 PBX 工程与源文件清单一致。生成器只使用 Python 标准库。
 
