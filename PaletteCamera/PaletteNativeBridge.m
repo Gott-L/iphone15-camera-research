@@ -126,6 +126,40 @@ static NSString *PaletteLoadError;
             if ([controller respondsToSelector:NSSelectorFromString(key)]) {
                 id value = [controller valueForKey:key];
                 properties[[key stringByAppendingString:@"Class"]] = value ? NSStringFromClass([value class]) : @"nil";
+                if ([key isEqualToString:@"captureController"] && value) {
+                    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+                    for (NSString *getter in @[@"_didCompleteInitialConfiguration", @"isCaptureAvailable",
+                        @"_isFailedConfigurationPreventingCapture", @"isConfigurationAvailable", @"isPreviewDisabled",
+                        @"isInterrupted", @"activePrimaryConstituentDeviceType", @"preferredPrimaryConstituentDeviceType"]) {
+                        if ([value respondsToSelector:NSSelectorFromString(getter)]) {
+                            id scalar = [value valueForKey:getter];
+                            if ([scalar isKindOfClass:NSNumber.class]) { state[getter] = scalar; }
+                        }
+                    }
+                    if ([value respondsToSelector:NSSelectorFromString(@"videoPreviewLayer")]) {
+                        id layer = [value valueForKey:@"videoPreviewLayer"];
+                        if ([layer isKindOfClass:AVCaptureVideoPreviewLayer.class]) {
+                            AVCaptureSession *session = ((AVCaptureVideoPreviewLayer *)layer).session;
+                            state[@"previewSessionPresent"] = @(session != nil);
+                            if (session) {
+                                state[@"previewSessionRunning"] = @(session.isRunning);
+                                state[@"previewSessionInterrupted"] = @(session.isInterrupted);
+                                NSMutableArray *inputs = [NSMutableArray array];
+                                for (AVCaptureInput *input in session.inputs) {
+                                    if ([input isKindOfClass:AVCaptureDeviceInput.class]) {
+                                        AVCaptureDevice *device = ((AVCaptureDeviceInput *)input).device;
+                                        if ([device hasMediaType:AVMediaTypeVideo]) {
+                                            [inputs addObject:@{@"deviceType": device.deviceType, @"position": @(device.position),
+                                                @"virtual": @(device.isVirtualDevice), @"zoom": @(device.videoZoomFactor)}];
+                                        }
+                                    }
+                                }
+                                state[@"videoInputs"] = inputs;
+                            }
+                        }
+                    }
+                    properties[@"captureState"] = state;
+                }
                 if ([value isKindOfClass:UIViewController.class]) {
                     UIViewController *child = value;
                     properties[[key stringByAppendingString:@"ViewLoaded"]] = @(child.isViewLoaded);

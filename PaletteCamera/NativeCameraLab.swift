@@ -200,7 +200,7 @@ final class NativeCameraHost: UIViewController {
     func snapshot(stage: String) {
         var event = PaletteNativeBridge.diagnose(controller: native ?? self)
         event["stage"] = stage
-        event["hostFrame"] = NSStringFromCGRect(view.frame)
+        event["hostFrame"] = NSCoder.string(for: view.frame)
         NativeLabLog.write(event)
     }
 
