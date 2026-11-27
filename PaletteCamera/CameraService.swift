@@ -216,15 +216,20 @@ final class CameraService: NSObject, ObservableObject {
 
     func setSemanticInputs(_ enabled: Bool) {
         sessionQueue.async {
-            guard self.selectedMode == .photo, self.captureState == nil, let device = self.videoInput?.device else { return }
+            guard self.selectedMode == .photo, self.captureState == nil, self.isConfigured else { return }
             let old = self.selectedSemanticInputs
             self.selectedSemanticInputs = enabled
             do {
                 self.session.beginConfiguration()
                 defer { self.session.commitConfiguration() }
-                try self.configurePhotoOutput(for: device)
+                try self.changeInput(to: self.selectedLens)
+                if let device = self.videoInput?.device { try self.configurePhotoOutput(for:device) }
                 self.publish { $0.semanticInputsEnabled = enabled }
-            } catch { self.selectedSemanticInputs = old; self.report(error.localizedDescription) }
+            } catch {
+                self.selectedSemanticInputs = old
+                try? self.changeInput(to:self.selectedLens)
+                self.report(error.localizedDescription)
+            }
         }
     }
 
@@ -278,7 +283,8 @@ final class CameraService: NSObject, ObservableObject {
                 }
                 guard let device = self.videoInput?.device else { return }
                 try device.lockForConfiguration()
-                let base = self.selectedLens == .ultraWide ? 0.5 : 1.0
+                let base = self.selectedLens == .ultraWide ? 0.5 : (device.deviceType == .builtInDualWideCamera ?
+                    1 / (device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2) : 1.0)
                 let actual = min(max(CGFloat(zoom / base), device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
                 device.videoZoomFactor = actual
                 device.unlockForConfiguration()
@@ -586,8 +592,10 @@ final class CameraService: NSObject, ObservableObject {
     private func changeInput(to lens: CameraLens) throws {
         guard let previous = videoInput else { throw CameraError.inputUnavailable }
         // 1× and 2× share the same physical main camera.
+        let wantsVirtual = selectedSemanticInputs && selectedMode == .photo &&
+            AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back) != nil
         if (selectedLens == .wide || selectedLens == .telephoto2x),
-           (lens == .wide || lens == .telephoto2x) {
+           (lens == .wide || lens == .telephoto2x), previous.device.isVirtualDevice == wantsVirtual {
             try configureDevice(previous.device, lens: lens)
             return
         }
@@ -602,7 +610,9 @@ final class CameraService: NSObject, ObservableObject {
         session.addInput(replacement)
         do {
             try configureDevice(replacement.device, lens: lens)
-            if selectedMode == .photo { try configurePhotoOutput(for: replacement.device) }
+            if selectedMode == .photo {
+                if session.outputs.contains(photoOutput) { try configurePhotoOutput(for: replacement.device) }
+            }
             else { try configureVideoDevice(replacement.device) }
         } catch {
             session.removeInput(replacement)
@@ -619,7 +629,10 @@ final class CameraService: NSObject, ObservableObject {
         case .ultraWide:
             device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
         case .wide, .telephoto2x:
-            device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            if selectedSemanticInputs, selectedMode == .photo {
+                device = AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back)
+                    ?? AVCaptureDevice.default(.builtInWideAngleCamera, for:.video, position:.back)
+            } else { device = AVCaptureDevice.default(.builtInWideAngleCamera, for:.video, position:.back) }
         case .front:
             device = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
@@ -631,7 +644,9 @@ final class CameraService: NSObject, ObservableObject {
     private func configureDevice(_ device: AVCaptureDevice, lens: CameraLens) throws {
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
-        let requestedZoom: CGFloat = lens == .telephoto2x ? 2 : 1
+        let wideBase = device.deviceType == .builtInDualWideCamera ?
+            (device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2) : 1
+        let requestedZoom = CGFloat((lens == .telephoto2x ? 2.0 : 1.0) * wideBase)
         device.videoZoomFactor = min(max(requestedZoom, device.minAvailableVideoZoomFactor),
                                      device.maxAvailableVideoZoomFactor)
         if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -671,7 +686,7 @@ final class CameraService: NSObject, ObservableObject {
             photoOutput.isPortraitEffectsMatteDeliveryEnabled = selectedSemanticInputs && photoOutput.isDepthDataDeliveryEnabled
         }
         photoOutput.enabledSemanticSegmentationMatteTypes = selectedSemanticInputs ? photoOutput.availableSemanticSegmentationMatteTypes : []
-        NativeLabLog.write(["stage":"native_photo_output_configuration", "depthSupported":photoOutput.isDepthDataDeliverySupported,
+        NativeLabLog.write(["stage":"native_photo_output_configuration", "deviceType":device.deviceType.rawValue,"virtual":device.isVirtualDevice,"deviceZoom":device.videoZoomFactor, "depthSupported":photoOutput.isDepthDataDeliverySupported,
             "portraitMatteSupported":photoOutput.isPortraitEffectsMatteDeliverySupported,
             "availableSemanticMattes":photoOutput.availableSemanticSegmentationMatteTypes.map(\.rawValue),
             "enabledSemanticMattes":photoOutput.enabledSemanticSegmentationMatteTypes.map(\.rawValue),
@@ -751,6 +766,16 @@ final class CameraService: NSObject, ObservableObject {
     private func reconfigureOutput() throws {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
+        // A depth/semantic photo session may use the device's own dual-wide input.
+        // Return movie modes to the physical wide camera for high frame rates.
+        if let device = videoInput?.device, selectedLens == .wide || selectedLens == .telephoto2x {
+            let wantsVirtual = selectedSemanticInputs && selectedMode == .photo &&
+                AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back) != nil
+            if device.isVirtualDevice != wantsVirtual {
+                for output in session.outputs { session.removeOutput(output) }
+                try changeInput(to:selectedLens)
+            }
+        }
         try configureOutputWithinConfiguration()
     }
 
