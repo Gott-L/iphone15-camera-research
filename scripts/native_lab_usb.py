@@ -16,7 +16,7 @@ import uuid
 ACTIONS = ("inspect", "hardware", "openBaseline", "openStyles", "snapshot",
            "sessionOn", "sessionOff", "showStylePicker", "close", "styleState",
            "styleFormats", "syncStyles", "traceStylesOn", "traceStylesOff", "softwareInspect", "softwareProbe",
-           "softwareOpen", "softwareLive", "softwareStyle", "softwareStop", "nativeProcessorProbe", "nativeProcessorPrepare", "nativeInputProbe")
+           "softwareOpen", "softwareLive", "softwareStyle", "softwareStop", "nativeProcessorProbe", "nativeProcessorPrepare", "nativeInputProbe", "nativeRenderProbe")
 
 
 async def main(args):
@@ -46,6 +46,8 @@ async def main(args):
             raise RuntimeError("Native preparation probe requires build 12 or later")
         if args.action == "nativeInputProbe" and int(info.get("CFBundleVersion", "0")) < 13:
             raise RuntimeError("Native reference input probe requires build 13 or later")
+        if args.action == "nativeRenderProbe" and int(info.get("CFBundleVersion", "0")) < 14:
+            raise RuntimeError("Native pixel rendering probe requires build 14 or later")
         async with await HouseArrestService.create(client, bundle, documents_only=True) as house:
             root = None
             for candidate in ("/Documents/NativeCameraLab", "/NativeCameraLab"):

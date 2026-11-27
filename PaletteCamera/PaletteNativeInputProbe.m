@@ -4,6 +4,12 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <math.h>
 #import <string.h>
+#import <CoreImage/CoreImage.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <stdatomic.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSString *PNISHA(NSData *data) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -59,7 +65,8 @@ static NSDictionary *PNIPixelDescription(CVPixelBufferRef image) {
     return result;
 }
 
-static NSDictionary *PNIDecode(NSDictionary *component) {
+static NSDictionary *PNIDecode(NSDictionary *component, CVPixelBufferRef *output) {
+    if (output) *output = NULL;
     NSMutableDictionary *result = [@{@"role": component[@"role"] ?: @"unknown", @"decoded": @NO,
         @"itemID": component[@"itemID"] ?: @0} mutableCopy];
     NSData *hvcc = component[@"hvcC"], *encoded = component[@"encodedSample"];
@@ -144,6 +151,7 @@ static NSDictionary *PNIDecode(NSDictionary *component) {
                 && CVPixelBufferGetHeight(decoded.image) == [component[@"height"] unsignedIntegerValue];
             result[@"dimensionsMatch"] = @(dimensionsMatch);
             result[@"decoded"] = @(dimensionsMatch);
+            if (output && dimensionsMatch) *output = CVPixelBufferRetain(decoded.image);
         }
     }
     if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
@@ -154,7 +162,213 @@ static NSDictionary *PNIDecode(NSDictionary *component) {
     return result;
 }
 
+static IMP PNIMetalOriginal, PNIEngineOriginal;
+static atomic_uint PNIMetalCalls, PNIEngineCalls, PNINativeFailures;
+static int PNIMetalTrace(id object, SEL selector) {
+    atomic_fetch_add(&PNIMetalCalls, 1);
+    int status = ((int (*)(id, SEL))PNIMetalOriginal)(object, selector);
+    if (status) atomic_fetch_add(&PNINativeFailures, 1);
+    return status;
+}
+static int PNIEngineTrace(id object, SEL selector) {
+    atomic_fetch_add(&PNIEngineCalls, 1);
+    int status = ((int (*)(id, SEL))PNIEngineOriginal)(object, selector);
+    if (status) atomic_fetch_add(&PNINativeFailures, 1);
+    return status;
+}
+static BOOL PNITraceABI(Method method) {
+    if (!method || method_getNumberOfArguments(method) != 2) return NO;
+    char type[32]; method_getReturnType(method, type, sizeof(type));
+    return strcmp(type, "i") == 0;
+}
+static CIImage *PNIScaled(CIImage *image, CGRect target) {
+    CGRect extent = image.extent;
+    if (CGRectIsEmpty(extent) || CGRectIsInfinite(extent)) return nil;
+    image = [image imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x, -extent.origin.y)];
+    return [image imageByApplyingTransform:CGAffineTransformMakeScale(target.size.width / extent.size.width, target.size.height / extent.size.height)];
+}
+
 @implementation PaletteNativeInputProbe
++ (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
+    NSString *runID = NSUUID.UUID.UUIDString;
+    NSMutableDictionary *result = [@{@"stage": @"native_render_result", @"runID": runID,
+        @"nativeRenderVerified": @NO, @"linearInterpretationVerified": @NO, @"liveCaptureVerified": @NO,
+        @"scope": @"Offline native PhotoImaging style-engine diagnostic; SDR output, original primary may already contain a style"} mutableCopy];
+    void (^step)(NSString *) = ^(NSString *name) {
+        result[@"lastStep"] = name;
+        eventLogger(@{@"stage": @"native_render_step", @"runID": runID, @"step": name});
+    };
+    CVPixelBufferRef buffers[4] = {NULL, NULL, NULL, NULL};
+    Method metalMethod = NULL, engineMethod = NULL;
+    BOOL tracing = NO;
+    CGColorSpaceRef linearP3 = NULL, outputSpace = NULL;
+    @try {
+        step(@"validate_fixed_render_inputs");
+        NSURL *root = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"NativeInputLab"];
+        NSData *source = [NSData dataWithContentsOfURL:[root URLByAppendingPathComponent:@"reference.heic"]];
+        NSData *fixtureData = [NSData dataWithContentsOfURL:[root URLByAppendingPathComponent:@"fixture.plist"]];
+        if (source.length != 1121480 || fixtureData.length != 126204 ||
+            ![PNISHA(source) isEqual:@"fd31ada6e66c3176fb3acf7e5639459c5ad2cfff88ce69e9b09d081a6d3d6a5e"] ||
+            ![PNISHA(fixtureData) isEqual:@"663e443060282604f6768c67d3262406d7d8203ccd95c560fb28d15466d514cd"]) {
+            result[@"reason"] = @"Fixed render fixture unavailable or changed"; return result;
+        }
+        NSDictionary *fixture = [NSPropertyListSerialization propertyListWithData:fixtureData options:0 format:NULL error:NULL];
+        NSDictionary *styles = [NSPropertyListSerialization propertyListWithData:fixture[@"stylesData"] options:0 format:NULL error:NULL];
+        result[@"sourceSHA256"] = PNISHA(source);
+        result[@"stylesSHA256"] = PNISHA(fixture[@"stylesData"]);
+        step(@"decode_original_auxiliaries_for_render");
+        NSMutableDictionary *images = [NSMutableDictionary dictionary];
+        NSArray *components = fixture[@"components"];
+        if (components.count != 4) { result[@"reason"] = @"Expected four source auxiliaries"; return result; }
+        for (NSUInteger i = 0; i < 4; i++) {
+            NSDictionary *decoded = PNIDecode(components[i], &buffers[i]);
+            if (!buffers[i] || ![decoded[@"decoded"] boolValue]) {
+                result[@"reason"] = @"A genuine auxiliary failed to decode"; result[@"failedComponent"] = decoded; return result;
+            }
+            images[components[i][@"role"]] = [CIImage imageWithCVPixelBuffer:buffers[i] options:@{kCIImageColorSpace: NSNull.null}];
+        }
+        step(@"load_native_photoimaging");
+        static void *photoHandle, *imagingHandle;
+        if (!photoHandle) photoHandle = dlopen("/System/Library/PrivateFrameworks/PhotoImaging.framework/PhotoImaging", RTLD_LAZY | RTLD_LOCAL);
+        if (!imagingHandle) imagingHandle = dlopen("/System/Library/PrivateFrameworks/CMImaging.framework/CMImaging", RTLD_LAZY | RTLD_LOCAL);
+        Class filterClass = NSClassFromString(@"PISemanticStyleFilter");
+        if (!photoHandle || !imagingHandle || ![filterClass isSubclassOfClass:CIFilter.class]) {
+            result[@"reason"] = @"Native PhotoImaging semantic filter unavailable"; return result;
+        }
+        NSMutableDictionary *signatures = [NSMutableDictionary dictionary];
+        NSArray *objectKeys = @[@"inputImage", @"inputSubjectMatteImage", @"inputSkinMatteImage", @"inputSkyMatteImage", @"inputLinearThumbnailImage", @"inputGainMapImage", @"inputCast", @"inputSceneType", @"inputStatistics", @"inputExtendedStatistics", @"inputTRCData", @"inputSRLCurveParameter", @"inputLightMapData", @"inputLinearLightMapData", @"inputLightMapWidth", @"inputLightMapHeight", @"brightnessValue", @"baseGain", @"faceBasedGlobalExposureBoostRatio"];
+        BOOL abi = YES;
+        for (NSString *key in [objectKeys arrayByAddingObjectsFromArray:@[@"inputToneBias", @"inputColorBias", @"inputIntensity", @"inputBaselineExposure", @"useStyleEngine"]]) {
+            NSString *setter = [NSString stringWithFormat:@"set%@%@:", [[key substringToIndex:1] uppercaseString], [key substringFromIndex:1]];
+            Method method = class_getInstanceMethod(filterClass, NSSelectorFromString(setter));
+            signatures[setter] = method ? @(method_getTypeEncoding(method)) : @"missing";
+            NSMethodSignature *signature = method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+            const char *expected = [key isEqual:@"useStyleEngine"] ? "B" : ([objectKeys containsObject:key] ? "@" : "d");
+            abi &= signature && signature.numberOfArguments == 3 && strcmp(signature.methodReturnType, "v") == 0;
+            if (signature && signature.numberOfArguments == 3) abi &= strcmp([signature getArgumentTypeAtIndex:2], expected) == 0;
+        }
+        result[@"filterMethods"] = signatures;
+        metalMethod = class_getInstanceMethod(NSClassFromString(@"CMISmartStyleMetalRendererV1"), @selector(process));
+        engineMethod = class_getInstanceMethod(NSClassFromString(@"CMIStyleEngineProcessor"), @selector(process));
+        result[@"traceABIValidated"] = @(PNITraceABI(metalMethod) && PNITraceABI(engineMethod));
+        if (!abi || !PNITraceABI(metalMethod) || !PNITraceABI(engineMethod)) {
+            result[@"reason"] = @"Unexpected native filter or process ABI; no rendering attempted"; return result;
+        }
+        linearP3 = CGColorSpaceCreateWithName(kCGColorSpaceLinearDisplayP3);
+        outputSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIContext *context = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()
+            options:@{kCIContextWorkingColorSpace: (__bridge id)linearP3, kCIContextOutputColorSpace: (__bridge id)outputSpace}];
+        CIImage *primary = [CIImage imageWithData:source options:@{kCIImageApplyOrientationProperty: @NO}];
+        result[@"primaryExtent"] = NSStringFromCGRect(primary.extent);
+        if (!primary || fabs(primary.extent.size.width / primary.extent.size.height - 4.0 / 3.0) > 0.001) {
+            result[@"reason"] = @"Unexpected primary orientation/aspect; refusing to misalign source masks"; return result;
+        }
+        CGRect bounds = CGRectMake(0, 0, 1024, 768);
+        primary = PNIScaled(primary, bounds);
+        NSDictionary *encoding = styles[@"i"];
+        double gain = [encoding[@"Gain"] doubleValue];
+        double rangeMin = [encoding[@"OriginalRangeMin"] doubleValue], rangeMax = [encoding[@"OriginalRangeMax"] doubleValue];
+        if (!isfinite(gain) || gain <= 0 || !isfinite(rangeMin) || !isfinite(rangeMax) || rangeMax <= rangeMin) {
+            result[@"reason"] = @"Missing genuine encoded-linear range/gain"; return result;
+        }
+        result[@"linearEncodingMetadata"] = encoding;
+        result[@"linearPreprocessingEvidence"] = @"D37 PISemanticStyleRenderNode 0x1c7ee2fd0-0x1c7ee3218: optional CIAppleLogToLinear, divide by Gain, clamp original range, linear-P3 matching";
+        result[@"gainMapMode"] = @"Native SDR render-node black map, matching 0x1c7ee36a0-0x1c7ee3704; HDR equivalence untested";
+        PNIMetalOriginal = method_setImplementation(metalMethod, (IMP)PNIMetalTrace);
+        PNIEngineOriginal = method_setImplementation(engineMethod, (IMP)PNIEngineTrace);
+        tracing = YES;
+        NSMutableArray *variants = [NSMutableArray array];
+        BOOL anyVerified = NO;
+        for (NSString *variant in @[@"storedLinear", @"appleLogInverse"]) {
+            step([@"render_" stringByAppendingString:variant]);
+            CIImage *linear = images[@"linearThumbnail"];
+            if ([variant isEqual:@"appleLogInverse"]) linear = [linear imageByApplyingFilter:@"CIAppleLogToLinear"];
+            if (!linear) { [variants addObject:@{@"variant": variant, @"reason": @"Native linear decoder filter unavailable"}]; continue; }
+            linear = [linear imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
+                @"inputRVector": [CIVector vectorWithX:1/gain Y:0 Z:0 W:0],
+                @"inputGVector": [CIVector vectorWithX:0 Y:1/gain Z:0 W:0],
+                @"inputBVector": [CIVector vectorWithX:0 Y:0 Z:1/gain W:0],
+                @"inputAVector": [CIVector vectorWithX:0 Y:0 Z:0 W:1]}];
+            linear = [linear imageByApplyingFilter:@"CIColorClamp" withInputParameters:@{
+                @"inputMinComponents": [CIVector vectorWithX:rangeMin Y:rangeMin Z:rangeMin W:0],
+                @"inputMaxComponents": [CIVector vectorWithX:rangeMax Y:rangeMax Z:rangeMax W:1]}];
+            linear = [linear imageByColorMatchingColorSpaceToWorkingSpace:linearP3];
+            NSMutableArray *runs = [NSMutableArray array]; NSMutableArray<NSData *> *pixels = [NSMutableArray array];
+            BOOL allNative = YES;
+            for (NSUInteger index = 0; index < 2; index++) {
+                @autoreleasepool {
+                    CIFilter *filter = [[filterClass alloc] init];
+                    NSDictionary *values = @{@"inputImage": primary,
+                        @"inputSubjectMatteImage": PNIScaled(images[@"personMatte"], bounds),
+                        @"inputSkinMatteImage": PNIScaled(images[@"skinMatte"], bounds),
+                        @"inputSkyMatteImage": PNIScaled(images[@"skyMatte"], bounds),
+                        @"inputLinearThumbnailImage": PNIScaled(linear, bounds),
+                        @"inputGainMapImage": [[CIImage imageWithColor:CIColor.blackColor] imageByCroppingToRect:bounds],
+                        @"inputSceneType": styles[@"5"], @"inputStatistics": styles[@"6"], @"inputExtendedStatistics": styles[@"7"],
+                        @"inputBaselineExposure": styles[@"4"], @"inputTRCData": styles[@"3"],
+                        @"inputLightMapData": styles[@"c"], @"inputLinearLightMapData": styles[@"d"],
+                        @"inputLightMapWidth": styles[@"e"], @"inputLightMapHeight": styles[@"f"],
+                        @"baseGain": styles[@"h"], @"faceBasedGlobalExposureBoostRatio": styles[@"j"],
+                        @"inputToneBias": index ? @0.75 : @0, @"inputColorBias": index ? @-0.75 : @0,
+                        @"inputIntensity": @1, @"useStyleEngine": @YES};
+                    for (NSString *key in values) [filter setValue:values[key] forKey:key];
+                    void *castPointer = dlsym(imagingHandle, index ? "CMISmartStyleCastTypeWarmAuthentic" : "CMISmartStyleCastTypeStandard");
+                    NSString *cast = castPointer ? *((id __unsafe_unretained *)castPointer) : nil;
+                    if (!cast) { result[@"reason"] = @"Native cast constant missing"; return result; }
+                    [filter setValue:cast forKey:@"inputCast"];
+                    if (styles[@"8"]) [filter setValue:styles[@"8"] forKey:@"inputSRLCurveParameter"];
+                    atomic_store(&PNIMetalCalls, 0); atomic_store(&PNIEngineCalls, 0); atomic_store(&PNINativeFailures, 0);
+                    CFTimeInterval started = CACurrentMediaTime();
+                    CIImage *output = filter.outputImage;
+                    NSMutableData *data = [NSMutableData dataWithLength:1024 * 768 * 4];
+                    memset(data.mutableBytes, 0xa5, data.length);
+                    if (output) [context render:output toBitmap:data.mutableBytes rowBytes:1024 * 4 bounds:bounds format:kCIFormatRGBA8 colorSpace:outputSpace];
+                    unsigned metal = atomic_load(&PNIMetalCalls), engine = atomic_load(&PNIEngineCalls), failures = atomic_load(&PNINativeFailures);
+                    uint8_t minimum = 255, maximum = 0; size_t sentinel = 0;
+                    const uint8_t *b = data.bytes;
+                    for (NSUInteger p = 0; p < data.length; p += 4) {
+                        for (NSUInteger c = 0; c < 3; c++) { minimum = MIN(minimum, b[p+c]); maximum = MAX(maximum, b[p+c]); }
+                        sentinel += b[p] == 0xa5 && b[p+1] == 0xa5 && b[p+2] == 0xa5 && b[p+3] == 0xa5;
+                    }
+                    BOOL verified = output && metal > 0 && engine > 0 && failures == 0 && maximum > minimum && sentinel == 0;
+                    NSDictionary *record = @{@"variant": variant, @"index": @(index), @"tone": index ? @0.75 : @0,
+                        @"color": index ? @-0.75 : @0, @"cast": cast, @"useStyleEngine": [filter valueForKey:@"useStyleEngine"],
+                        @"milliseconds": @((CACurrentMediaTime() - started) * 1000), @"metalProcessCalls": @(metal),
+                        @"styleEngineProcessCalls": @(engine), @"nativeFailures": @(failures), @"pixelSHA256": PNISHA(data),
+                        @"minimumRGB": @(minimum), @"maximumRGB": @(maximum), @"sentinelPixels": @(sentinel), @"verified": @(verified)};
+                    allNative &= verified; [runs addObject:record]; [pixels addObject:data];
+                    eventLogger(@{@"stage": @"native_render_output", @"runID": runID, @"output": record});
+                }
+            }
+            size_t changed = 0; double absolute = 0;
+            if (pixels.count == 2) {
+                const uint8_t *a = pixels[0].bytes, *b = pixels[1].bytes;
+                for (NSUInteger p = 0; p < pixels[0].length; p += 4) {
+                    BOOL differs = NO;
+                    for (NSUInteger c = 0; c < 3; c++) { int delta = abs((int)a[p+c] - (int)b[p+c]); absolute += delta; differs |= delta != 0; }
+                    changed += differs;
+                }
+            }
+            BOOL verified = allNative && changed > 0;
+            anyVerified |= verified;
+            [variants addObject:@{@"variant": variant, @"outputs": runs, @"changedPixels": @(changed),
+                @"meanAbsoluteRGBDifference": @(absolute / (1024.0 * 768 * 3)), @"nativeParameterResponseVerified": @(verified)}];
+        }
+        result[@"variants"] = variants;
+        result[@"nativeRenderVerified"] = @(anyVerified);
+        result[@"reason"] = anyVerified ? @"Observed native engine and Metal processing with real pixel differences; linear variant correctness, HDR, original-style reversal and live capture remain unverified"
+            : @"Native rendering or parameter-response evidence incomplete; inspect trace counts and output records";
+    } @catch (NSException *exception) {
+        result[@"exception"] = exception.name; result[@"reason"] = exception.reason ?: @"Native render exception";
+    } @finally {
+        if (tracing) { method_setImplementation(metalMethod, PNIMetalOriginal); method_setImplementation(engineMethod, PNIEngineOriginal); }
+        result[@"traceRestored"] = @YES;
+        for (NSUInteger i = 0; i < 4; i++) if (buffers[i]) CVPixelBufferRelease(buffers[i]);
+        if (linearP3) CGColorSpaceRelease(linearP3);
+        if (outputSpace) CGColorSpaceRelease(outputSpace);
+    }
+    return result;
+}
 + (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
     NSString *runID = NSUUID.UUID.UUIDString;
     NSMutableDictionary *result = [@{@"stage": @"native_input_result", @"runID": runID,
@@ -222,7 +436,7 @@ static NSDictionary *PNIDecode(NSDictionary *component) {
         NSMutableArray *decoded = [NSMutableArray array]; BOOL allDecoded = YES;
         for (NSDictionary *component in fixture[@"components"]) {
             step([@"decode_" stringByAppendingString:component[@"role"]]);
-            NSDictionary *entry = PNIDecode(component);
+            NSDictionary *entry = PNIDecode(component, NULL);
             allDecoded &= [entry[@"decoded"] boolValue];
             [decoded addObject:entry];
             eventLogger(@{@"stage": @"native_input_component", @"runID": runID, @"component": entry});

@@ -59,6 +59,10 @@ struct NativeCameraLab: View {
                         .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text("只读取 USB 放入本 App 的固定参考样片，解码原生线性缩略图与语义辅助图；不访问系统照片。")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("验证原生引擎实际像素输出") { probeNativeInputs(rendering: true) }
+                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                    Text("离线调用苹果拍后风格引擎，追踪原生处理调用并对比真实像素。尚不代表实时相机或 HDR 已适配。")
+                        .font(.caption).foregroundStyle(.secondary)
                     if !nativeProcessor.report.isEmpty {
                         DisclosureGroup("查看原生引擎详细日志") {
                             Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
@@ -133,9 +137,9 @@ struct NativeCameraLab: View {
         nativeProcessor.start(preparing: preparing)
     }
 
-    private func probeNativeInputs() {
+    private func probeNativeInputs(rendering: Bool = false) {
         guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
-        nativeProcessor.startInputs()
+        nativeProcessor.startInputs(rendering: rendering)
     }
 
     private func pollCommand() {
@@ -166,6 +170,7 @@ struct NativeCameraLab: View {
         case "nativeProcessorProbe": probeNativeProcessor()
         case "nativeProcessorPrepare": probeNativeProcessor(preparing: true)
         case "nativeInputProbe": probeNativeInputs()
+        case "nativeRenderProbe": probeNativeInputs(rendering: true)
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
         case "softwareOpen", "softwareLive":
@@ -189,25 +194,28 @@ private final class NativeProcessorProbeModel: ObservableObject {
     @Published private(set) var report = ""
     private let queue = DispatchQueue(label: "PaletteCamera.native-processor-probe")
 
-    func startInputs() {
+    func startInputs(rendering: Bool) {
         guard !running else { return }
         running = true
         status = "正在核对固定参考样片…"
         report = ""
         queue.async {
-            let value = PaletteNativeInputProbe.run(log: { event in
+            let logger: ([String: Any]) -> Void = { event in
                 NativeLabLog.write(event)
                 if let step = event["step"] as? String {
-                    let text = step.hasPrefix("decode_") ? "正在解码原生辅助图：\(step.dropFirst(7))…" : "正在检查真实样片和原生元数据…"
+                    let text = step.hasPrefix("render_") ? "正在执行原生风格像素实验：\(step.dropFirst(7))…"
+                        : (step.hasPrefix("decode_") ? "正在解码原生辅助图：\(step.dropFirst(7))…" : "正在检查真实样片和原生元数据…")
                     DispatchQueue.main.async { self.status = text }
                 }
-            })
+            }
+            let value = rendering ? PaletteNativeInputProbe.render(log: logger) : PaletteNativeInputProbe.run(log: logger)
             NativeLabLog.write(value)
             let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
             let details = data.map { String(decoding: $0, as: UTF8.self) } ?? "请通过 USB 读取详细日志。"
-            let success = (value["inputDecodingVerified"] as? NSNumber)?.boolValue == true && value["exception"] == nil
-            let message = success ? "4 项真实辅助图已完成原生解码，曲线结构已验证。线性数据含义及风格渲染尚待验证。"
-                : "输入验证未通过：\(value["reason"] as? String ?? "请查看详细日志")"
+            let success = (value[rendering ? "nativeRenderVerified" : "inputDecodingVerified"] as? NSNumber)?.boolValue == true && value["exception"] == nil
+            let passed = rendering ? "观察到原生风格引擎、Metal 处理和实际像素变化。实时相机、HDR 与输入解释仍待验证。"
+                : "4 项真实辅助图已完成原生解码，曲线结构已验证。线性数据含义及风格渲染尚待验证。"
+            let message = success ? passed : "\(rendering ? "原生像素实验" : "输入验证")未通过：\(value["reason"] as? String ?? "请查看详细日志")"
             DispatchQueue.main.async {
                 self.report = details
                 self.status = message
