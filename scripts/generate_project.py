@@ -84,7 +84,7 @@ def scheme(app_target, tests_target):
 
 
 def generate():
-    app_sources = sorted(ROOT.glob("PaletteCamera/*.swift"), key=lambda p: p.as_posix())
+    app_sources = sorted([*ROOT.glob("PaletteCamera/*.swift"), *ROOT.glob("PaletteCamera/*.m")], key=lambda p: p.as_posix())
     core_sources = sorted(ROOT.glob("Vendor/StylePortCore/Sources/StylePortCore/*.swift"), key=lambda p: p.as_posix())
     test_sources = sorted(ROOT.glob("Tests/*.swift"), key=lambda p: p.as_posix())
     if not app_sources or not core_sources or not test_sources:
@@ -95,10 +95,12 @@ def generate():
         refs, builds = [], []
         for path in sources:
             relative = path.relative_to(ROOT).as_posix()
-            ref = file_reference(relative, "sourcecode.swift")
+            ref = file_reference(relative, "sourcecode.c.objc" if path.suffix == ".m" else "sourcecode.swift")
             refs.append(ref)
             builds.append(phase_file(name + ":" + relative, ref))
-        if name == "App": refs.append(file_reference("PaletteCamera/Info.plist", "text.plist.xml"))
+        if name == "App":
+            refs.append(file_reference("PaletteCamera/Info.plist", "text.plist.xml"))
+            refs.append(file_reference("PaletteCamera/PaletteNativeBridge.h", "sourcecode.c.h"))
         groups.append(add("group:" + name, "PBXGroup", children=refs, name=name, sourceTree="<group>"))
         phases[name] = phase(name + ":sources", "PBXSourcesBuildPhase", builds)
     profiles = file_reference("Vendor/StylePortCore/Resources/Profiles", "folder")
@@ -120,7 +122,7 @@ def generate():
     project_configs = configurations("Project", settings,
         {"DEBUG_INFORMATION_FORMAT": "dwarf", "ENABLE_TESTABILITY": "YES", "SWIFT_OPTIMIZATION_LEVEL": "-Onone", "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG"},
         {"DEBUG_INFORMATION_FORMAT": "dwarf-with-dsym", "SWIFT_OPTIMIZATION_LEVEL": "-O", "SWIFT_COMPILATION_MODE": "wholemodule"})
-    app_configs = configurations("App", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.prototype", "PRODUCT_NAME": "PaletteCamera", "INFOPLIST_FILE": "PaletteCamera/Info.plist", "GENERATE_INFOPLIST_FILE": "NO", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"], "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "1"})
+    app_configs = configurations("App", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.prototype", "PRODUCT_NAME": "PaletteCamera", "INFOPLIST_FILE": "PaletteCamera/Info.plist", "GENERATE_INFOPLIST_FILE": "NO", "SWIFT_OBJC_BRIDGING_HEADER": "PaletteCamera/PaletteNativeBridge.h", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"], "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "5"})
     core_configs = configurations("Core", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.StylePortCore", "PRODUCT_NAME": "StylePortCore", "PRODUCT_MODULE_NAME": "StylePortCore", "GENERATE_INFOPLIST_FILE": "YES", "DEFINES_MODULE": "YES", "SKIP_INSTALL": "YES", "MACH_O_TYPE": "mh_dylib", "INSTALL_PATH": "$(LOCAL_LIBRARY_DIR)/Frameworks", "DYLIB_INSTALL_NAME_BASE": "@rpath", "LD_DYLIB_INSTALL_NAME": "@rpath/$(EXECUTABLE_PATH)"})
     test_configs = configurations("Tests", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.tests", "PRODUCT_NAME": "PaletteCameraTests", "GENERATE_INFOPLIST_FILE": "YES", "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/PaletteCamera.app/PaletteCamera", "BUNDLE_LOADER": "$(TEST_HOST)", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks"]})
     core_id = add("target:Core", "PBXNativeTarget", buildConfigurationList=core_configs,

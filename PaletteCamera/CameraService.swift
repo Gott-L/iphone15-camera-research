@@ -110,6 +110,14 @@ final class CameraService: NSObject, ObservableObject {
             guard let self else { return }
             self.wantsToRun = false
             if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+            if let device = self.videoInput?.device, device.hasTorch {
+                do {
+                    try device.lockForConfiguration()
+                    if device.isTorchModeSupported(.off) { device.torchMode = .off }
+                    device.unlockForConfiguration()
+                    self.publish { $0.torchOn = false }
+                } catch { }
+            }
             if self.session.isRunning { self.session.stopRunning() }
             self.publish { $0.isRunning = false }
         }

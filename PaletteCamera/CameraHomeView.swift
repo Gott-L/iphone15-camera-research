@@ -18,6 +18,7 @@ struct CameraHomeView: View {
     @State private var countdown: Int?
     @State private var countdownTask: Task<Void, Never>?
     @State private var movies: [MovieRecord] = []
+    @State private var showNativeLab = false
     @AppStorage("camera.grid") private var showGrid = false
 
     private var layoutPreview: Bool {
@@ -89,7 +90,7 @@ struct CameraHomeView: View {
             refreshMovies()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, model.editor == nil,
+            if phase == .active, model.editor == nil, !showNativeLab, !showLibrary,
                ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                !layoutPreview { camera.start() }
             else { camera.stop() }
@@ -131,6 +132,10 @@ struct CameraHomeView: View {
             PhotoEditorView(document: document, store: model.store,
                             renderer: model.renderer, transfer: model.transfer)
         }
+        .sheet(isPresented: $showNativeLab, onDismiss: { camera.start() }) {
+            NativeCameraLab()
+        }
+        .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
         .sheet(isPresented: $showLibrary, onDismiss: {
             guard let record = pendingRecord else { return }
             pendingRecord = nil
@@ -197,6 +202,7 @@ struct CameraHomeView: View {
             } else {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
+                    Button { showNativeLab = true } label: { Label("原生拍前风格适配（研究）", systemImage: "camera.aperture") }
                     PhotosPicker(selection: $pickerItem, matching: .all(of: [.images, .not(.livePhotos)]), preferredItemEncoding: .current) {
                         Label("导入照片", systemImage: "photo")
                     }
