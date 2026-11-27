@@ -77,6 +77,7 @@ struct NativeCameraLab: View {
                     Button("独立原生软件风格验证") { showSoftware = true }
                         .disabled(metadataAudit.running || nativeProcessor.running)
                     Button("重新读取能力与接口") { refresh() }
+                    Button("本批功能与镜头能力总览") { log(PaletteStyleDiagnostics.inventory()); log(PaletteNativeBridge.inspectHardware()) }
                     Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
                     Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -109,6 +110,20 @@ struct NativeCameraLab: View {
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
                 NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false })
+                    .overlay(alignment: .topTrailing) {
+                        HStack(spacing: 14) {
+                            Button { host?.showStylePicker() } label: { Image(systemName: "paintpalette.fill") }
+                                .accessibilityLabel("显示原生二维风格盘")
+                            Button { showNative = false } label: { Image(systemName: "xmark.circle.fill") }
+                                .accessibilityLabel("关闭原生相机")
+                        }.font(.title2).tint(.yellow).padding(12).background(.black.opacity(0.65), in: Capsule())
+                            .padding(.top, 54).padding(.trailing, 12)
+                    }
+                    .task {
+                        guard requestStyles else { return }
+                        try? await Task.sleep(for: .seconds(2))
+                        host?.showStylePicker()
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
                 .onDisappear { log(["stage": "native_controller_dismissed"]) }
             }
@@ -392,6 +407,7 @@ private final class NativeMetadataAudit: NSObject, ObservableObject, AVCaptureVi
         frame += 1
         // Record three frames after initial exposure/white-balance settling.
         guard [30, 45, 60].contains(frame) else { return }
+        NativeLabLog.write(PaletteStyleDiagnostics.inspect(sample: sampleBuffer))
         let samplePropagated = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,
                                                              attachmentMode: kCMAttachmentMode_ShouldPropagate)
         let sampleLocal = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,

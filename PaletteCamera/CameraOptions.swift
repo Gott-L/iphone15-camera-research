@@ -2,9 +2,12 @@ import AVFoundation
 import Foundation
 
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case photo, video
+    case timeLapse, slowMotion, photo, video
     var id: String { rawValue }
-    var label: String { self == .photo ? "照片" : "视频" }
+    var isMovie: Bool { self != .photo }
+    var label: String {
+        switch self { case .photo: return "照片"; case .video: return "视频"; case .slowMotion: return "慢动作"; case .timeLapse: return "延时摄影" }
+    }
 }
 
 enum FlashChoice: String, CaseIterable, Identifiable {

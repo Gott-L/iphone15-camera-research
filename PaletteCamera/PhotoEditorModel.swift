@@ -125,8 +125,9 @@ final class PhotoEditorModel: ObservableObject {
     func saveOriginal() async {
         await perform {
             try await PhotoStore.saveToPhotos(data: self.document.original,
-                                             filename: "Palette-original-\(self.document.record.id.uuidString)")
-            return "原片已添加到系统“照片”。App 内的原始文件保留。"
+                                             filename: "Palette-original-\(self.document.record.id.uuidString)", pairedVideoURL: self.document.pairedVideoURL)
+            return self.document.pairedVideoURL == nil ? "原片已添加到系统“照片”。App 内的原始文件保留。"
+                : "Live Photo 照片与配对视频已一起添加到系统“照片”，原始文件保留。"
         }
     }
 

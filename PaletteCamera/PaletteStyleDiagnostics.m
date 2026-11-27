@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 #import <string.h>
+#import <dlfcn.h>
 
 // Read only selectors are compile-time allowlists in callers below. No selector,
 // address, code or arbitrary preference is accepted from USB commands.
@@ -108,7 +109,77 @@ static void PaletteSessionUpdate(id object, SEL selector, id style) {
     ((void (*)(id, SEL, id))original)(object, selector, style);
 }
 
+// Keys/types/lengths only: never log scene pixels, location, EXIF values or identities.
+static NSDictionary *PaletteInputSummary(id value) {
+    NSMutableArray *fields = NSMutableArray.new;
+    NSArray *matches = @[@"GlobalToneCurve", @"SmartStyle", @"SemanticStyle", @"LinearMetadata", @"LTM", @"Gain", @"PersonMask", @"SkinMask", @"SkyMask", @"Brightness", @"FaceBasedGlobalExposureBoost"];
+    __block NSUInteger visited = 0;
+    __block void (^scan)(id, NSString *, NSUInteger);
+    scan = ^(id current, NSString *prefix, NSUInteger depth) {
+        if (![current isKindOfClass:NSDictionary.class] || depth > 5 || visited >= 2048) { return; }
+        for (id key in current) {
+            if (visited++ >= 2048) { break; }
+            if (![key isKindOfClass:NSString.class]) { continue; }
+            id item = current[key];
+            NSString *path = [prefix stringByAppendingString:key];
+            BOOL matched = NO;
+            for (NSString *fragment in matches) { if ([key rangeOfString:fragment options:NSCaseInsensitiveSearch].location != NSNotFound) { matched = YES; break; } }
+            if (matched && fields.count < 128) {
+                NSMutableDictionary *entry = [@{@"path":path, @"class":NSStringFromClass([item class])} mutableCopy];
+                if ([item isKindOfClass:NSData.class]) { entry[@"bytes"] = @([item length]); }
+                if ([item isKindOfClass:NSArray.class] || [item isKindOfClass:NSDictionary.class]) { entry[@"count"] = @([item count]); }
+                [fields addObject:entry];
+            }
+            scan(item, [path stringByAppendingString:@"/"], depth + 1);
+        }
+    };
+    scan(value, @"", 0);
+    scan = nil; // Release recursive block cycle.
+    return @{@"present":@([value isKindOfClass:NSDictionary.class]), @"fields":fields, @"visited":@(visited)};
+}
+
 @implementation PaletteStyleDiagnostics
++ (NSDictionary *)inspectPhoto:(AVCapturePhoto *)photo {
+    id privateMetadata = PaletteRead(photo, @"privateClientMetadata");
+    NSMutableArray *mattes = NSMutableArray.new;
+    for (AVSemanticSegmentationMatteType type in @[AVSemanticSegmentationMatteTypeSkin, AVSemanticSegmentationMatteTypeHair, AVSemanticSegmentationMatteTypeTeeth, AVSemanticSegmentationMatteTypeGlasses]) {
+        AVSemanticSegmentationMatte *matte = [photo semanticSegmentationMatteForType:type];
+        if (matte) { [mattes addObject:@{@"type":type,@"width":@(CVPixelBufferGetWidth(matte.mattingImage)),@"height":@(CVPixelBufferGetHeight(matte.mattingImage))}]; }
+    }
+    return @{@"stage":@"native_photo_input", @"captureID":[@(photo.resolvedSettings.uniqueID) stringValue],
+        @"semanticMattes":mattes, @"publicMetadata":PaletteInputSummary(photo.metadata), @"privateMetadata":PaletteInputSummary(privateMetadata),
+        @"hasPixelBuffer":@(photo.pixelBuffer != NULL), @"hasPreviewPixelBuffer":@(photo.previewPixelBuffer != NULL),
+        @"hasDepth":@(photo.depthData != nil), @"hasPortraitMatte":@(photo.portraitEffectsMatte != nil),
+        @"scope":@"Actual capture metadata only; no donor auxiliaries, metadata values or image pixels exported"};
+}
+
++ (NSDictionary *)inspectSample:(CMSampleBufferRef)sample {
+    NSMutableDictionary *media = NSMutableDictionary.new;
+    // Two-pointer Get ABI verified by disassembly on the matching 23C55 image.
+    // Do not call an unverified private ABI on another OS build.
+    BOOL matchingOS = [NSProcessInfo.processInfo.operatingSystemVersionString containsString:@"23C55"];
+    void *handle = matchingOS ? dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_LOCAL) : NULL;
+    const void *(*getMedia)(CMSampleBufferRef, CFStringRef) = handle ? dlsym(handle, "BWSampleBufferGetAttachedMedia") : NULL;
+    for (NSString *suffix in @[@"LTMThumbnail", @"PreLTMThumbnail", @"SmartStyleStreamingUnstyledThumbnail", @"SmartStyleStreamingLinearThumbnail", @"SmartStyleStreamingLearnedCoefficients", @"HumanFullBodiesMask", @"HumanSkinsMask", @"SkyMask", @"PostColorProcessingThumbnail", @"WeightSegmentMap"]) {
+        CFStringRef *key = handle ? dlsym(handle, [[@"BWAttachedMediaKey_" stringByAppendingString:suffix] UTF8String]) : NULL;
+        const void *item = getMedia && key && *key ? getMedia(sample, *key) : NULL;
+        NSMutableDictionary *entry = [@{@"keyResolved":@(key && *key), @"present":@(item != NULL)} mutableCopy];
+        if (item) {
+            CFTypeID type = CFGetTypeID(item);
+            CVPixelBufferRef pixel = NULL;
+            entry[@"typeID"] = @(type);
+            if (type == CMSampleBufferGetTypeID()) { pixel = CMSampleBufferGetImageBuffer((CMSampleBufferRef)item); }
+            if (type == CVPixelBufferGetTypeID()) { pixel = (CVPixelBufferRef)item; }
+            if (pixel) { entry[@"width"] = @(CVPixelBufferGetWidth(pixel)); entry[@"height"] = @(CVPixelBufferGetHeight(pixel)); entry[@"pixelFormat"] = @(CVPixelBufferGetPixelFormatType(pixel)); }
+            if (type == CFDataGetTypeID()) { entry[@"bytes"] = @(CFDataGetLength(item)); }
+            if (type == CFDictionaryGetTypeID()) { entry[@"metadata"] = PaletteInputSummary((__bridge id)item); }
+        }
+        media[suffix] = entry;
+    }
+    if (handle) { dlclose(handle); }
+    return @{@"stage":@"native_attached_media_input", @"matchingABI":@(matchingOS), @"getterResolved":@(getMedia != NULL), @"media":media};
+}
+
 + (NSDictionary *)inspectController:(UIViewController *)controller {
     id viewfinder = PaletteRead(controller, @"viewfinderViewController");
     id capture = PaletteRead(controller, @"captureController");

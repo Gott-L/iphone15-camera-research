@@ -19,6 +19,8 @@ struct CameraHomeView: View {
     @State private var countdownTask: Task<Void, Never>?
     @State private var movies: [MovieRecord] = []
     @State private var showNativeLab = false
+    @State private var openNativeStyles = false
+    @State private var showFeatureBatch = false
     @AppStorage("camera.grid") private var showGrid = false
 
     private var layoutPreview: Bool {
@@ -43,6 +45,9 @@ struct CameraHomeView: View {
                 .allowsHitTesting(false)
                 VStack(spacing: 18) {
                     header
+                    if camera.livePhotoRecording {
+                        Text("LIVE").font(.caption.bold()).foregroundStyle(.yellow)
+                    }
                     if camera.isRecording {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             Text(recordingTime(at: context.date))
@@ -55,6 +60,13 @@ struct CameraHomeView: View {
                     if camera.focusLocked { Text("自动曝光 / 自动对焦锁定").font(.caption).foregroundStyle(.yellow) }
                     Spacer(minLength: 20)
                     if showControls { controlsPanel }
+                    if camera.mode == .timeLapse {
+                        Menu("每 \(camera.timeLapseInterval.formatted()) 秒采一帧 · 30 fps 回放") {
+                            ForEach([0.5, 1.0, 2.0, 5.0], id: \.self) { interval in
+                                Button("每 \(interval.formatted()) 秒") { camera.setTimeLapseInterval(interval) }
+                            }
+                        }.font(.caption).tint(.yellow).disabled(camera.isRecording || camera.isPreparingRecording)
+                    }
                     if showExposure {
                         exposureControl
                             .padding(12)
@@ -77,10 +89,10 @@ struct CameraHomeView: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .task {
-            camera.onCapture = { [weak camera, weak model] data in
+            camera.onCapture = { [weak camera, weak model] data, pairedVideo in
                 guard let model else { return }
                 let source = "相机 · \(camera?.resolutionSummary ?? "实际尺寸见诊断")"
-                Task { await model.ingest(data, source: source, openEditor: false) }
+                Task { await model.ingest(data, source: source, openEditor: false, pairedVideoURL: pairedVideo) }
             }
             camera.onMovie = { _ in refreshMovies() }
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, !layoutPreview {
@@ -133,8 +145,9 @@ struct CameraHomeView: View {
                             renderer: model.renderer, transfer: model.transfer)
         }
         .sheet(isPresented: $showNativeLab, onDismiss: { camera.start() }) {
-            NativeCameraLab()
+            NativeCameraLab(automaticOpen: openNativeStyles, requestStyles: openNativeStyles)
         }
+        .sheet(isPresented: $showFeatureBatch) { CameraFeatureBatchView() }
         .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
         .sheet(isPresented: $showLibrary, onDismiss: {
             guard let record = pendingRecord else { return }
@@ -177,6 +190,20 @@ struct CameraHomeView: View {
                 .accessibilityLabel("视频补光灯")
             }
             Spacer()
+            if camera.mode == .photo {
+                Button { camera.setLivePhoto(!camera.livePhotoEnabled) } label: {
+                    Image(systemName: camera.livePhotoEnabled ? "livephoto" : "livephoto.slash")
+                        .foregroundStyle(camera.livePhotoEnabled ? .yellow : .white)
+                        .frame(width: 44, height: 44).background(.black.opacity(0.3), in: Circle())
+                }
+                .disabled(!camera.livePhotoAvailable || camera.isCapturing)
+                .accessibilityLabel(camera.livePhotoEnabled ? "Live Photo 已开启" : "Live Photo 已关闭")
+            }
+            Button { openNativeStyles = true; showNativeLab = true } label: {
+                Image(systemName: "paintpalette").frame(width: 36, height: 44)
+            }
+            .accessibilityLabel("原生拍前二维风格调色板")
+            .disabled(camera.isCapturing || camera.isRecording || camera.isPreparingRecording)
             Button { withAnimation { showControls.toggle() } } label: {
                 Image(systemName: showControls ? "chevron.down" : "chevron.up")
                     .font(.system(size: 13, weight: .bold))
@@ -184,10 +211,10 @@ struct CameraHomeView: View {
             }
             .accessibilityLabel("拍摄控制")
             Spacer()
-            if camera.mode == .video {
+            if camera.mode == .video || camera.mode == .slowMotion {
                 HStack(spacing: 10) {
                     Menu(camera.videoResolution.label) {
-                        ForEach(VideoResolution.allCases) { value in
+                        ForEach(camera.mode == .slowMotion ? [VideoResolution.hd] : VideoResolution.allCases) { value in
                             Button(value.label) { camera.setVideo(resolution: value, fps: camera.videoFPS) }
                         }
                     }
@@ -202,7 +229,11 @@ struct CameraHomeView: View {
             } else {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
-                    Button { showNativeLab = true } label: { Label("原生拍前风格适配（研究）", systemImage: "camera.aperture") }
+                    Button(camera.semanticInputsEnabled ? "关闭风格原生输入采集" : "采集风格原生输入（12MP，支持时嵌入语义图）") {
+                        camera.setSemanticInputs(!camera.semanticInputsEnabled)
+                    }
+                    Button { showFeatureBatch = true } label: { Label("本批功能验证清单", systemImage:"checklist") }
+                    Button { openNativeStyles = false; showNativeLab = true } label: { Label("原生拍前风格适配（研究）", systemImage: "camera.aperture") }
                     PhotosPicker(selection: $pickerItem, matching: .all(of: [.images, .not(.livePhotos)]), preferredItemEncoding: .current) {
                         Label("导入照片", systemImage: "photo")
                     }
@@ -259,7 +290,7 @@ struct CameraHomeView: View {
     }
 
     private var controlsPanel: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 18) {
             Button { withAnimation { showExposure.toggle() } } label: { Image(systemName: "plusminus.circle") }
                 .accessibilityLabel("曝光补偿")
             Menu {
@@ -270,6 +301,16 @@ struct CameraHomeView: View {
                 Label(timerSeconds == 0 ? "" : "\(timerSeconds)s", systemImage: "timer")
             }
             .disabled(camera.mode != .photo)
+            Menu {
+                ForEach(StabilizationChoice.allCases) { value in
+                    Button(value.label) { camera.setStabilization(value) }
+                }
+            } label: { Image(systemName: "hand.raised") }
+            .accessibilityLabel(camera.stabilizationSummary)
+            .disabled(camera.mode == .photo || camera.mode == .timeLapse || camera.isRecording)
+            Button { showFeatureBatch = true } label: { Image(systemName: "checklist") }
+                .accessibilityLabel("本批功能验证清单")
+                .disabled(camera.isRecording)
             Button { showGrid.toggle() } label: { Image(systemName: "grid") }
                 .tint(showGrid ? .yellow : .white).accessibilityLabel("网格")
             Button { if let latest = model.records.first { Task { await model.open(latest) } } } label: {
@@ -283,7 +324,7 @@ struct CameraHomeView: View {
     }
 
     private var modePicker: some View {
-        HStack(spacing: 30) {
+        HStack(spacing: 22) {
             ForEach(CaptureMode.allCases) { mode in
                 Button { camera.setMode(mode) } label: {
                     Text(mode.label).font(.system(size: 15, weight: .semibold))
@@ -353,7 +394,7 @@ struct CameraHomeView: View {
                     Section("视频") {
                         ForEach(movies) { record in
                             NavigationLink { MovieDetailView(record: record) } label: {
-                                Label(record.date.formatted(date: .abbreviated, time: .shortened), systemImage: "play.rectangle")
+                                Label(record.modeLabel + " · " + record.date.formatted(date: .abbreviated, time: .shortened), systemImage: "play.rectangle")
                             }
                         }
                     }
@@ -382,7 +423,7 @@ struct CameraHomeView: View {
     }
 
     private func shutterPressed() {
-        if camera.mode == .video { camera.toggleRecording(); return }
+        if camera.mode.isMovie { camera.toggleRecording(); return }
         if countdown != nil { cancelCountdown(); return }
         guard timerSeconds > 0 else { camera.capture(); return }
         let seconds = timerSeconds

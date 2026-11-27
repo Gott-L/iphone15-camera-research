@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -89,6 +90,94 @@ final class PaletteCameraTests: XCTestCase {
         }
         let unchanged = try await store.originalData(for: record)
         XCTAssertEqual(unchanged, original)
+    }
+
+    func testPairedMovieSidecarPreservesStillAndMovieAcrossReopen() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = PhotoStore(baseDirectory: base)
+        let original = try fixture()
+        let record = try await store.create(original: original, recipe: JSONEncoder().encode(StyleRecipe()))
+        let before = try await store.pairedVideoURL(for: record)
+        XCTAssertNil(before, "Existing still-only records must remain readable")
+        // Storage-only sentinel: this is not claimed to be a playable Live Photo.
+        let bytes = Data([0, 0, 0, 16, 102, 116, 121, 112])
+        let source = base.appendingPathComponent("test.mov")
+        try bytes.write(to: source)
+        try await store.attachPairedVideo(source, to: record)
+        let reopened = PhotoStore(baseDirectory: base)
+        let pairURL = try await reopened.pairedVideoURL(for: record)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(pairURL)), bytes)
+        let originalAgain = try await reopened.originalData(for: record)
+        XCTAssertEqual(originalAgain, original)
+        XCTAssertEqual(try Data(contentsOf: source), bytes, "Attaching must never consume its source")
+    }
+
+    func testPairedMovieRejectsMissingAndCannotReplaceExistingPair() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = PhotoStore(baseDirectory: base)
+        let record = try await store.create(original: fixture(), recipe: JSONEncoder().encode(StyleRecipe()))
+        let source = base.appendingPathComponent("test.mov")
+        do { try await store.attachPairedVideo(source, to: record); XCTFail("Missing movie accepted") } catch { }
+        try Data([1,2,3]).write(to: source)
+        try await store.attachPairedVideo(source, to: record)
+        try Data([4,5,6]).write(to: source)
+        do { try await store.attachPairedVideo(source, to: record); XCTFail("Original pair replaced") } catch { }
+        let saved = try await store.pairedVideoURL(for: record)
+        XCTAssertEqual(try Data(contentsOf:XCTUnwrap(saved)), Data([1,2,3]))
+    }
+
+    func testTimeLapseSamplesIntervalsAndWritesDecodableMovie() async throws {
+        let recorder = TimeLapseRecorder()
+        let queue = DispatchQueue(label:"test.time-lapse")
+        let url: URL = try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try recorder.start(interval:0.5, rotationDegrees:90, mirrored:false)
+                    for time in [0.0, 0.1, 0.5, 0.6, 1.0, 1.5] {
+                        recorder.append(try self.movieFrame(seconds:time))
+                        Thread.sleep(forTimeInterval:0.1)
+                    }
+                    recorder.finish(on:queue) { continuation.resume(with:$0) }
+                } catch { continuation.resume(throwing:error) }
+            }
+        }
+        defer { try? FileManager.default.removeItem(at:url); try? FileManager.default.removeItem(at:url.appendingPathExtension("json")) }
+        let asset = AVURLAsset(url:url)
+        let seconds = try await asset.load(.duration).seconds
+        XCTAssertEqual(seconds, 4.0 / 30, accuracy:0.002)
+        let audio = try await asset.loadTracks(withMediaType:.audio)
+        XCTAssertTrue(audio.isEmpty)
+        let videoTracks = try await asset.loadTracks(withMediaType:.video)
+        let video = try XCTUnwrap(videoTracks.first)
+        let transform = try await video.load(.preferredTransform)
+        XCTAssertEqual(transform.b, 1, accuracy:0.001)
+        let reader = try AVAssetReader(asset:asset)
+        let output = AVAssetReaderTrackOutput(track:video, outputSettings:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
+        reader.add(output); XCTAssertTrue(reader.startReading())
+        var decoded = 0
+        while output.copyNextSampleBuffer() != nil { decoded += 1 }
+        XCTAssertEqual(reader.status,.completed)
+        XCTAssertEqual(decoded,4, "Only sampled source frames should be encoded")
+        // A 30 fps time lapse must not be passed off as a 120 fps slow-motion source.
+        do { _ = try await SlowMotionExport.makeCopy(from:url, sourceFPS:120); XCTFail("False high-frame-rate source accepted") } catch { }
+    }
+
+    private func movieFrame(seconds:Double) throws -> CMSampleBuffer {
+        var pixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault,64,48,kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey as String:[:]] as CFDictionary,&pixel),kCVReturnSuccess)
+        let image = try XCTUnwrap(pixel)
+        CVPixelBufferLockBaseAddress(image,[])
+        memset(CVPixelBufferGetBaseAddress(image),128,CVPixelBufferGetBytesPerRow(image)*48)
+        CVPixelBufferUnlockBaseAddress(image,[])
+        var format: CMVideoFormatDescription?
+        XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescriptionOut:&format),noErr)
+        var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:30),presentationTimeStamp:CMTime(seconds:seconds,preferredTimescale:600),decodeTimeStamp:.invalid)
+        var sample: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescription:try XCTUnwrap(format),sampleTiming:&timing,sampleBufferOut:&sample),noErr)
+        return try XCTUnwrap(sample)
     }
 
     private func fixture(orientation: Int = 1) throws -> Data {

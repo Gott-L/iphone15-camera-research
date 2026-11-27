@@ -17,6 +17,11 @@ struct PhotoEditorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     preview
+                    if let photo = model.document.originalFileURL, let movie = model.document.pairedVideoURL {
+                        LivePhotoPreview(photoURL: photo, movieURL: movie).frame(height: 320)
+                        Text("长按播放 Live Photo；“保存原片”会保留照片与配对视频。自定义调色副本为单张静态图片。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     StyleControls(recipe: $model.recipe).disabled(model.isWorking)
                     customSaveActions
                     appleStyles

@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+@class AVCapturePhoto;
 
 NS_ASSUME_NONNULL_BEGIN
 @interface PaletteNativeInputProbe : NSObject
@@ -18,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface PaletteStyleDiagnostics : NSObject
++ (NSDictionary<NSString *, id> *)inspectPhoto:(AVCapturePhoto *)photo NS_SWIFT_NAME(inspect(photo:));
++ (NSDictionary<NSString *, id> *)inspectSample:(CMSampleBufferRef)sample NS_SWIFT_NAME(inspect(sample:));
 + (NSDictionary<NSString *, id> *)inspectController:(UIViewController *)controller NS_SWIFT_NAME(inspect(controller:));
 + (NSDictionary<NSString *, id> *)inventory NS_SWIFT_NAME(inventory());
 + (NSDictionary<NSString *, id> *)refreshController:(UIViewController *)controller NS_SWIFT_NAME(refresh(controller:));

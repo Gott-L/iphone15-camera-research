@@ -8,6 +8,8 @@ struct PhotoDocument: Identifiable {
     let original: Data
     let recipe: StyleRecipe
     let source: String
+    var originalFileURL: URL? = nil
+    var pairedVideoURL: URL? = nil
     var id: UUID { record.id }
 }
 
@@ -23,15 +25,18 @@ final class CaptureModel: ObservableObject {
     @Published var message: String?
     @Published var thumbnail: UIImage?
 
-    func ingest(_ data: Data, source: String, openEditor: Bool = true) async {
+    func ingest(_ data: Data, source: String, openEditor: Bool = true, pairedVideoURL: URL? = nil) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
         do {
             let recipe = StyleRecipe()
             let record = try await store.create(original: data, recipe: JSONEncoder().encode(recipe))
+            NativeLabLog.write(CaptureEvidence.inspect(data))
+            if let pairedVideoURL { try await store.attachPairedVideo(pairedVideoURL, to: record) }
             if openEditor {
-                editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source)
+                editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source,
+                    originalFileURL: try await store.originalFileURL(for: record), pairedVideoURL: try await store.pairedVideoURL(for: record))
             }
             thumbnail = await Task.detached(priority: .utility) { Self.makeThumbnail(data) }.value
             await reloadRecords()
@@ -60,7 +65,8 @@ final class CaptureModel: ObservableObject {
             let data = try await store.originalData(for: record)
             let recipeData = try await store.recipeData(for: record)
             let recipe = try JSONDecoder().decode(StyleRecipe.self, from: recipeData)
-            editor = PhotoDocument(record: record, original: data, recipe: recipe, source: "App 内原片")
+            editor = PhotoDocument(record: record, original: data, recipe: recipe, source: "App 内原片",
+                originalFileURL: try await store.originalFileURL(for: record), pairedVideoURL: try await store.pairedVideoURL(for: record))
         } catch {
             message = error.localizedDescription
         }

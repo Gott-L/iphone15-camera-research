@@ -120,6 +120,29 @@ actor PhotoStore {
         }
     }
 
+    func originalFileURL(for record: CaptureRecord) throws -> URL {
+        try checkedDirectory(for: record).appendingPathComponent(record.originalFilename)
+    }
+
+    func pairedVideoURL(for record: CaptureRecord) throws -> URL? {
+        let url = try checkedDirectory(for: record).appendingPathComponent("paired.mov")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func attachPairedVideo(_ source: URL, to record: CaptureRecord) throws {
+        guard source.isFileURL, source.pathExtension.lowercased() == "mov",
+              let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size <= 256 * 1024 * 1024 else { throw PhotoStoreError.invalidRecord }
+        let directory = try checkedDirectory(for: record)
+        let pending = directory.appendingPathComponent("paired.pending.mov")
+        let destination = directory.appendingPathComponent("paired.mov")
+        guard !FileManager.default.fileExists(atPath: destination.path) else { throw PhotoStoreError.invalidRecord }
+        do {
+            try FileManager.default.copyItem(at: source, to: pending)
+            try FileManager.default.moveItem(at: pending, to: destination)
+        } catch { throw PhotoStoreError.localStorageFailed }
+    }
+
     func recipeData(for record: CaptureRecord) throws -> Data {
         let directory = try checkedDirectory(for: record)
         do {
@@ -166,7 +189,7 @@ actor PhotoStore {
     }
 
     /// Adds exactly the caller's chosen bytes as a new asset; never reads, replaces or deletes assets.
-    static func saveToPhotos(data: Data, filename: String) async throws {
+    static func saveToPhotos(data: Data, filename: String, pairedVideoURL: URL? = nil) async throws {
         let format = try imageFormat(data)
         var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         if status == .notDetermined {
@@ -184,6 +207,12 @@ actor PhotoStore {
                 options.uniformTypeIdentifier = format.identifier
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, data: data, options: options)
+                if let pairedVideoURL {
+                    let movie = PHAssetResourceCreationOptions()
+                    movie.originalFilename = "Palette-Live.mov"
+                    movie.shouldMoveFile = false // Keep the original pair in app storage.
+                    request.addResource(with: .pairedVideo, fileURL: pairedVideoURL, options: movie)
+                }
             }
         } catch {
             throw PhotoStoreError.photosSaveFailed
