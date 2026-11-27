@@ -39,7 +39,28 @@ flowchart TD
 | `0x1aceb84cc` | Fig 格式对象读取其格式字典的 `SmartStyleRenderingSupported` 并 boolValue；CFString 指针 `0x1f2491e28` → 字符串 `0x1ad5d4540`，实际读取 28 字节核对 | 不应直接复制参考机传感器/格式字典来强行打开 |
 | `0x1a9718b8c` | 会话将参数转为 FigCaptureSmartStyle，传入 `kFigCaptureSessionProperty_SmartStyle` | setter 返回仍不保证最终像素被渲染 |
 
-目前“当前格式拒绝渲染”是有代码依据的候选原因，**尚没有本机该支持位的实际返回值，不能写成已确认根因，更不能推定一定依赖 A18**。
+上述静态阶段最初仅提出“当前格式拒绝渲染”这一候选原因。下述 build 7 真机返回值和重新同步对照已确认它是当前路径的直接阻断点；仍不能据此推定算法本身一定依赖 A18。
+
+## build 7 真机结果：已定位当前阻断点，尚未修复
+
+用户安装 build 7 并再次调节后，收集到 20 份原生风格状态快照，UI 色调与颜色分别覆盖 -1 到 +1。当前一例为 toneBias=-0.9219858156、colorBias=+0.8085106383，UI、供预览/拍摄的 CEKSmartStyle 值一致。
+
+与此同时，4032×3024 的当前照片格式返回 `isSmartStyleRenderingSupported=false`，旧的 `isSemanticStyleRenderingSupported=true`。会话 `_getSmartStyleRenderingSupported=false`、`smartStyleRenderingEnabled=false`，请求风格为 nil，active 风格仍为 Standard / intensity=0 / tone=0 / color=0。初始配置已完成、无重配置、无在途配置，UI 支持掩码为 15，故不是这组上游门控尚未满足。
+
+三个追踪探针均按实际编码成功安装。保存到本地的事件为 viewfinder 更新 122 次、capture-controller 转发 120 次，未记录到 session setter。计数受每次追踪 240 事件上限影响，不宣称是整个进程的所有调用数。另重置追踪后发出一次 `syncStyles`：记录到原生更新及带正确参数的 `changeToSmartStyle:`，随后会话仍没有请求风格，active 状态不变。这与静态格式检查分支一致，排除仅是漏发一次更新这一解释。
+
+只读格式枚举结果如下；每个新风格 getter 均成功读取，没有将缺失接口当作 false：
+
+| 本机设备 | 枚举格式数 | 新 Smart Style 支持数 | 旧 Semantic Style 支持数 |
+|---|---:|---:|---:|
+| 物理后置主摄 | 55 | 0 | 14 |
+| 前置广角 | 52 | 0 | 16 |
+| 物理后置超广角 | 55 | 0 | 14 |
+| 虚拟后置双广角 | 49 | 0 | 14 |
+
+因此，调色盘数值已经进入原生模型和采集控制器，但本机目前提供的格式没有开启新风格渲染，命令未进入会话 setter，预览保持标准。**这是当前 stock-format / CameraUI 路径失效的直接原因，绝不是全软件算法不可移植的证明。** 未通过强改格式字典、驱动、ISP 或标定去越过此边界。
+
+完成对照后执行 `traceStylesOff`，最后状态记录 `tracingEnabled=false`，三处方法已走恢复逻辑。保留当前页面与参数，没有触发拍照或写系统照片。完整的非照片运行证据与原日志 SHA256 见 `style-preview-runtime-evidence.json`；原始日志和截图仅存本机。
 
 ## build 7 的验证路径
 
@@ -47,7 +68,7 @@ flowchart TD
 
 对三处已校验参数类型的方法进行本 App 进程内调用追踪：viewfinder 更新、capture controller 转发、session setter。每次调用都原样转给原实现；退出时恢复原 IMP，最多保存 240 条事件，避免持续高频写日志。记录追踪是否安装及实际类型编码，防止将未安装探针误当作函数没有执行。
 
-下一步依结果处理：如果参数没有从 UI 转发，修复适配连接；如果格式/会话不支持，先区分物理主摄、虚拟双摄、照片格式和会话配置，再研究独立的原生软件渲染路径。保留所有本机传感器、ISP 和标定，禁止用强制返回 true 冒充渲染成功。
+后续重点转向独立的原生软件渲染路径及其输入要求，而非继续重复界面开关实验。既有拍后原生编辑成功仍有效；旧原生 Semantic Style 的色调/冷暖预览只能作为明确标记的兼容方案，不等同于第二代摄影风格。保留所有本机传感器、ISP 和标定，禁止用强制返回 true 冒充渲染成功。
 
 截至本记录，实时风格渲染仍未通过。新代码和构建成功也不能替代下一轮真机结果。
 

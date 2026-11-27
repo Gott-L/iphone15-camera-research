@@ -59,7 +59,7 @@ async def main(args):
             for name in names:
                 stat = await house.stat(root + "/" + name)
                 records.append((str(stat.get("st_mtime")), name, int(stat["st_size"])))
-            for _, name, size in sorted(records)[-200:]:
+            for _, name, size in sorted(records)[-1000:]:
                 if size > 1024 * 1024:
                     raise RuntimeError("Unexpected diagnostic log larger than 1 MiB")
                 data = await house.get_file_contents(root + "/" + name)

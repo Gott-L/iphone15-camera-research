@@ -1,0 +1,333 @@
+{
+  "target": {
+    "product_type": "iPhone15,4",
+    "os": "26.2",
+    "build": "23C55",
+    "prototype_build": "7"
+  },
+  "scope": "Own prototype style/capability logs only; no photos, device identifiers or pairing records",
+  "observed_states": 20,
+  "observed_ui_tone_range": [
+    -1,
+    1
+  ],
+  "observed_ui_color_range": [
+    -1,
+    1
+  ],
+  "recorded_calls": {
+    "_updateSmartStyleOnSession": 122,
+    "changeToSmartStyle:": 120
+  },
+  "trace_limit": "240 events per trace activation; counts are observations, not all lifetime calls",
+  "last_state": {
+    "local_log": "84C5E0CB-820A-44CB-BEE6-997B53EB8794.json",
+    "sha256": "0a83e068c439703a078cc034ba2c0f8f2a87457b11e1eb9647c92879b0ef4baa",
+    "record": {
+      "activeSessionStyle": {
+        "cast": "Standard",
+        "castIntensity": null,
+        "castType": null,
+        "class": "AVCaptureSmartStyle",
+        "colorBias": 0,
+        "intensity": 0,
+        "present": true,
+        "presetType": null,
+        "toneBias": 0,
+        "version": 1
+      },
+      "appBuild": "7",
+      "currentUIStyle": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "inputs": [
+        {
+          "deviceGates": {
+            "imageControlMode": 0
+          },
+          "deviceType": "AVCaptureDeviceTypeBuiltInDualWideCamera",
+          "formatGates": {
+            "isPhotoFormat": true,
+            "isSemanticStyleRenderingSupported": true,
+            "isSmartStyleRenderingSupported": false
+          },
+          "formatHeight": 3024,
+          "formatWidth": 4032,
+          "virtual": true,
+          "zoom": 2
+        }
+      ],
+      "limitation": "Getter values and trace calls are not proof of rendered pixel changes",
+      "requestedSessionStyle": {
+        "present": false
+      },
+      "sessionGates": {
+        "_getSmartStyleRenderingSupported": false,
+        "isApplicationOptedOutByDefaultToSmartStyles": null,
+        "isBeingConfigured": false,
+        "smartStyleControlMode": 0,
+        "smartStyleRenderingEnabled": false
+      },
+      "sessionRuntimeClass": "NSKVONotifying_AVCaptureSession",
+      "stage": "native_style_pipeline",
+      "styleForCapture": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "styleForPreview": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "timestamp": "2026-11-27T05:43:45Z",
+      "traceInstallation": {
+        "_updateSmartStyleOnSession": {
+          "encoding": "v16@0:8",
+          "installed": true
+        },
+        "changeToSmartStyle:": {
+          "encoding": "v24@0:8@16",
+          "installed": true
+        },
+        "setSmartStyle:": {
+          "encoding": "v24@0:8@16",
+          "installed": true
+        }
+      },
+      "tracingEnabled": false,
+      "viewfinderGates": {
+        "_completedInitialConfiguration": true,
+        "_currentSemanticStyleSupport": 15,
+        "_hasInFlightConfiguration": false,
+        "_isReconfiguring": false,
+        "_selectedSemanticStyleIndex": 5,
+        "_smartStyleSystemStyleIndex": 6
+      }
+    }
+  },
+  "format_inventory": {
+    "local_log": "23D42FEE-5021-4805-8423-0AA9CA5A5D60.json",
+    "sha256": "85391474dd10c550dcb962693776bebff50e2f2faebac4c1328e25e40e354294",
+    "record": {
+      "appBuild": "7",
+      "devices": [
+        {
+          "deviceType": "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+          "formatCount": 55,
+          "position": 1,
+          "semanticStyleSupportedFormatCount": 14,
+          "smartStyleGetterReadableCount": 55,
+          "smartStyleSupportedFormatCount": 0,
+          "supportedExamples": [],
+          "virtual": false
+        },
+        {
+          "deviceType": "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+          "formatCount": 52,
+          "position": 2,
+          "semanticStyleSupportedFormatCount": 16,
+          "smartStyleGetterReadableCount": 52,
+          "smartStyleSupportedFormatCount": 0,
+          "supportedExamples": [],
+          "virtual": false
+        },
+        {
+          "deviceType": "AVCaptureDeviceTypeBuiltInUltraWideCamera",
+          "formatCount": 55,
+          "position": 1,
+          "semanticStyleSupportedFormatCount": 14,
+          "smartStyleGetterReadableCount": 55,
+          "smartStyleSupportedFormatCount": 0,
+          "supportedExamples": [],
+          "virtual": false
+        },
+        {
+          "deviceType": "AVCaptureDeviceTypeBuiltInDualWideCamera",
+          "formatCount": 49,
+          "position": 1,
+          "semanticStyleSupportedFormatCount": 14,
+          "smartStyleGetterReadableCount": 49,
+          "smartStyleSupportedFormatCount": 0,
+          "supportedExamples": [],
+          "virtual": true
+        }
+      ],
+      "scope": "Read only; no format overrides or forced capability bits",
+      "stage": "style_format_inventory",
+      "timestamp": "2026-11-27T05:42:57Z"
+    }
+  },
+  "explicit_resync_calls": [
+    {
+      "local_log": "3D7F2369-14FE-47B0-BB22-5EB47F16AC83.json",
+      "sha256": "9bb1a4b28bf1f817769e091eaedddaee1cc39c656b974c32d10b46af037bd90b",
+      "record": {
+        "appBuild": "7",
+        "argument": {
+          "cast": null,
+          "castIntensity": 1,
+          "castType": 1,
+          "class": "CEKSmartStyle",
+          "colorBias": 0.8085106382978724,
+          "intensity": null,
+          "present": true,
+          "presetType": 2,
+          "toneBias": -0.9219858156028353,
+          "version": null
+        },
+        "eventNumber": 2,
+        "method": "changeToSmartStyle:",
+        "stage": "native_style_call",
+        "timestamp": "2026-11-27T05:43:19Z"
+      }
+    },
+    {
+      "local_log": "B722CC79-D900-4ED3-B13F-12B56272593B.json",
+      "sha256": "3ea75b7183d96ba2fd64b2b20527b3abc8e5d63590ae6689bd540a4560d5c088",
+      "record": {
+        "appBuild": "7",
+        "argument": {
+          "present": false
+        },
+        "eventNumber": 1,
+        "method": "_updateSmartStyleOnSession",
+        "stage": "native_style_call",
+        "timestamp": "2026-11-27T05:43:19Z"
+      }
+    }
+  ],
+  "explicit_resync_state": {
+    "local_log": "84C5E0CB-820A-44CB-BEE6-997B53EB8794.json",
+    "sha256": "0a83e068c439703a078cc034ba2c0f8f2a87457b11e1eb9647c92879b0ef4baa",
+    "record": {
+      "activeSessionStyle": {
+        "cast": "Standard",
+        "castIntensity": null,
+        "castType": null,
+        "class": "AVCaptureSmartStyle",
+        "colorBias": 0,
+        "intensity": 0,
+        "present": true,
+        "presetType": null,
+        "toneBias": 0,
+        "version": 1
+      },
+      "appBuild": "7",
+      "currentUIStyle": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "inputs": [
+        {
+          "deviceGates": {
+            "imageControlMode": 0
+          },
+          "deviceType": "AVCaptureDeviceTypeBuiltInDualWideCamera",
+          "formatGates": {
+            "isPhotoFormat": true,
+            "isSemanticStyleRenderingSupported": true,
+            "isSmartStyleRenderingSupported": false
+          },
+          "formatHeight": 3024,
+          "formatWidth": 4032,
+          "virtual": true,
+          "zoom": 2
+        }
+      ],
+      "limitation": "Getter values and trace calls are not proof of rendered pixel changes",
+      "requestedSessionStyle": {
+        "present": false
+      },
+      "sessionGates": {
+        "_getSmartStyleRenderingSupported": false,
+        "isApplicationOptedOutByDefaultToSmartStyles": null,
+        "isBeingConfigured": false,
+        "smartStyleControlMode": 0,
+        "smartStyleRenderingEnabled": false
+      },
+      "sessionRuntimeClass": "NSKVONotifying_AVCaptureSession",
+      "stage": "native_style_pipeline",
+      "styleForCapture": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "styleForPreview": {
+        "cast": null,
+        "castIntensity": 1,
+        "castType": 1,
+        "class": "CEKSmartStyle",
+        "colorBias": 0.8085106382978724,
+        "intensity": null,
+        "present": true,
+        "presetType": 2,
+        "toneBias": -0.9219858156028353,
+        "version": null
+      },
+      "timestamp": "2026-11-27T05:43:45Z",
+      "traceInstallation": {
+        "_updateSmartStyleOnSession": {
+          "encoding": "v16@0:8",
+          "installed": true
+        },
+        "changeToSmartStyle:": {
+          "encoding": "v24@0:8@16",
+          "installed": true
+        },
+        "setSmartStyle:": {
+          "encoding": "v24@0:8@16",
+          "installed": true
+        }
+      },
+      "tracingEnabled": false,
+      "viewfinderGates": {
+        "_completedInitialConfiguration": true,
+        "_currentSemanticStyleSupport": 15,
+        "_hasInFlightConfiguration": false,
+        "_isReconfiguring": false,
+        "_selectedSemanticStyleIndex": 5,
+        "_smartStyleSystemStyleIndex": 6
+      }
+    }
+  },
+  "conclusion": "Current stock-format Smart Style gate blocks native preview; UI and capture-controller forwarding work. This does not establish intrinsic A18 dependence or failure of all software renderers."
+}
