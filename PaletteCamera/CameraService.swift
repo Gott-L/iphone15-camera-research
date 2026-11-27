@@ -69,6 +69,7 @@ final class CameraService: NSObject, ObservableObject {
     private var selectedStyleWarmth: Double = 0
     private var validationContinuation: CheckedContinuation<Data, Error>?
     private var validationToken: UUID?
+    private var nativeInputProbe: NativeUncompressedInputProbe?
     private var auditPhase = "normal"
     private let frameOutput = AVCaptureVideoDataOutput()
     private let frameQueue = DispatchQueue(label: "PaletteCamera.frames", qos: .userInitiated)
@@ -158,7 +159,7 @@ final class CameraService: NSObject, ObservableObject {
     func setLens(_ lens: CameraLens) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
+            guard self.captureState == nil, self.nativeInputProbe == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
             // Keep the selection if the user changes it before granting access.
             guard self.isConfigured else {
                 self.selectedLens = lens
@@ -181,7 +182,7 @@ final class CameraService: NSObject, ObservableObject {
 
     func setMode(_ mode: CaptureMode) {
         sessionQueue.async { [weak self] in
-            guard let self, self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
+            guard let self, self.captureState == nil, self.nativeInputProbe == nil, !self.movieOutput.isRecording, !self.recordingRequested else { return }
             guard self.selectedMode != mode else { return }
             let previous = self.selectedMode
             self.selectedMode = mode
@@ -207,7 +208,7 @@ final class CameraService: NSObject, ObservableObject {
                 audioAllowed = await AVCaptureDevice.requestAccess(for: .audio)
             }
             sessionQueue.async {
-                guard self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested, self.selectedMode == .photo,
+                guard self.captureState == nil, self.nativeInputProbe == nil, !self.movieOutput.isRecording, !self.recordingRequested, self.selectedMode == .photo,
                       let device = self.videoInput?.device else { return }
                 if enabled,self.selectedDeviceStyle {
                     self.report("当前摄影风格未支持 Live Photo，请先在“更多”中关闭摄影风格。")
@@ -232,7 +233,7 @@ final class CameraService: NSObject, ObservableObject {
     func setDeviceStyle(enabled:Bool,tone:Double,warmth:Double) {
         guard tone.isFinite,warmth.isFinite,(-1...1).contains(tone),(-1...1).contains(warmth) else{return}
         sessionQueue.async {
-            guard self.captureState == nil,self.selectedMode == .photo,let device=self.videoInput?.device else{return}
+            guard self.captureState == nil, self.nativeInputProbe == nil,self.selectedMode == .photo,let device=self.videoInput?.device else{return}
             if enabled,self.selectedLivePhoto {self.report("请先关闭 Live Photo，再验证旧版原生风格输入。");return}
             let previous=(self.selectedDeviceStyle,self.selectedStyleTone,self.selectedStyleWarmth)
             if enabled {
@@ -270,7 +271,7 @@ final class CameraService: NSObject, ObservableObject {
 
     func setSemanticInputs(_ enabled: Bool) {
         sessionQueue.async {
-            guard self.selectedMode == .photo, self.captureState == nil, self.isConfigured else { return }
+            guard self.selectedMode == .photo, self.captureState == nil, self.nativeInputProbe == nil, self.isConfigured else { return }
             let old = self.selectedSemanticInputs
             self.selectedSemanticInputs = enabled
             do {
@@ -328,7 +329,7 @@ final class CameraService: NSObject, ObservableObject {
     func setZoom(_ value: Double) {
         guard value.isFinite else { return }
         sessionQueue.async { [weak self] in
-            guard let self, self.captureState == nil, !self.recordingRequested else { return }
+            guard let self, self.captureState == nil, self.nativeInputProbe == nil, !self.recordingRequested else { return }
             let zoom = min(max(value, self.selectedLens == .front ? 1 : 0.5), 10)
             do {
                 if !self.movieOutput.isRecording, self.selectedLens != .front {
@@ -502,7 +503,7 @@ final class CameraService: NSObject, ObservableObject {
             self.report("相机尚未就绪，请先允许相机访问并稍后重试。")
             return
         }
-        guard self.captureState == nil else { return }
+        guard self.captureState == nil, self.nativeInputProbe == nil else { return }
 
         // A fresh settings instance is required for every capture.
         let supportsHEVC = self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
@@ -568,11 +569,51 @@ final class CameraService: NSObject, ObservableObject {
         self.photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
+    func probeUncompressedInputs() {
+        sessionQueue.async {
+            guard self.selectedMode == .photo,self.isConfigured,self.session.isRunning,
+                  self.captureState == nil,self.nativeInputProbe == nil else{return}
+            guard !self.selectedLivePhoto else{self.report("请先关闭 Live Photo 再读取未压缩输入。");return}
+            let formats=self.photoOutput.availablePhotoPixelFormatTypes
+            let preferred:[OSType]=[kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,kCVPixelFormatType_32BGRA]
+            guard let format=preferred.first(where:formats.contains) ?? formats.first else{
+                self.report("当前配置没有可交付的未压缩照片格式。");return
+            }
+            let settings=AVCapturePhotoSettings(format:[kCVPixelBufferPixelFormatTypeKey as String:format])
+            settings.photoQualityPrioritization = .quality
+            if let device=self.videoInput?.device,
+               let size=self.preferredDimensions(device.activeFormat.supportedMaxPhotoDimensions.filter{Int64($0.width)*Int64($0.height)<=13_000_000}) {
+                settings.maxPhotoDimensions=size
+            }
+            if self.selectedDeviceStyle {
+                let report=PaletteDeviceStyleBridge.apply(photo:settings,tone:Float(self.selectedStyleTone),warmth:Float(self.selectedStyleWarmth))
+                NativeLabLog.write(report)
+                guard report["accepted"] as? Bool == true else{self.report("未压缩输入未接受原生风格参数。");return}
+            }
+            let probe=NativeUncompressedInputProbe { [weak self] error in
+                guard let self else{return}
+                self.sessionQueue.async {
+                    self.nativeInputProbe=nil
+                    self.publish {
+                        $0.isCapturing=false
+                        $0.errorMessage=error ?? "未压缩输入读取完成，结果已写入实验记录。"
+                    }
+                }
+            }
+            self.nativeInputProbe=probe
+            NativeLabLog.write(["stage":"native_uncompressed_photo_request","probeID":probe.token.uuidString,
+                "pixelFormat":format,"styleEnabled":self.selectedDeviceStyle,
+                "requestedWidth":settings.maxPhotoDimensions.width,"requestedHeight":settings.maxPhotoDimensions.height])
+            self.publish {$0.isCapturing=true;$0.errorMessage=nil}
+            self.photoOutput.capturePhoto(with:settings,delegate:probe)
+        }
+    }
+
     func captureForDeviceStyleValidation() async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             sessionQueue.async {
                 guard self.isConfigured, self.session.isRunning, self.selectedMode == .photo,
-                      self.captureState == nil, self.validationContinuation == nil else {
+                      self.captureState == nil, self.nativeInputProbe == nil, self.validationContinuation == nil else {
                     continuation.resume(throwing:CameraError.outputUnavailable);return
                 }
                 let token=UUID()

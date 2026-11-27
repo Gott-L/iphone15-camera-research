@@ -160,7 +160,10 @@ static NSDictionary *PaletteInputSummary(id value) {
         AVSemanticSegmentationMatte *matte = [photo semanticSegmentationMatteForType:type];
         if (matte) { [mattes addObject:@{@"type":type,@"width":@(CVPixelBufferGetWidth(matte.mattingImage)),@"height":@(CVPixelBufferGetHeight(matte.mattingImage))}]; }
     }
-    return @{@"stage":@"native_photo_input", @"captureID":[@(photo.resolvedSettings.uniqueID) stringValue],
+    CVPixelBufferRef pixel=photo.pixelBuffer;
+    NSDictionary *pixelMetadata=pixel ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(pixel,kCVAttachmentMode_ShouldPropagate))) : @{};
+    NSDictionary *pixelLocalMetadata=pixel ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(pixel,kCVAttachmentMode_ShouldNotPropagate))) : @{};
+    return @{@"pixelMetadata":pixelMetadata, @"pixelNonPropagatingMetadata":pixelLocalMetadata, @"stage":@"native_photo_input", @"captureID":[@(photo.resolvedSettings.uniqueID) stringValue],
         @"semanticMattes":mattes, @"publicMetadata":PaletteInputSummary(photo.metadata), @"privateMetadata":privateReport, @"internalMetadata":PaletteInputSummary(rawMetadata),
         @"hasPixelBuffer":@(photo.pixelBuffer != NULL), @"hasPreviewPixelBuffer":@(photo.previewPixelBuffer != NULL),
         @"hasDepth":@(photo.depthData != nil), @"hasPortraitMatte":@(photo.portraitEffectsMatte != nil),

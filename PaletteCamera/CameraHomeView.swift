@@ -253,6 +253,7 @@ struct CameraHomeView: View {
                         Button("关闭摄影风格") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0);showDeviceStyles=false }
                         Button("自动验证拍前风格") { runNativeStyleComparison() }
                     }
+                    Button("读取未压缩原生输入（实验）") { camera.probeUncompressedInputs() }
                     Button("iPhone 16 原生风格实验") { openNativeStyles=true;showNativeLab=true }
                     Button(camera.semanticInputsEnabled ? "关闭风格原生输入采集" : "采集风格原生输入（12MP，支持时嵌入语义图）") {
                         camera.setSemanticInputs(!camera.semanticInputsEnabled)
