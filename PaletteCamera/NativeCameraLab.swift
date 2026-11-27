@@ -1,8 +1,11 @@
+import AVFoundation
+import Combine
 import SwiftUI
 import UIKit
 
 struct NativeCameraLab: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var requestStyles = false
     @State private var report = "尚未读取"
     @State private var showNative = false
@@ -10,6 +13,7 @@ struct NativeCameraLab: View {
     @State private var host: NativeCameraHost?
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
+    @StateObject private var metadataAudit = NativeMetadataAudit()
     private let automaticOpen: Bool
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false) {
@@ -29,11 +33,18 @@ struct NativeCameraLab: View {
                         log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                         showNative = true
                     }
+                    .disabled(metadataAudit.running)
                     Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("本次运行证据") {
+                    Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
+                        .disabled(metadataAudit.running || showNative || showSoftware)
+                    Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
+                        .disabled(metadataAudit.running || showNative || showSoftware)
+                    Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
                     Button("独立原生软件风格验证") { showSoftware = true }
+                        .disabled(metadataAudit.running)
                     Button("重新读取能力与接口") { refresh() }
                     Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
                     Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
@@ -73,8 +84,12 @@ struct NativeCameraLab: View {
             .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
         }
         .onDisappear {
+            metadataAudit.cancel()
             if !showNative { PaletteNativeBridge.restoreCapabilities() }
             if !showSoftware { software.stop() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { metadataAudit.cancel() }
         }
     }
 
@@ -103,7 +118,7 @@ struct NativeCameraLab: View {
         switch action {
         case "inspect": refresh()
         case "openBaseline", "openStyles":
-            guard !showNative else { log(["commandID": id, "result": "close existing native host first"]); return }
+            guard !showNative, !metadataAudit.running else { log(["commandID": id, "result": "close active capture or wait for metadata audit"]); return }
             requestStyles = action == "openStyles"
             refresh()
             showNative = true
@@ -120,7 +135,7 @@ struct NativeCameraLab: View {
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
         case "softwareOpen", "softwareLive":
-            guard !showNative else { log(["commandID": id, "result": "close native camera before software live preview"]); return }
+            guard !showNative, !metadataAudit.running else { log(["commandID": id, "result": "close active capture or wait for metadata audit"]); return }
             showSoftware = true
             software.configure(command)
             if action == "softwareLive" { software.start() }
@@ -129,6 +144,126 @@ struct NativeCameraLab: View {
         default: log(["commandID": id, "result": "unsupported action"]); return
         }
         log(["commandID": id, "action": action, "result": "dispatched; inspect subsequent logs for outcome"])
+    }
+}
+
+// This probe only examines metadata supplied by the target's own public
+// capture graph. No synthetic fields, renderer, photos or pixel data are saved.
+private final class NativeMetadataAudit: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published private(set) var running = false
+    @Published private(set) var status = "只记录原生帧元数据键、类型与长度，不保存图像。"
+    private let queue = DispatchQueue(label: "PaletteCamera.native-metadata-audit")
+    private var session: AVCaptureSession?
+    private var device: AVCaptureDevice?
+    private var frame = 0
+    private var runID = UUID()
+    private static let fieldNames = ["GlobalToneCurveLookUpTable", "LTMRelativeBrightness", "HRGainDownRatio",
+        "LTMDigitalGain", "ispDGain", "ispDGainRangeExpansionFactor", "BrightnessValue", "FaceBasedGlobalExposureBoostRatio",
+        "TransferFunction", "ColorPrimaries", "YCbCrMatrix", "SmartStyle", "SemanticStyle", "LinearMetadata", "PersonMask", "SkinMask", "SkyMask"]
+
+    func start(zoom: CGFloat) {
+        guard !running else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            status = "请先授予相机权限。"; return
+        }
+        running = true
+        status = "正在采样物理主摄 \(Int(zoom))×"
+        queue.async { self.begin(zoom: zoom) }
+    }
+
+    private func begin(zoom: CGFloat) {
+        let id = UUID()
+        runID = id
+        frame = 0
+        do {
+            guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                  !camera.isVirtualDevice else { finish("物理主摄不可用"); return }
+            let graph = AVCaptureSession()
+            let input = try AVCaptureDeviceInput(device: camera)
+            let output = AVCaptureVideoDataOutput()
+            output.videoSettings = [:] // Ask for the native output format.
+            output.alwaysDiscardsLateVideoFrames = true
+            output.setSampleBufferDelegate(self, queue: queue)
+            graph.beginConfiguration()
+            if graph.canSetSessionPreset(.high) { graph.sessionPreset = .high }
+            guard graph.canAddInput(input), graph.canAddOutput(output) else {
+                graph.commitConfiguration(); finish("采集接口不可用"); return
+            }
+            graph.addInput(input)
+            graph.addOutput(output)
+            graph.commitConfiguration()
+            session = graph
+            device = camera
+            try camera.lockForConfiguration()
+            camera.videoZoomFactor = min(camera.maxAvailableVideoZoomFactor, max(camera.minAvailableVideoZoomFactor, zoom))
+            camera.unlockForConfiguration()
+            graph.startRunning()
+            NativeLabLog.write(["stage": "native_metadata_audit_start", "runID": id.uuidString,
+                "requestedZoom": Double(zoom), "actualZoom": Double(camera.videoZoomFactor),
+                "deviceType": camera.deviceType.rawValue, "virtual": camera.isVirtualDevice,
+                "running": graph.isRunning])
+            guard graph.isRunning else { finish("采集会话启动失败"); return }
+            queue.asyncAfter(deadline: .now() + 10) {
+                if self.runID == id, self.session != nil { self.finish("采样超时，检查已记录的帧") }
+            }
+        } catch { finish(error.localizedDescription) }
+    }
+
+    func cancel() { queue.async { if self.session != nil { self.finish("已停止采样") } } }
+
+    private func finish(_ message: String) {
+        if session?.isRunning == true { session?.stopRunning() }
+        session = nil; device = nil
+        NativeLabLog.write(["stage": "native_metadata_audit_end", "runID": runID.uuidString,
+                           "receivedFrames": frame, "result": message])
+        DispatchQueue.main.async { self.running = false; self.status = message }
+    }
+
+    private static func summarize(_ value: Any?) -> [String: Any] {
+        guard let dictionary = value as? [String: Any] else { return ["present": false] }
+        var found: [[String: Any]] = []
+        var visited = 0
+        func scan(_ dict: [String: Any], _ prefix: String, _ depth: Int) {
+            guard depth <= 4 else { return }
+            for key in dict.keys.sorted() {
+                guard visited < 2048, let item = dict[key] else { return }
+                visited += 1
+                let path = prefix + key
+                if Self.fieldNames.contains(where: { key.localizedCaseInsensitiveContains($0) }) {
+                    var entry: [String: Any] = ["path": path, "type": String(describing: type(of: item))]
+                    if let data = item as? Data { entry["bytes"] = data.count }
+                    else if let array = item as? [Any] { entry["count"] = array.count }
+                    else if let nested = item as? [String: Any] { entry["count"] = nested.count }
+                    found.append(entry)
+                }
+                if let child = item as? [String: Any] { scan(child, path + "/", depth + 1) }
+            }
+        }
+        scan(dictionary, "", 0)
+        return ["present": true, "topLevelKeys": dictionary.keys.sorted(), "candidates": found,
+                "visitedKeys": visited, "scanLimit": 2048, "candidateMatch": "case-insensitive symbol-name fragment; absence is not proof of absence in the ISP"]
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard session != nil, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        frame += 1
+        // Record three frames after initial exposure/white-balance settling.
+        guard [30, 45, 60].contains(frame) else { return }
+        let samplePropagated = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,
+                                                             attachmentMode: kCMAttachmentMode_ShouldPropagate)
+        let sampleLocal = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,
+                                                        attachmentMode: kCMAttachmentMode_ShouldNotPropagate)
+        let perSample = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]]) ?? []
+        let formatExtensions = CMSampleBufferGetFormatDescription(sampleBuffer).map { CMFormatDescriptionGetExtensions($0) }
+        NativeLabLog.write(["stage": "native_metadata_audit_frame", "runID": runID.uuidString, "frame": frame,
+            "zoom": Double(device?.videoZoomFactor ?? 0), "width": CVPixelBufferGetWidth(pixel), "height": CVPixelBufferGetHeight(pixel),
+            "pixelFormat": String(format: "%08X", CVPixelBufferGetPixelFormatType(pixel)),
+            "samplePropagated": Self.summarize(samplePropagated), "sampleLocal": Self.summarize(sampleLocal),
+            "pixelPropagated": Self.summarize(CVBufferCopyAttachments(pixel, .shouldPropagate)),
+            "pixelLocal": Self.summarize(CVBufferCopyAttachments(pixel, .shouldNotPropagate)),
+            "perSample": perSample.prefix(8).map { Self.summarize($0) },
+            "formatExtensions": Self.summarize(formatExtensions)])
+        if frame == 60 { queue.async { if self.session != nil { self.finish("已采集 3 帧元数据记录，未保存画面") } } }
     }
 }
 
