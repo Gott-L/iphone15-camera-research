@@ -21,6 +21,7 @@ struct CameraHomeView: View {
     @State private var showNativeLab = false
     @State private var openNativeStyles = false
     @State private var showFeatureBatch = false
+    @State private var showDeviceStyles = false
     @State private var testingNativeStyle = false
     @State private var nativeComparisonTask: Task<Void,Never>?
     @AppStorage("camera.grid") private var showGrid = false
@@ -61,8 +62,8 @@ struct CameraHomeView: View {
                     }
                     if camera.focusLocked { Text("自动曝光 / 自动对焦锁定").font(.caption).foregroundStyle(.yellow) }
                     Spacer(minLength: 20)
-                    if camera.deviceStyleEnabled, camera.mode == .photo {
-                        DeviceStyleControls(camera:camera,testing:testingNativeStyle,compare:runNativeStyleComparison)
+                    if camera.deviceStyleEnabled, showDeviceStyles, camera.mode == .photo {
+                        DeviceStyleControls(camera:camera,testing:testingNativeStyle,close:{ showDeviceStyles=false })
                     }
                     if showControls { controlsPanel }
                     if camera.mode == .timeLapse {
@@ -212,11 +213,17 @@ struct CameraHomeView: View {
                 .disabled(!camera.livePhotoAvailable || camera.isCapturing)
                 .accessibilityLabel(camera.livePhotoEnabled ? "Live Photo 已开启" : "Live Photo 已关闭")
             }
-            Button { openNativeStyles = true; showNativeLab = true } label: {
-                Image(systemName: "paintpalette").frame(width: 36, height: 44)
+            Button {
+                if camera.deviceStyleEnabled { withAnimation { showDeviceStyles.toggle() } }
+                else { camera.setDeviceStyle(enabled:true,tone:0,warmth:0); showDeviceStyles=true }
+            } label: {
+                Image(systemName: "paintpalette")
+                    .foregroundStyle(camera.deviceStyleEnabled ? .yellow : .white)
+                    .frame(width: 36, height: 44)
             }
-            .accessibilityLabel("原生拍前二维风格调色板")
-            .disabled(camera.isCapturing || camera.isRecording || camera.isPreparingRecording)
+            .accessibilityLabel("拍前色调与冷暖调色板")
+            .accessibilityValue(camera.deviceStyleEnabled ? "已启用" : "未启用")
+            .disabled(camera.mode != .photo || camera.isCapturing || camera.isRecording || camera.isPreparingRecording)
             Button { withAnimation { showControls.toggle() } } label: {
                 Image(systemName: showControls ? "chevron.down" : "chevron.up")
                     .font(.system(size: 13, weight: .bold))
@@ -242,7 +249,11 @@ struct CameraHomeView: View {
             } else {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
-                    Button("本机原生风格（旧版输入实验）") { camera.setDeviceStyle(enabled:true,tone:0,warmth:0) }
+                    if camera.deviceStyleEnabled {
+                        Button("关闭摄影风格") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0);showDeviceStyles=false }
+                        Button("自动验证拍前风格") { runNativeStyleComparison() }
+                    }
+                    Button("iPhone 16 原生风格实验") { openNativeStyles=true;showNativeLab=true }
                     Button(camera.semanticInputsEnabled ? "关闭风格原生输入采集" : "采集风格原生输入（12MP，支持时嵌入语义图）") {
                         camera.setSemanticInputs(!camera.semanticInputsEnabled)
                     }

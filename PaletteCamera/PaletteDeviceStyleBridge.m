@@ -19,6 +19,11 @@ static id PDSRead(id target, NSString *name) {
     if (!strcmp(t,"f")) { float f=0;[i getReturnValue:&f];return isfinite(f)?@(f):NSNull.null; }
     return NSNull.null;
 }
+static BOOL PDSParametersMatch(NSDictionary *report,float tone,float warmth) {
+    id t=report[@"actualTone"],w=report[@"actualWarmth"];
+    return [t isKindOfClass:NSNumber.class] && [w isKindOfClass:NSNumber.class] &&
+        fabsf([t floatValue]-tone)<0.00001f && fabsf([w floatValue]-warmth)<0.00001f;
+}
 static BOOL PDSBool(id target, NSString *name, BOOL value) {
     NSMethodSignature *s=PDSMethod(target,name,3,"v");
     if (!s || (strcmp([s getArgumentTypeAtIndex:2],"B") && strcmp([s getArgumentTypeAtIndex:2],"c"))) return NO;
@@ -74,7 +79,8 @@ static id PDSStyle(float tone,float warmth,NSMutableDictionary *report) {
             id actual=PDSRead(layer,@"semanticStyle");r[@"actualTone"]=PDSRead(actual,@"toneBias");r[@"actualWarmth"]=PDSRead(actual,@"warmthBias");
         }
         id active=PDSRead(layer,@"isSemanticStyleRenderingEnabled");r[@"enabled"]=active;
-        r[@"accepted"]=@([active isKindOfClass:NSNumber.class] && [active boolValue]==enabled);
+        r[@"parametersMatch"]=@(!enabled || PDSParametersMatch(r,tone,warmth));
+        r[@"accepted"]=@([active isKindOfClass:NSNumber.class] && [active boolValue]==enabled && (!enabled || PDSParametersMatch(r,tone,warmth)));
         r[@"limitation"]=@"Native preview parameters accepted; visible pixel effect must be separately verified";
     } @catch(NSException *e){r[@"exception"]=e.reason ?: e.name;}
     return r;
@@ -86,7 +92,7 @@ static id PDSStyle(float tone,float warmth,NSMutableDictionary *report) {
         NSMethodSignature *s=PDSMethod(settings,@"setSemanticStyle:",3,"v");
         if(!s || strcmp([s getArgumentTypeAtIndex:2],"@"))return r;
         NSInvocation *i=[NSInvocation invocationWithMethodSignature:s];i.target=settings;i.selector=NSSelectorFromString(@"setSemanticStyle:");[i setArgument:&style atIndex:2];[i invoke];
-        id actual=PDSRead(settings,@"semanticStyle");r[@"actualTone"]=PDSRead(actual,@"toneBias");r[@"actualWarmth"]=PDSRead(actual,@"warmthBias");r[@"accepted"]=@(actual && actual!=NSNull.null);
+        id actual=PDSRead(settings,@"semanticStyle");r[@"actualTone"]=PDSRead(actual,@"toneBias");r[@"actualWarmth"]=PDSRead(actual,@"warmthBias");r[@"parametersMatch"]=@(PDSParametersMatch(r,tone,warmth));r[@"accepted"]=@(actual && actual!=NSNull.null && PDSParametersMatch(r,tone,warmth));
     } @catch(NSException *e){r[@"exception"]=e.reason ?: e.name;}
     return r;
 }

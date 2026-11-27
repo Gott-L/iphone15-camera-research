@@ -3,16 +3,16 @@ import SwiftUI
 struct DeviceStyleControls: View {
     @ObservedObject var camera: CameraService
     let testing: Bool
-    let compare: () -> Void
+    let close: () -> Void
     var body: some View {
         VStack(spacing:8) {
             HStack {
-                Text("本机原生风格 · 旧版输入实验").font(.caption.bold())
+                Text("色调与冷暖").font(.caption.bold())
                 Spacer()
-                Button("关闭") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0) }
+                Button("收起",action:close)
             }
-            Text("此处验证设备自带的色调/冷暖管线；iPhone 16 新风格仍在单独适配。")
-                .font(.caption2).fixedSize(horizontal:false,vertical:true)
+            Text("拖动调整，拍摄后保留当前效果。")
+                .font(.caption2).foregroundStyle(.white.opacity(0.75))
             GeometryReader { geometry in
                 let size=geometry.size
                 ZStack {
@@ -31,16 +31,14 @@ struct DeviceStyleControls: View {
             }.frame(height:105)
             HStack {
                 Button("标准") { camera.setDeviceStyle(enabled:true,tone:0,warmth:0) }
-                Button("暖色测试") { camera.setDeviceStyle(enabled:true,tone:0.65,warmth:0.7) }
-                Button("冷色测试") { camera.setDeviceStyle(enabled:true,tone:-0.65,warmth:-0.7) }
+                Button("暖色") { camera.setDeviceStyle(enabled:true,tone:0.65,warmth:0.7) }
+                Button("冷色") { camera.setDeviceStyle(enabled:true,tone:-0.65,warmth:-0.7) }
                 Spacer()
                 Text(String(format:"色调 %+.0f · 冷暖 %+.0f",camera.deviceStyleTone*100,camera.deviceStyleWarmth*100)).font(.caption2.monospacedDigit())
             }.font(.caption)
-            Text(camera.deviceStyleStatus).font(.caption2).fixedSize(horizontal:false,vertical:true)
-            Button(testing ? "正在拍摄原生对照组…" : "自动拍摄原生风格对照组") { compare() }
-                .font(.caption.bold()).disabled(testing || !camera.deviceStyleEnabled)
-            Text("相机交付的旧版风格原片会保留；尚未提供撤销旧版风格的功能。")
-                .font(.caption2).foregroundStyle(.white.opacity(0.75))
+            if !camera.deviceStylePreviewAccepted {
+                Text("正在准备风格预览…").font(.caption2).foregroundStyle(.yellow)
+            }
         }.foregroundStyle(.white).tint(.yellow).padding(12)
             .background(.black.opacity(0.8),in:RoundedRectangle(cornerRadius:16))
             .disabled(testing)

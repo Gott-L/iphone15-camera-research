@@ -209,6 +209,10 @@ final class CameraService: NSObject, ObservableObject {
             sessionQueue.async {
                 guard self.captureState == nil, !self.movieOutput.isRecording, !self.recordingRequested, self.selectedMode == .photo,
                       let device = self.videoInput?.device else { return }
+                if enabled,self.selectedDeviceStyle {
+                    self.report("当前摄影风格未支持 Live Photo，请先在“更多”中关闭摄影风格。")
+                    return
+                }
                 self.session.beginConfiguration()
                 defer { self.session.commitConfiguration() }
                 do {
