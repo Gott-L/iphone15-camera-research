@@ -2,6 +2,10 @@
 #import <CoreVideo/CoreVideo.h>
 
 NS_ASSUME_NONNULL_BEGIN
+@interface PaletteNativeInputProbe : NSObject
++ (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(run(log:));
+@end
+
 @interface PaletteNativeBridge : NSObject
 + (NSDictionary<NSString *, id> *)inspectCapabilitiesRequestingStyles:(BOOL)request NS_SWIFT_NAME(inspect(requestingStyles:));
 + (UIViewController *)makeController NS_SWIFT_NAME(makeController());

@@ -95,6 +95,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "1B9F86CF3CBE158EE9E0BCC7";
 		};
+		"C3659B12F5FFBBD0A258EB75" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteNativeInputProbe.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"E6191310703AB92B48FB4D8B" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "C3659B12F5FFBBD0A258EB75";
+		};
 		"35F5549F0F10BC61CAED9A06" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.c.objc";
@@ -209,6 +219,7 @@
 				"BAC86E58E0D32B26C116CD26",
 				"3E7AA7C97C7C9CD9C0F4DD77",
 				"1B9F86CF3CBE158EE9E0BCC7",
+				"C3659B12F5FFBBD0A258EB75",
 				"35F5549F0F10BC61CAED9A06",
 				"BA065A6180C3FC110D2264D0",
 				"1317F3627A74DEB3BF94A40B",
@@ -237,6 +248,7 @@
 				"C6772CC9914D08559B4FCD2F",
 				"C1F39A7E88254D3BCC07BE97",
 				"E99D2AAE5E1D8B3DEC784CBF",
+				"E6191310703AB92B48FB4D8B",
 				"4B5D591CB254104907193A7C",
 				"C9011D206776B1C32BE43082",
 				"D2D97AF5F4E53702AEA2446A",
@@ -643,7 +655,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "12";
+				"CURRENT_PROJECT_VERSION" = "13";
 			};
 			"name" = "Debug";
 		};
@@ -660,7 +672,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "12";
+				"CURRENT_PROJECT_VERSION" = "13";
 			};
 			"name" = "Release";
 		};
