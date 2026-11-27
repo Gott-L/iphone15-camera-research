@@ -14,6 +14,7 @@ struct NativeCameraLab: View {
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
     @StateObject private var metadataAudit = NativeMetadataAudit()
+    @StateObject private var nativeProcessor = NativeProcessorProbeModel()
     private let automaticOpen: Bool
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false) {
@@ -33,22 +34,30 @@ struct NativeCameraLab: View {
                         log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                         showNative = true
                     }
-                    .disabled(metadataAudit.running)
+                    .disabled(metadataAudit.running || nativeProcessor.running)
                     Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("本次运行证据") {
                     Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
-                        .disabled(metadataAudit.running || showNative || showSoftware)
+                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
-                        .disabled(metadataAudit.running || showNative || showSoftware)
+                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
-                    Button("验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
-                        .disabled(metadataAudit.running || showNative || showSoftware)
+                    if nativeProcessor.running { ProgressView("正在验证原生引擎…") }
+                    Text(nativeProcessor.status).font(.callout)
+                        .accessibilityIdentifier("nativeProcessorProbeStatus")
+                    Button(nativeProcessor.running ? "验证中，请稍候…" : "验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
+                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
                         .font(.caption).foregroundStyle(.secondary)
+                    if !nativeProcessor.report.isEmpty {
+                        DisclosureGroup("查看原生引擎详细日志") {
+                            Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
                     Button("独立原生软件风格验证") { showSoftware = true }
-                        .disabled(metadataAudit.running)
+                        .disabled(metadataAudit.running || nativeProcessor.running)
                     Button("重新读取能力与接口") { refresh() }
                     Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
                     Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
@@ -112,12 +121,8 @@ struct NativeCameraLab: View {
     }
 
     private func probeNativeProcessor() {
-        guard !metadataAudit.running, !showNative, !showSoftware else { return }
-        let value = PaletteSoftwareRenderer.probeNativeProcessor(log: { NativeLabLog.write($0) })
-        log(value)
-        if let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) {
-            report = String(decoding: data, as: UTF8.self)
-        }
+        guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
+        nativeProcessor.start()
     }
 
     private func pollCommand() {
@@ -131,7 +136,7 @@ struct NativeCameraLab: View {
         switch action {
         case "inspect": refresh()
         case "openBaseline", "openStyles":
-            guard !showNative, !metadataAudit.running else { log(["commandID": id, "result": "close active capture or wait for metadata audit"]); return }
+            guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
             requestStyles = action == "openStyles"
             refresh()
             showNative = true
@@ -149,7 +154,7 @@ struct NativeCameraLab: View {
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
         case "softwareOpen", "softwareLive":
-            guard !showNative, !metadataAudit.running else { log(["commandID": id, "result": "close active capture or wait for metadata audit"]); return }
+            guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
             showSoftware = true
             software.configure(command)
             if action == "softwareLive" { software.start() }
@@ -158,6 +163,58 @@ struct NativeCameraLab: View {
         default: log(["commandID": id, "result": "unsupported action"]); return
         }
         log(["commandID": id, "action": action, "result": "dispatched; inspect subsequent logs for outcome"])
+    }
+}
+
+// Keep native setup off the UI thread and show the outcome beside its button.
+// Every published change is delivered on the main queue; native work is serial.
+private final class NativeProcessorProbeModel: ObservableObject {
+    @Published private(set) var running = false
+    @Published private(set) var status = "尚未验证原生引擎初始化。"
+    @Published private(set) var report = ""
+    private let queue = DispatchQueue(label: "PaletteCamera.native-processor-probe")
+
+    func start() {
+        guard !running else { return }
+        running = true
+        status = "正在加载系统原生处理器…"
+        report = ""
+        queue.async {
+            let value = PaletteSoftwareRenderer.probeNativeProcessor(log: { event in
+                NativeLabLog.write(event)
+                if let step = event["step"] as? String {
+                    let text = Self.stepDescription(step)
+                    DispatchQueue.main.async { self.status = text }
+                }
+            })
+            NativeLabLog.write(value)
+            let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+            let details = data.map { String(decoding: $0, as: UTF8.self) } ?? "日志序列化失败，请通过 USB 读取阶段记录。"
+            let verified = (value["setupResourcesVerified"] as? NSNumber)?.boolValue == true
+            let released = (value["released"] as? NSNumber)?.boolValue == true
+            let success = verified && released && value["exception"] == nil
+            let message = success ? "初始化成功：4 项原生资源已就绪并正常释放。尚未处理图像，取景画面不会改变。"
+                : "初始化未通过：\(value["reason"] as? String ?? "请查看详细日志")"
+            DispatchQueue.main.async {
+                self.report = details
+                self.status = message
+                self.running = false
+            }
+        }
+    }
+
+    private static func stepDescription(_ step: String) -> String {
+        switch step {
+        case "load_system_bundle": return "正在加载系统原生处理器…"
+        case "validate_runtime_ABI": return "正在核对原生接口…"
+        case "create_metal_queue": return "正在创建 GPU 队列…"
+        case "initialize_without_isp_session": return "正在初始化原生处理器…"
+        case "get_native_streaming_configuration", "assign_configuration": return "正在设置原生流式配置…"
+        case "native_setup": return "正在建立原生处理资源…"
+        case "verify_setup_resources": return "正在检查 4 项必要资源…"
+        case "release_processor": return "正在释放原生处理器…"
+        default: return "正在验证原生引擎…"
+        }
     }
 }
 
