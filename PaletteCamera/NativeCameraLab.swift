@@ -8,6 +8,8 @@ struct NativeCameraLab: View {
     @State private var showNative = false
     @State private var lastCommandID: String?
     @State private var host: NativeCameraHost?
+    @State private var showSoftware = false
+    @StateObject private var software = SoftwareStyleModel()
     private let automaticOpen: Bool
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false) {
@@ -31,6 +33,7 @@ struct NativeCameraLab: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("本次运行证据") {
+                    Button("独立原生软件风格验证") { showSoftware = true }
                     Button("重新读取能力与接口") { refresh() }
                     Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
                     Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
@@ -67,8 +70,12 @@ struct NativeCameraLab: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
                 .onDisappear { log(["stage": "native_controller_dismissed"]) }
             }
+            .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
         }
-        .onDisappear { if !showNative { PaletteNativeBridge.restoreCapabilities() } }
+        .onDisappear {
+            if !showNative { PaletteNativeBridge.restoreCapabilities() }
+            if !showSoftware { software.stop() }
+        }
     }
 
     private func refresh() {
@@ -110,6 +117,15 @@ struct NativeCameraLab: View {
         case "syncStyles": host?.syncStyles()
         case "traceStylesOn": host?.traceStyles(true)
         case "traceStylesOff": host?.traceStyles(false)
+        case "softwareInspect": software.inspect()
+        case "softwareProbe": software.probe(command)
+        case "softwareOpen", "softwareLive":
+            guard !showNative else { log(["commandID": id, "result": "close native camera before software live preview"]); return }
+            showSoftware = true
+            software.configure(command)
+            if action == "softwareLive" { software.start() }
+        case "softwareStyle": software.configure(command)
+        case "softwareStop": software.stop()
         default: log(["commandID": id, "result": "unsupported action"]); return
         }
         log(["commandID": id, "action": action, "result": "dispatched; inspect subsequent logs for outcome"])

@@ -95,6 +95,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "1B9F86CF3CBE158EE9E0BCC7";
 		};
+		"35F5549F0F10BC61CAED9A06" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteSoftwareRenderer.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"4B5D591CB254104907193A7C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "35F5549F0F10BC61CAED9A06";
+		};
 		"BA065A6180C3FC110D2264D0" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.c.objc";
@@ -134,6 +144,16 @@
 		"E5403FC72D37C5DE3312696C" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "4038FAAE6132A5C94BB7E2E3";
+		};
+		"D8E05B9959229B3937E2DB65" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SoftwareStyleLab.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"7C681224EF770111434C7A77" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "D8E05B9959229B3937E2DB65";
 		};
 		"99CE1ED4E0B685BAA72313D9" = {
 			"isa" = "PBXFileReference";
@@ -189,10 +209,12 @@
 				"BAC86E58E0D32B26C116CD26",
 				"3E7AA7C97C7C9CD9C0F4DD77",
 				"1B9F86CF3CBE158EE9E0BCC7",
+				"35F5549F0F10BC61CAED9A06",
 				"BA065A6180C3FC110D2264D0",
 				"1317F3627A74DEB3BF94A40B",
 				"1A014F7220C3E13350D1FFC8",
 				"4038FAAE6132A5C94BB7E2E3",
+				"D8E05B9959229B3937E2DB65",
 				"99CE1ED4E0B685BAA72313D9",
 				"1282A51B9C7B9A0931C6ECA0",
 				"ED8100B4974FC028F16FA92C",
@@ -215,10 +237,12 @@
 				"C6772CC9914D08559B4FCD2F",
 				"C1F39A7E88254D3BCC07BE97",
 				"E99D2AAE5E1D8B3DEC784CBF",
+				"4B5D591CB254104907193A7C",
 				"C9011D206776B1C32BE43082",
 				"D2D97AF5F4E53702AEA2446A",
 				"2720C2A0EF315DED53DABC23",
 				"E5403FC72D37C5DE3312696C",
+				"7C681224EF770111434C7A77",
 				"F4F3D42FD5469EC3E2080C5E",
 				"886366490DA6EDDEE6AAA7E1",
 				"6CF794F28B4EF5A86985A674",
@@ -619,7 +643,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "7";
+				"CURRENT_PROJECT_VERSION" = "8";
 			};
 			"name" = "Debug";
 		};
@@ -636,7 +660,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "7";
+				"CURRENT_PROJECT_VERSION" = "8";
 			};
 			"name" = "Release";
 		};

@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <CoreVideo/CoreVideo.h>
 
 NS_ASSUME_NONNULL_BEGIN
 @interface PaletteNativeBridge : NSObject
@@ -17,5 +18,13 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)refreshController:(UIViewController *)controller NS_SWIFT_NAME(refresh(controller:));
 + (void)startTracingController:(UIViewController *)controller NS_SWIFT_NAME(startTracing(controller:));
 + (void)stopTracing NS_SWIFT_NAME(stopTracing());
+@end
+
+@interface PaletteSoftwareRenderer : NSObject
++ (NSDictionary<NSString *, id> *)inspect NS_SWIFT_NAME(inspect());
++ (NSDictionary<NSString *, id> *)syntheticProbe:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(syntheticProbe(options:));
+- (instancetype)initWithConfiguration:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(init(configuration:));
+@property (nonatomic, readonly) NSDictionary<NSString *, id> *status;
+- (NSDictionary<NSString *, id> *)renderPixelBuffer:(CVPixelBufferRef)input options:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(render(pixelBuffer:options:));
 @end
 NS_ASSUME_NONNULL_END
