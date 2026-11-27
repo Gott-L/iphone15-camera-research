@@ -356,8 +356,14 @@ final class CameraService: NSObject, ObservableObject {
         }
         if connection.isVideoStabilizationSupported {
             let supported = videoInput?.device.activeFormat.isVideoStabilizationModeSupported(selectedStabilization.mode) == true
-            connection.preferredVideoStabilizationMode = supported ? selectedStabilization.mode : .standard
-            publish { $0.stabilizationSummary = supported ? self.selectedStabilization.label : "所选防抖不支持，使用标准防抖" }
+            let fallback: AVCaptureVideoStabilizationMode = videoInput?.device.activeFormat.isVideoStabilizationModeSupported(.standard) == true ? .standard : .off
+            connection.preferredVideoStabilizationMode = supported ? selectedStabilization.mode : fallback
+            publish { $0.stabilizationSummary = supported ? self.selectedStabilization.label : "所选防抖不支持，使用当前格式支持的模式" }
+            NativeLabLog.write(["stage":"native_video_stabilization", "requested":selectedStabilization.rawValue,
+                "requestedSupported":supported,"chosenMode":connection.preferredVideoStabilizationMode.rawValue])
+        } else {
+            publish { $0.stabilizationSummary = "当前格式不支持视频防抖" }
+            NativeLabLog.write(["stage":"native_video_stabilization","supported":false])
         }
         if #available(iOS 18.0, *) {
         let playback = AVMutableMetadataItem()

@@ -3,7 +3,8 @@ import SwiftUI
 /// Checkmarks record the user's observation, never inferred API success.
 struct CameraFeatureBatchView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var checked: Set<String> = []
+    @AppStorage("build18.checkedFeatures") private var checkedText = ""
+    private var checked: Set<String> { Set(checkedText.components(separatedBy:"\n")) }
     @State private var inventory = ""
     private let checks = [
         "照片：0.5× / 1× / 2× / 前置切换，原片可重新打开",
@@ -26,7 +27,9 @@ struct CameraFeatureBatchView: View {
                         .font(.caption)
                     ForEach(checks, id: \.self) { item in
                         Button {
-                            if checked.contains(item) { checked.remove(item) } else { checked.insert(item) }
+                            var next = checked
+                            if next.contains(item) { next.remove(item) } else { next.insert(item) }
+                            checkedText = next.sorted().joined(separator:"\n")
                         } label: {
                             Label(item, systemImage: checked.contains(item) ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(checked.contains(item) ? .green : .primary)
@@ -39,7 +42,7 @@ struct CameraFeatureBatchView: View {
                 }
                 Section("仍在移植") {
                     Text("原生二维盘已接入入口；iPhone 15 的 Smart Styles 实时渲染、HDR、原始风格撤销仍在适配，控件可见不表示这些效果已生效。")
-                    Text("电影级防抖是视频稳定功能。电影效果模式的人物虚化需在原生相机内另测。空间拍摄、超广角自动对焦和光学微距依赖实际硬件与采集能力，尚未宣称移植成功。")
+                    Text("电影级防抖是视频稳定功能。电影效果模式的人物虚化需在原生相机内另测。此前本机超广角实测：自动对焦、连续自动对焦、触点对焦均不支持，最近对焦距离未提供。微距及空间拍摄尚未成功。")
                 }
                 Section("本机能力（不拍摄）") {
                     Button("一并读取所有镜头、风格与空间格式能力") {
