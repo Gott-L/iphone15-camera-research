@@ -43,6 +43,10 @@ struct NativeCameraLab: View {
                     Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
                         .disabled(metadataAudit.running || showNative || showSoftware)
                     Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
+                    Button("验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
+                        .disabled(metadataAudit.running || showNative || showSoftware)
+                    Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Button("独立原生软件风格验证") { showSoftware = true }
                         .disabled(metadataAudit.running)
                     Button("重新读取能力与接口") { refresh() }
@@ -107,6 +111,15 @@ struct NativeCameraLab: View {
         NativeLabLog.write(value)
     }
 
+    private func probeNativeProcessor() {
+        guard !metadataAudit.running, !showNative, !showSoftware else { return }
+        let value = PaletteSoftwareRenderer.probeNativeProcessor(log: { NativeLabLog.write($0) })
+        log(value)
+        if let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) {
+            report = String(decoding: data, as: UTF8.self)
+        }
+    }
+
     private func pollCommand() {
         let file = URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8192,
@@ -132,6 +145,7 @@ struct NativeCameraLab: View {
         case "syncStyles": host?.syncStyles()
         case "traceStylesOn": host?.traceStyles(true)
         case "traceStylesOff": host?.traceStyles(false)
+        case "nativeProcessorProbe": probeNativeProcessor()
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
         case "softwareOpen", "softwareLive":

@@ -30,6 +30,16 @@
 - (instancetype)initWithCastType:(NSString *)cast castIntensity:(float)intensity toneBias:(float)tone colorBias:(float)color;
 @end
 
+// The target system's actual SmartStyleV1 video processor, distinct from the
+// earlier proxy/CCM experiments. Only initialization and setup are exercised.
+@protocol PaletteNativeSmartStyleProcessor <NSObject>
++ (id)getDefaultProcessorConfigurationForStreaming;
+- (instancetype)initWithOptionalMetalCommandQueue:(id<MTLCommandQueue>)queue;
+- (void)setConfiguration:(id)configuration;
+- (id)configuration;
+- (int)setup;
+@end
+
 static void *PaletteCMIHandle;
 static BOOL PaletteLoadCMI(void) {
     if (!PaletteCMIHandle) { PaletteCMIHandle = dlopen("/System/Library/PrivateFrameworks/CMImaging.framework/CMImaging", RTLD_LAZY | RTLD_LOCAL); }
@@ -112,6 +122,91 @@ static NSString *PaletteSHA(NSData *data) {
     CIContext *_context;
     NSDictionary *_status;
     NSString *_engine;
+}
++ (NSDictionary<NSString *, id> *)probeNativeProcessorWithLog:(void (^)(NSDictionary<NSString *, id> *))log {
+    NSString *runID = NSUUID.UUID.UUIDString;
+    NSMutableDictionary *result = [@{@"stage": @"native_processor_result", @"runID": runID,
+        @"setupResourcesVerified": @NO, @"renderingTested": @NO, @"released": @NO, @"ispSession": @"nil",
+        @"configurationPath": @"native nonaccelerated streaming"} mutableCopy];
+    void (^step)(NSString *) = ^(NSString *name) {
+        result[@"lastStep"] = name;
+        log(@{@"stage": @"native_processor_step", @"runID": runID, @"step": name});
+    };
+    @try {
+        step(@"load_system_bundle");
+        NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/VideoProcessors/SmartStyleV1.bundle"];
+        NSError *error = nil;
+        BOOL loaded = bundle && (bundle.isLoaded || [bundle loadAndReturnError:&error]);
+        result[@"bundleLoaded"] = @(loaded);
+        if (!loaded) {
+            result[@"reason"] = error.localizedDescription ?: @"System bundle unavailable";
+            return result;
+        }
+        step(@"validate_runtime_ABI");
+        Class cls = [bundle classNamed:@"CMISmartStyleProcessorV1"];
+        if (!cls || ![[NSBundle bundleForClass:cls].bundlePath isEqualToString:bundle.bundlePath]) {
+            result[@"reason"] = @"Expected processor class not resolved from system bundle";
+            return result;
+        }
+        NSMutableDictionary *methods = [NSMutableDictionary dictionary];
+        NSArray *selectors = @[@"initWithOptionalMetalCommandQueue:", @"getDefaultProcessorConfigurationForStreaming", @"setConfiguration:", @"configuration", @"setup"];
+        BOOL valid = YES;
+        for (NSString *name in selectors) {
+            BOOL classMethod = [name isEqualToString:@"getDefaultProcessorConfigurationForStreaming"];
+            Method method = classMethod ? class_getClassMethod(cls, NSSelectorFromString(name)) : class_getInstanceMethod(cls, NSSelectorFromString(name));
+            methods[name] = method ? @(method_getTypeEncoding(method)) : @"missing";
+            NSMethodSignature *signature = PaletteSignature(cls, name, classMethod);
+            BOOL takesObject = [name hasSuffix:@":"];
+            const char *returnType = [name isEqualToString:@"setup"] ? "i" : ([name isEqualToString:@"setConfiguration:"] ? "v" : "@");
+            valid &= signature && signature.numberOfArguments == (takesObject ? 3 : 2) && strcmp(signature.methodReturnType, returnType) == 0;
+            if (takesObject) { valid &= signature && signature.numberOfArguments == 3 && [signature getArgumentTypeAtIndex:2][0] == '@'; }
+        }
+        result[@"methods"] = methods;
+        result[@"abiValidated"] = @(valid);
+        if (!valid) { result[@"reason"] = @"Unexpected runtime method signatures"; return result; }
+        step(@"create_metal_queue");
+        id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+        if (!queue) { result[@"reason"] = @"Metal command queue unavailable"; return result; }
+        step(@"initialize_without_isp_session");
+        __attribute__((objc_precise_lifetime)) id<PaletteNativeSmartStyleProcessor> processor = [(id<PaletteNativeSmartStyleProcessor>)[cls alloc] initWithOptionalMetalCommandQueue:queue];
+        result[@"initialized"] = @(processor != nil);
+        if (!processor) { result[@"reason"] = @"Native initializer returned nil"; return result; }
+        step(@"get_native_streaming_configuration");
+        id configuration = [(Class<PaletteNativeSmartStyleProcessor>)cls getDefaultProcessorConfigurationForStreaming];
+        if (!configuration) { result[@"reason"] = @"Native default configuration returned nil"; return result; }
+        result[@"configurationClass"] = NSStringFromClass([configuration class]);
+        step(@"assign_configuration");
+        [processor setConfiguration:configuration];
+        result[@"configurationAssigned"] = @([processor configuration] != nil);
+        if (![processor configuration]) { result[@"reason"] = @"Configuration was not retained"; return result; }
+        step(@"native_setup");
+        int status = [processor setup];
+        result[@"setupStatus"] = @(status);
+        step(@"verify_setup_resources");
+        NSMutableDictionary *resources = [NSMutableDictionary dictionary];
+        BOOL present = YES;
+        for (NSString *name in @[@"_metalContext", @"_cmImagingAllocator", @"_metalCommandQueue", @"_styleEngineProcessor"]) {
+            Ivar ivar = class_getInstanceVariable(cls, name.UTF8String);
+            const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+            id object = type && type[0] == '@' ? object_getIvar(processor, ivar) : nil;
+            resources[name] = object ? NSStringFromClass([object class]) : @"missing or nil";
+            present &= object != nil;
+        }
+        result[@"resources"] = resources;
+        result[@"setupResourcesVerified"] = @(status == 0 && present);
+        result[@"reason"] = status == 0 && present ? @"Native setup resources present; prepare/process not tested" : @"Native setup or resource check incomplete";
+        // Log before releasing the instance; its native dealloc performs cleanup.
+        NSMutableDictionary *checkpoint = [result mutableCopy];
+        checkpoint[@"stage"] = @"native_processor_setup_checkpoint";
+        log(checkpoint);
+        step(@"release_processor");
+        processor = nil;
+        result[@"released"] = @YES;
+    } @catch (NSException *exception) {
+        result[@"exception"] = exception.name;
+        result[@"reason"] = exception.reason ?: @"Native Objective-C exception";
+    }
+    return result;
 }
 + (NSDictionary *)inspect {
     BOOL loaded = PaletteLoadCMI();
