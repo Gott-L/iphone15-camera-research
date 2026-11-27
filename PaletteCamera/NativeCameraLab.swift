@@ -27,7 +27,7 @@ struct NativeCameraLab: View {
                         log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                         showNative = true
                     }
-                    Text("实验可能退出 App。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
+                    Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("本次运行证据") {
@@ -62,16 +62,8 @@ struct NativeCameraLab: View {
                 host = nil
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
-                ZStack(alignment: .topTrailing) {
-                    NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false })
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
-                    Button { showNative = false } label: {
-                        Image(systemName: "xmark").font(.headline).foregroundStyle(.white)
-                            .padding(14).background(.black.opacity(0.7), in: Circle())
-                    }
-                    .padding(.trailing, 16).padding(.top, 6).accessibilityLabel("关闭原生相机实验")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
                 .onDisappear { log(["stage": "native_controller_dismissed"]) }
             }
         }
@@ -145,28 +137,22 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 }
 
 // A UIKit container supplies explicit containment, edge constraints and an exit
-// button independently of the private controller's sizing and SwiftUI overlays.
-final class NativeCameraHost: UIViewController {
+// gesture independently of private control layout. No overlay steals native buttons.
+final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     var close: (() -> Void)?
     private var native: UIViewController?
     private var installed = false
-    private let exitButton = UIButton(type: .system)
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        exitButton.setTitle("关闭实验", for: .normal)
-        exitButton.setTitleColor(.white, for: .normal)
-        exitButton.backgroundColor = UIColor.black.withAlphaComponent(0.75)
-        exitButton.layer.cornerRadius = 16
-        exitButton.translatesAutoresizingMaskIntoConstraints = false
-        exitButton.addTarget(self, action: #selector(exit), for: .touchUpInside)
-        view.addSubview(exitButton)
-        NSLayoutConstraint.activate([
-            exitButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            exitButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            exitButton.widthAnchor.constraint(equalToConstant: 100), exitButton.heightAnchor.constraint(equalToConstant: 40)
-        ])
+        let gesture = UILongPressGestureRecognizer(target: self, action: #selector(exitGesture(_:)))
+        gesture.numberOfTouchesRequired = 2
+        gesture.minimumPressDuration = 0.8
+        gesture.cancelsTouchesInView = false
+        gesture.delegate = self
+        view.addGestureRecognizer(gesture)
+        view.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "关闭原生相机实验", target: self, selector: #selector(accessibleExit))]
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -184,7 +170,7 @@ final class NativeCameraHost: UIViewController {
         NativeLabLog.write(["stage": "native_init_returned", "class": String(describing: type(of: child))])
         addChild(child)
         child.view.translatesAutoresizingMaskIntoConstraints = false
-        view.insertSubview(child.view, belowSubview: exitButton)
+        view.addSubview(child.view)
         NSLayoutConstraint.activate([
             child.view.leadingAnchor.constraint(equalTo: view.leadingAnchor), child.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             child.view.topAnchor.constraint(equalTo: view.topAnchor), child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -216,5 +202,12 @@ final class NativeCameraHost: UIViewController {
         snapshot(stage: "after_style_picker_request")
     }
 
-    @objc private func exit() { close?() }
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    @objc private func exitGesture(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began { close?() }
+    }
+
+    @objc private func accessibleExit() -> Bool { close?(); return true }
 }
