@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PaletteSoftwareRenderer : NSObject
 + (NSDictionary<NSString *, id> *)inspect NS_SWIFT_NAME(inspect());
 + (NSDictionary<NSString *, id> *)probeNativeProcessorWithLog:(void (^)(NSDictionary<NSString *, id> *))log NS_SWIFT_NAME(probeNativeProcessor(log:));
++ (NSDictionary<NSString *, id> *)probeNativeProcessorPreparing:(BOOL)prepare log:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(probeNativeProcessor(preparing:log:));
 + (NSDictionary<NSString *, id> *)syntheticProbe:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(syntheticProbe(options:));
 - (instancetype)initWithConfiguration:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(init(configuration:));
 @property (nonatomic, readonly) NSDictionary<NSString *, id> *status;

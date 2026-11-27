@@ -51,6 +51,10 @@ struct NativeCameraLab: View {
                         .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
                     Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("继续验证原生处理准备（类型 13）") { probeNativeProcessor(preparing: true) }
+                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                    Text("继续调用苹果原生 prepareToProcess:13，检查渲染器及风格引擎准备结果；尚不输入图像。")
+                        .font(.caption).foregroundStyle(.secondary)
                     if !nativeProcessor.report.isEmpty {
                         DisclosureGroup("查看原生引擎详细日志") {
                             Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
@@ -120,9 +124,9 @@ struct NativeCameraLab: View {
         NativeLabLog.write(value)
     }
 
-    private func probeNativeProcessor() {
+    private func probeNativeProcessor(preparing: Bool = false) {
         guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
-        nativeProcessor.start()
+        nativeProcessor.start(preparing: preparing)
     }
 
     private func pollCommand() {
@@ -151,6 +155,7 @@ struct NativeCameraLab: View {
         case "traceStylesOn": host?.traceStyles(true)
         case "traceStylesOff": host?.traceStyles(false)
         case "nativeProcessorProbe": probeNativeProcessor()
+        case "nativeProcessorPrepare": probeNativeProcessor(preparing: true)
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
         case "softwareOpen", "softwareLive":
@@ -174,13 +179,13 @@ private final class NativeProcessorProbeModel: ObservableObject {
     @Published private(set) var report = ""
     private let queue = DispatchQueue(label: "PaletteCamera.native-processor-probe")
 
-    func start() {
+    func start(preparing: Bool) {
         guard !running else { return }
         running = true
         status = "正在加载系统原生处理器…"
         report = ""
         queue.async {
-            let value = PaletteSoftwareRenderer.probeNativeProcessor(log: { event in
+            let value = PaletteSoftwareRenderer.probeNativeProcessor(preparing: preparing, log: { event in
                 NativeLabLog.write(event)
                 if let step = event["step"] as? String {
                     let text = Self.stepDescription(step)
@@ -192,9 +197,12 @@ private final class NativeProcessorProbeModel: ObservableObject {
             let details = data.map { String(decoding: $0, as: UTF8.self) } ?? "日志序列化失败，请通过 USB 读取阶段记录。"
             let verified = (value["setupResourcesVerified"] as? NSNumber)?.boolValue == true
             let released = (value["released"] as? NSNumber)?.boolValue == true
-            let success = verified && released && value["exception"] == nil
-            let message = success ? "初始化成功：4 项原生资源已就绪并正常释放。尚未处理图像，取景画面不会改变。"
-                : "初始化未通过：\(value["reason"] as? String ?? "请查看详细日志")"
+            let prepared = (value["prepareResourcesVerified"] as? NSNumber)?.boolValue == true
+            let success = verified && released && value["exception"] == nil && (!preparing || prepared)
+            let passed = preparing ? "原生处理准备成功：类型 13 已通过，必要资源已就绪。尚未输入或处理图像。"
+                : "初始化成功：4 项原生资源已就绪并正常释放。尚未处理图像，取景画面不会改变。"
+            let failed = preparing ? "原生处理准备未通过" : "初始化未通过"
+            let message = success ? passed : "\(failed)：\(value["reason"] as? String ?? "请查看详细日志")"
             DispatchQueue.main.async {
                 self.report = details
                 self.status = message
@@ -212,6 +220,8 @@ private final class NativeProcessorProbeModel: ObservableObject {
         case "get_native_streaming_configuration", "assign_configuration": return "正在设置原生流式配置…"
         case "native_setup": return "正在建立原生处理资源…"
         case "verify_setup_resources": return "正在检查 4 项必要资源…"
+        case "native_prepare_type_13": return "正在执行原生处理准备（类型 13）…"
+        case "verify_prepare_resources": return "正在检查渲染器及处理准备资源…"
         case "release_processor": return "正在释放原生处理器…"
         default: return "正在验证原生引擎…"
         }

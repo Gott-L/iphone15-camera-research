@@ -31,13 +31,15 @@
 @end
 
 // The target system's actual SmartStyleV1 video processor, distinct from the
-// earlier proxy/CCM experiments. Only initialization and setup are exercised.
+// earlier proxy/CCM experiments. Setup and optional native preparation only;
+// no image is supplied and process is never called by these probes.
 @protocol PaletteNativeSmartStyleProcessor <NSObject>
 + (id)getDefaultProcessorConfigurationForStreaming;
 - (instancetype)initWithOptionalMetalCommandQueue:(id<MTLCommandQueue>)queue;
 - (void)setConfiguration:(id)configuration;
 - (id)configuration;
 - (int)setup;
+- (int)prepareToProcess:(unsigned int)type;
 @end
 
 static void *PaletteCMIHandle;
@@ -124,9 +126,13 @@ static NSString *PaletteSHA(NSData *data) {
     NSString *_engine;
 }
 + (NSDictionary<NSString *, id> *)probeNativeProcessorWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
+    return [self probeNativeProcessorPreparing:NO log:eventLogger];
+}
++ (NSDictionary<NSString *, id> *)probeNativeProcessorPreparing:(BOOL)prepare log:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
     NSString *runID = NSUUID.UUID.UUIDString;
     NSMutableDictionary *result = [@{@"stage": @"native_processor_result", @"runID": runID,
         @"setupResourcesVerified": @NO, @"renderingTested": @NO, @"released": @NO, @"ispSession": @"nil",
+        @"prepareRequested": @(prepare), @"prepareTested": @NO, @"prepareResourcesVerified": @NO,
         @"configurationPath": @"native nonaccelerated streaming"} mutableCopy];
     void (^step)(NSString *) = ^(NSString *name) {
         result[@"lastStep"] = name;
@@ -162,6 +168,15 @@ static NSString *PaletteSHA(NSData *data) {
             if (takesObject) { valid &= signature && signature.numberOfArguments == 3 && [signature getArgumentTypeAtIndex:2][0] == '@'; }
         }
         result[@"methods"] = methods;
+        if (prepare) {
+            NSMethodSignature *signature = PaletteSignature(cls, @"prepareToProcess:", NO);
+            Method method = class_getInstanceMethod(cls, @selector(prepareToProcess:));
+            methods[@"prepareToProcess:"] = method ? @(method_getTypeEncoding(method)) : @"missing";
+            valid &= signature && signature.numberOfArguments == 3 && strcmp(signature.methodReturnType, "i") == 0;
+            if (signature && signature.numberOfArguments == 3) {
+                valid &= strcmp([signature getArgumentTypeAtIndex:2], "I") == 0;
+            }
+        }
         result[@"abiValidated"] = @(valid);
         if (!valid) { result[@"reason"] = @"Unexpected runtime method signatures"; return result; }
         step(@"create_metal_queue");
@@ -199,6 +214,35 @@ static NSString *PaletteSHA(NSData *data) {
         NSMutableDictionary *checkpoint = [result mutableCopy];
         checkpoint[@"stage"] = @"native_processor_setup_checkpoint";
         eventLogger(checkpoint);
+        if (prepare && status == 0 && present) {
+            // CMCapture BWSmartStyleRenderingProcessorController.prepare uses
+            // type 13 at 0x1ad3f7454 (D37 / 23C55), not a guessed enum value.
+            result[@"processingType"] = @13;
+            step(@"native_prepare_type_13");
+            CFTimeInterval started = CACurrentMediaTime();
+            int prepareStatus = [processor prepareToProcess:13];
+            result[@"prepareMilliseconds"] = @((CACurrentMediaTime() - started) * 1000);
+            result[@"prepareStatus"] = @(prepareStatus);
+            result[@"prepareTested"] = @YES;
+            step(@"verify_prepare_resources");
+            NSMutableDictionary *preparedResources = [NSMutableDictionary dictionary];
+            BOOL allPrepared = YES;
+            for (NSString *name in @[@"_utilities", @"_smartStylePixelBufferRenderer", @"_subjectRelightingStage", @"_styleEngineProcessor"]) {
+                Ivar ivar = class_getInstanceVariable(cls, name.UTF8String);
+                const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+                id object = type && type[0] == '@' ? object_getIvar(processor, ivar) : nil;
+                preparedResources[name] = object ? NSStringFromClass([object class]) : @"missing or nil";
+                allPrepared &= object != nil;
+            }
+            result[@"prepareResources"] = preparedResources;
+            result[@"prepareResourcesVerified"] = @(prepareStatus == 0 && allPrepared);
+            result[@"reason"] = prepareStatus == 0 && allPrepared
+                ? @"Native preparation completed; no image input or process call tested"
+                : @"Native prepare failed or required prepared resources missing";
+            NSMutableDictionary *preparedCheckpoint = [result mutableCopy];
+            preparedCheckpoint[@"stage"] = @"native_processor_prepare_checkpoint";
+            eventLogger(preparedCheckpoint);
+        }
         step(@"release_processor");
         processor = nil;
         result[@"released"] = @YES;
