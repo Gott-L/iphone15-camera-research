@@ -169,15 +169,16 @@ static NSDictionary *PaletteInputSummary(id value) {
 
 + (NSDictionary *)inspectSample:(CMSampleBufferRef)sample {
     NSMutableDictionary *media = NSMutableDictionary.new;
-    // Two-pointer Get ABI verified by disassembly on the matching 23C55 image.
-    // Do not call an unverified private ABI on another OS build.
     BOOL matchingOS = [NSProcessInfo.processInfo.operatingSystemVersionString containsString:@"23C55"];
-    void *handle = matchingOS ? dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_LOCAL) : NULL;
-    const void *(*getMedia)(CMSampleBufferRef, CFStringRef) = handle ? dlsym(handle, "BWSampleBufferGetAttachedMedia") : NULL;
+    CFTypeRef attached = CMGetAttachment(sample, CFSTR("AttachedMedia"), NULL);
+    NSDictionary *dictionary = attached && CFGetTypeID(attached)==CFDictionaryGetTypeID() ? (__bridge NSDictionary *)attached : nil;
+    NSMutableArray *observedKeys=NSMutableArray.new;
+    for (id key in dictionary) { if([key isKindOfClass:NSString.class] && [key length]<=160 && observedKeys.count<128)[observedKeys addObject:key]; }
     for (NSString *suffix in @[@"LTMThumbnail", @"PreLTMThumbnail", @"SmartStyleStreamingUnstyledThumbnail", @"SmartStyleStreamingLinearThumbnail", @"SmartStyleStreamingLearnedCoefficients", @"HumanFullBodiesMask", @"HumanSkinsMask", @"SkyMask", @"PostColorProcessingThumbnail", @"WeightSegmentMap"]) {
-        CFStringRef *key = handle ? dlsym(handle, [[@"BWAttachedMediaKey_" stringByAppendingString:suffix] UTF8String]) : NULL;
-        const void *item = getMedia && key && *key ? getMedia(sample, *key) : NULL;
-        NSMutableDictionary *entry = [@{@"keyResolved":@(key && *key), @"present":item ? @YES : (key && *key ? @NO : NSNull.null), @"resolution":key && *key ? @"resolved" : @"unresolved; absence cannot be concluded"} mutableCopy];
+        id object = dictionary[suffix];
+        const void *item = object ? (__bridge CFTypeRef)object : NULL;
+        NSMutableDictionary *entry = [@{@"keyResolved":@YES, @"present":@(item!=NULL),
+            @"resolution":@"literal dictionary key; negative applies only to this sample attachment"} mutableCopy];
         if (item) {
             CFTypeID type = CFGetTypeID(item);
             CVPixelBufferRef pixel = NULL;
@@ -190,8 +191,12 @@ static NSDictionary *PaletteInputSummary(id value) {
         }
         media[suffix] = entry;
     }
-    if (handle) { dlclose(handle); }
-    return @{@"stage":@"native_attached_media_input", @"matchingABI":@(matchingOS), @"getterResolved":@(getMedia != NULL), @"media":media};
+    return @{@"stage":@"native_attached_media_input", @"matchingStaticEvidence":@(matchingOS),
+        @"readMethod":@"CMGetAttachment AttachedMedia dictionary", @"attachedMediaDictionaryPresent":@(dictionary!=nil),
+        @"observedKeys":observedKeys, @"media":media,
+        @"sampleMetadata":PaletteInputSummary(CFBridgingRelease(CMCopyDictionaryOfAttachments(kCFAllocatorDefault,sample,kCMAttachmentMode_ShouldPropagate))),
+        @"pixelMetadata":CMSampleBufferGetImageBuffer(sample) ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(CMSampleBufferGetImageBuffer(sample),kCVAttachmentMode_ShouldPropagate))) : @{},
+        @"limitation":@"This sample's attachments only; absence here is not absence inside ISP"};
 }
 
 + (NSDictionary *)inspectController:(UIViewController *)controller {

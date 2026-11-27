@@ -21,6 +21,8 @@ struct CameraHomeView: View {
     @State private var showNativeLab = false
     @State private var openNativeStyles = false
     @State private var showFeatureBatch = false
+    @State private var testingNativeStyle = false
+    @State private var nativeComparisonTask: Task<Void,Never>?
     @AppStorage("camera.grid") private var showGrid = false
 
     private var layoutPreview: Bool {
@@ -59,6 +61,9 @@ struct CameraHomeView: View {
                     }
                     if camera.focusLocked { Text("自动曝光 / 自动对焦锁定").font(.caption).foregroundStyle(.yellow) }
                     Spacer(minLength: 20)
+                    if camera.deviceStyleEnabled, camera.mode == .photo {
+                        DeviceStyleControls(camera:camera,testing:testingNativeStyle,compare:runNativeStyleComparison)
+                    }
                     if showControls { controlsPanel }
                     if camera.mode == .timeLapse {
                         Menu("每 \(camera.timeLapseInterval.formatted()) 秒采一帧 · 30 fps 回放") {
@@ -86,6 +91,13 @@ struct CameraHomeView: View {
                 .padding(.bottom, 12)
             }
             .background(Color.black)
+            .allowsHitTesting(!testingNativeStyle)
+            .overlay {
+                if testingNativeStyle { VStack(spacing:12) {
+                    ProgressView("正在拍摄标准 / 暖色 / 标准原生对照…")
+                    Button("取消") {nativeComparisonTask?.cancel()}
+                }.padding(22).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16)) }
+            }
             .toolbar(.hidden, for: .navigationBar)
         }
         .task {
@@ -118,7 +130,7 @@ struct CameraHomeView: View {
             else if pendingRecord == nil, model.editor == nil { camera.start() }
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { cancelCountdown() } }
-        .onDisappear { cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
+        .onDisappear { nativeComparisonTask?.cancel(); cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
@@ -230,6 +242,7 @@ struct CameraHomeView: View {
             } else {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
+                    Button("本机原生风格（旧版输入实验）") { camera.setDeviceStyle(enabled:true,tone:0,warmth:0) }
                     Button(camera.semanticInputsEnabled ? "关闭风格原生输入采集" : "采集风格原生输入（12MP，支持时嵌入语义图）") {
                         camera.setSemanticInputs(!camera.semanticInputsEnabled)
                     }
@@ -254,7 +267,10 @@ struct CameraHomeView: View {
     private var viewfinder: some View {
         ZStack {
             CameraPreview(session: camera.session, onFocus: camera.focus,
-                          onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor)
+                          onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor,
+                          deviceStyleEnabled:camera.deviceStyleEnabled && camera.mode == .photo,
+                          deviceStyleTone:camera.deviceStyleTone,deviceStyleWarmth:camera.deviceStyleWarmth,
+                          cameraRunning:camera.isRunning,onDeviceStyleReport:camera.receivedDeviceStylePreview)
             if showGrid {
                 CameraGrid().stroke(.white.opacity(0.45), lineWidth: 0.5).allowsHitTesting(false)
             }
@@ -420,6 +436,44 @@ struct CameraHomeView: View {
             .navigationTitle("照片与视频")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showLibrary = false } } }
             .task { await model.reloadRecords(); refreshMovies() }
+        }
+    }
+
+    @MainActor private func runNativeStyleComparison() {
+        guard !testingNativeStyle,camera.deviceStyleEnabled,!camera.livePhotoEnabled else{return}
+        let previous=(camera.deviceStyleTone,camera.deviceStyleWarmth)
+        testingNativeStyle=true
+        nativeComparisonTask=Task { @MainActor in
+            defer {
+                testingNativeStyle=false
+                camera.setDeviceStyle(enabled:true,tone:previous.0,warmth:previous.1)
+            }
+            let id=UUID()
+            do {
+                let directory=URL.documentsDirectory.appendingPathComponent("NativeStyleInputLab",isDirectory:true).appendingPathComponent(id.uuidString,isDirectory:true)
+                try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+                var captures:[Data]=[]
+                for (index,value) in [(0,(0.0,0.0)),(1,(0.65,0.7)),(2,(0.0,0.0))] {
+                    try Task.checkCancellation()
+                    camera.setDeviceStyle(enabled:true,tone:value.0,warmth:value.1)
+                    try await Task.sleep(for:.milliseconds(1600))
+                    guard camera.deviceStyleEnabled else{throw StyleRenderError.renderFailed}
+                    let data=try await camera.captureForDeviceStyleValidation()
+                    try data.write(to:directory.appendingPathComponent("capture-\(index).heic"),options:.atomic)
+                    captures.append(data)
+                    try await Task.sleep(for:.milliseconds(500))
+                    while model.isBusy {try await Task.sleep(for:.milliseconds(100))}
+                }
+                let result=try await Task.detached(priority:.userInitiated) {try DeviceStylePixelAudit.summary(captures,runID:id)}.value
+                NativeLabLog.write(result)
+                try JSONSerialization.data(withJSONObject:result,options:[.sortedKeys,.prettyPrinted]).write(to:directory.appendingPathComponent("report.json"),options:.atomic)
+                let changed=result["meanAbsoluteRGBDifference"] as? Double ?? 0
+                let control=result["repeatedControlDifference"] as? Double ?? 0
+                model.message=String(format:"原生成片对照完成：参数变化差异 %.3f，重复标准差异 %.3f。相机移动或光线变化会影响结果；这仍是旧版原生管线验证。原片已保留。",changed,control)
+            } catch {
+                NativeLabLog.write(["stage":"device_native_style_comparison_failed","runID":id.uuidString,"error":error.localizedDescription])
+                model.message="原生对照未完成："+error.localizedDescription
+            }
         }
     }
 

@@ -186,6 +186,40 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(result["result"] as? String,"verified view/selector combination not found")
     }
 
+    func testNativeStyleRejectsNonFiniteAndOutOfRangeParameters() {
+        for value:Float in [.nan,.infinity,1.01,-1.01] {
+            let result=PaletteDeviceStyleBridge.inspectFactory(tone:value,warmth:0)
+            XCTAssertEqual(result["accepted"] as? Bool,false)
+            XCTAssertEqual(result["reason"] as? String,"invalid parameters")
+        }
+    }
+
+    func testNativeStyleFactoryPreservesFloatArgumentsWhenAvailable() throws {
+        _ = AVCapturePhotoOutput()
+        let result=PaletteDeviceStyleBridge.inspectFactory(tone:0.625,warmth:-0.375)
+        guard result["accepted"] as? Bool == true else {throw XCTSkip("Native style factory unavailable on this simulator")}
+        let style=try XCTUnwrap(result["style"] as? [String:Any])
+        XCTAssertEqual(try XCTUnwrap(style["tone"] as? Float),0.625,accuracy:0.00001)
+        XCTAssertEqual(try XCTUnwrap(style["warmth"] as? Float),-0.375,accuracy:0.00001)
+        XCTAssertEqual(result["factoryABIValidated"] as? Bool,true)
+    }
+
+    func testActualAttachedMediaDictionaryDoesNotRequireExportedKeySymbols() throws {
+        let sample=try movieFrame(seconds:0)
+        let pixel=try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+        let attachment=["LTMThumbnail":pixel,"HumanSkinsMask":Data([1,2,3])] as [String:Any]
+        CMSetAttachment(sample,key:"AttachedMedia" as CFString,value:attachment as CFDictionary,attachmentMode:kCMAttachmentMode_ShouldNotPropagate)
+        let report=PaletteStyleDiagnostics.inspect(sample:sample)
+        XCTAssertEqual(report["attachedMediaDictionaryPresent"] as? Bool,true)
+        let media=try XCTUnwrap(report["media"] as? [String:[String:Any]])
+        XCTAssertEqual(media["LTMThumbnail"]?["present"] as? Bool,true)
+        XCTAssertEqual(media["LTMThumbnail"]?["width"] as? Int,64)
+        XCTAssertEqual(media["LTMThumbnail"]?["height"] as? Int,48)
+        XCTAssertEqual(media["HumanSkinsMask"]?["bytes"] as? Int,3)
+        XCTAssertEqual(media["SkyMask"]?["present"] as? Bool,false)
+        XCTAssertEqual(Set(report["observedKeys"] as? [String] ?? []),Set(["LTMThumbnail","HumanSkinsMask"]))
+    }
+
     private func movieFrame(seconds:Double) throws -> CMSampleBuffer {
         var pixel: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault,64,48,kCVPixelFormatType_32BGRA,

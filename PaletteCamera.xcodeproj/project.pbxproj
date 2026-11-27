@@ -75,6 +75,26 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "824995998DEF56DACAF33611";
 		};
+		"555FBEA8D8804A6C450285C2" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/DeviceStyleControls.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"B45E81F5520BFB2DD9AA8AB6" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "555FBEA8D8804A6C450285C2";
+		};
+		"72ED0A31E7986FEE273CC6FE" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/DeviceStylePixelAudit.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"F146B97549D8DE7106A7B00C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "72ED0A31E7986FEE273CC6FE";
+		};
 		"A03AE7C321B9D3804680AD27" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -124,6 +144,16 @@
 		"C1F39A7E88254D3BCC07BE97" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "3E7AA7C97C7C9CD9C0F4DD77";
+		};
+		"DF25B781B59C941240E8642C" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteDeviceStyleBridge.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"B8A78EFF37E0B2CDF94D5F20" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "DF25B781B59C941240E8642C";
 		};
 		"1B9F86CF3CBE158EE9E0BCC7" = {
 			"isa" = "PBXFileReference";
@@ -267,11 +297,14 @@
 				"C145F8D7C53982B9D3C741B0",
 				"BB60B226C21E66038B022D43",
 				"824995998DEF56DACAF33611",
+				"555FBEA8D8804A6C450285C2",
+				"72ED0A31E7986FEE273CC6FE",
 				"A03AE7C321B9D3804680AD27",
 				"271AA48EEC48504C65DC9683",
 				"BAC86E58E0D32B26C116CD26",
 				"5D56AA302945BF0775953DE2",
 				"3E7AA7C97C7C9CD9C0F4DD77",
+				"DF25B781B59C941240E8642C",
 				"1B9F86CF3CBE158EE9E0BCC7",
 				"C3659B12F5FFBBD0A258EB75",
 				"35F5549F0F10BC61CAED9A06",
@@ -301,11 +334,14 @@
 				"9810EFD9E15722A8546F61F8",
 				"8518C4C4FFDF303FCD0EA76C",
 				"1896596B151D1F03A7F7A629",
+				"B45E81F5520BFB2DD9AA8AB6",
+				"F146B97549D8DE7106A7B00C",
 				"82D56F3D6E0C740B2CD78892",
 				"95ACAEBB46D4986050B699DE",
 				"C6772CC9914D08559B4FCD2F",
 				"5DA0367DE8AF224D1E74B72B",
 				"C1F39A7E88254D3BCC07BE97",
+				"B8A78EFF37E0B2CDF94D5F20",
 				"E99D2AAE5E1D8B3DEC784CBF",
 				"E6191310703AB92B48FB4D8B",
 				"4B5D591CB254104907193A7C",
@@ -715,7 +751,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "19";
+				"CURRENT_PROJECT_VERSION" = "20";
 			};
 			"name" = "Debug";
 		};
@@ -732,7 +768,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "19";
+				"CURRENT_PROJECT_VERSION" = "20";
 			};
 			"name" = "Release";
 		};

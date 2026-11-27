@@ -59,6 +59,17 @@ final class CameraService: NSObject, ObservableObject {
     private var timeLapseFinishing = false
     @Published private(set) var semanticInputsEnabled = false
     private var selectedSemanticInputs = false
+    @Published private(set) var deviceStyleEnabled = false
+    @Published private(set) var deviceStyleTone: Double = 0
+    @Published private(set) var deviceStyleWarmth: Double = 0
+    @Published private(set) var deviceStyleStatus = "旧版原生输入实验未启用"
+    @Published private(set) var deviceStylePreviewAccepted = false
+    private var selectedDeviceStyle = false
+    private var selectedStyleTone: Double = 0
+    private var selectedStyleWarmth: Double = 0
+    private var validationContinuation: CheckedContinuation<Data, Error>?
+    private var validationToken: UUID?
+    private var auditPhase = "normal"
     private let frameOutput = AVCaptureVideoDataOutput()
     private let frameQueue = DispatchQueue(label: "PaletteCamera.frames", qos: .userInitiated)
     private let timeLapse = TimeLapseRecorder()
@@ -211,6 +222,45 @@ final class CameraService: NSObject, ObservableObject {
                     try self.configurePhotoOutput(for: device)
                 } catch { self.report(error.localizedDescription) }
             }
+        }
+    }
+
+    func setDeviceStyle(enabled:Bool,tone:Double,warmth:Double) {
+        guard tone.isFinite,warmth.isFinite,(-1...1).contains(tone),(-1...1).contains(warmth) else{return}
+        sessionQueue.async {
+            guard self.captureState == nil,self.selectedMode == .photo,let device=self.videoInput?.device else{return}
+            if enabled,self.selectedLivePhoto {self.report("请先关闭 Live Photo，再验证旧版原生风格输入。");return}
+            let previous=(self.selectedDeviceStyle,self.selectedStyleTone,self.selectedStyleWarmth)
+            if enabled {
+                let factory=PaletteDeviceStyleBridge.inspectFactory(tone:Float(tone),warmth:Float(warmth))
+                NativeLabLog.write(factory)
+                guard factory["accepted"] as? Bool == true else {self.report("本机原生风格对象未能创建。");return}
+            }
+            self.selectedDeviceStyle=enabled;self.selectedStyleTone=tone;self.selectedStyleWarmth=warmth
+            do {
+                if previous.0 != enabled {
+                    self.session.beginConfiguration();defer{self.session.commitConfiguration()}
+                    try self.configurePhotoOutput(for:device)
+                }
+                self.frameQueue.async {self.auditedFrames=0;self.auditPhase="legacy-\(enabled)-\(tone)-\(warmth)"}
+                self.publish {
+                    $0.deviceStyleEnabled=enabled;$0.deviceStyleTone=tone;$0.deviceStyleWarmth=warmth
+                    $0.deviceStyleStatus=enabled ? "照片原生风格已启用，正在核对取景参数" : "旧版原生风格已关闭"
+                }
+            } catch {
+                self.selectedDeviceStyle=previous.0;self.selectedStyleTone=previous.1;self.selectedStyleWarmth=previous.2
+                self.session.beginConfiguration();try? self.configurePhotoOutput(for:device);self.session.commitConfiguration()
+                self.report("当前配置未接受旧版原生摄影风格："+error.localizedDescription)
+            }
+        }
+    }
+
+    func receivedDeviceStylePreview(_ report:[String:Any]) {
+        publish {
+            guard $0.deviceStyleEnabled else{return}
+            let accepted=report["accepted"] as? Bool == true
+            $0.deviceStylePreviewAccepted=accepted
+            $0.deviceStyleStatus=accepted ? "原生取景参数已接收；可拍摄对照组核对实际成片" : "取景原生参数未被接受，不能宣称预览生效"
         }
     }
 
@@ -441,72 +491,95 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    func capture() {
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            guard self.selectedMode == .photo, self.isConfigured, self.session.isRunning else {
-                self.report("相机尚未就绪，请先允许相机访问并稍后重试。")
-                return
-            }
-            guard self.captureState == nil else { return }
+    func capture() { sessionQueue.async { [weak self] in self?.captureNow() } }
 
-            // A fresh settings instance is required for every capture.
-            let supportsHEVC = self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
-            let codec: AVVideoCodecType = supportsHEVC ? .hevc : .jpeg
-            let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
-            settings.photoQualityPrioritization = .quality
-            settings.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliveryEnabled
-            settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
-            settings.isPortraitEffectsMatteDeliveryEnabled = self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
-            settings.embedsPortraitEffectsMatteInPhoto = settings.isPortraitEffectsMatteDeliveryEnabled
-            settings.enabledSemanticSegmentationMatteTypes = self.photoOutput.enabledSemanticSegmentationMatteTypes
-            settings.embedsSemanticSegmentationMattesInPhoto = !settings.enabledSemanticSegmentationMatteTypes.isEmpty
-            let dimensions = self.photoOutput.maxPhotoDimensions
-            if dimensions.width > 0, dimensions.height > 0 {
-                settings.maxPhotoDimensions = dimensions
-            }
-            settings.flashMode = self.supportsFlash(self.photoOutput.supportedFlashModes, self.selectedFlash.mode) ? self.selectedFlash.mode : .off
+    private func captureNow() {
+        guard self.selectedMode == .photo, self.isConfigured, self.session.isRunning else {
+            self.report("相机尚未就绪，请先允许相机访问并稍后重试。")
+            return
+        }
+        guard self.captureState == nil else { return }
 
-            // Explicitly request an embedded HEVC thumbnail for HEIF output.
-            // A JPEG fallback is used only if the active configuration lacks HEVC.
-            let thumbnailCodecs = settings.availableEmbeddedThumbnailPhotoCodecTypes
-            if thumbnailCodecs.contains(codec) {
-                settings.embeddedThumbnailPhotoFormat = [
-                    AVVideoCodecKey: codec,
-                    AVVideoWidthKey: 512,
-                    AVVideoHeightKey: 384
-                ]
-            }
+        // A fresh settings instance is required for every capture.
+        let supportsHEVC = self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
+        let codec: AVVideoCodecType = supportsHEVC ? .hevc : .jpeg
+        let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
+        settings.photoQualityPrioritization = .quality
+        if self.selectedDeviceStyle {
+            let native=PaletteDeviceStyleBridge.apply(photo:settings,tone:Float(self.selectedStyleTone),warmth:Float(self.selectedStyleWarmth))
+            NativeLabLog.write(native)
+            guard native["accepted"] as? Bool == true else { self.report("原生风格照片请求未被接受，未把普通成片当作成功。"); return }
+        }
+        settings.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliveryEnabled
+        settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
+        settings.isPortraitEffectsMatteDeliveryEnabled = self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
+        settings.embedsPortraitEffectsMatteInPhoto = settings.isPortraitEffectsMatteDeliveryEnabled
+        settings.enabledSemanticSegmentationMatteTypes = self.photoOutput.enabledSemanticSegmentationMatteTypes
+        settings.embedsSemanticSegmentationMattesInPhoto = !settings.enabledSemanticSegmentationMatteTypes.isEmpty
+        let dimensions = self.photoOutput.maxPhotoDimensions
+        if dimensions.width > 0, dimensions.height > 0 {
+            settings.maxPhotoDimensions = dimensions
+        }
+        settings.flashMode = self.supportsFlash(self.photoOutput.supportedFlashModes, self.selectedFlash.mode) ? self.selectedFlash.mode : .off
 
-            if let connection = self.photoOutput.connection(with: .video) {
-                let angle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
-                if connection.isVideoRotationAngleSupported(angle) {
-                    connection.videoRotationAngle = angle
+        // Explicitly request an embedded HEVC thumbnail for HEIF output.
+        // A JPEG fallback is used only if the active configuration lacks HEVC.
+        let thumbnailCodecs = settings.availableEmbeddedThumbnailPhotoCodecTypes
+        if thumbnailCodecs.contains(codec) {
+            settings.embeddedThumbnailPhotoFormat = [
+                AVVideoCodecKey: codec,
+                AVVideoWidthKey: 512,
+                AVVideoHeightKey: 384
+            ]
+        }
+
+        if let connection = self.photoOutput.connection(with: .video) {
+            let angle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+        }
+
+        var liveURL: URL?
+        if self.selectedLivePhoto && self.photoOutput.isLivePhotoCaptureEnabled {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PaletteLiveCapture", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                settings.livePhotoMovieFileURL = url
+                liveURL = url
+            } catch { self.report(error.localizedDescription); return }
+        }
+        self.captureState = CaptureState(id: settings.uniqueID,
+                                         formatName: supportsHEVC ? "HEIF" : "JPEG", requestedLiveMovieURL: liveURL)
+        self.publish { $0.livePhotoRecording = liveURL != nil }
+        self.publish {
+            $0.errorMessage = nil
+            $0.isCapturing = true
+        }
+        self.photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    func captureForDeviceStyleValidation() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            sessionQueue.async {
+                guard self.isConfigured, self.session.isRunning, self.selectedMode == .photo,
+                      self.captureState == nil, self.validationContinuation == nil else {
+                    continuation.resume(throwing:CameraError.outputUnavailable);return
                 }
-                if connection.isVideoMirroringSupported {
-                    connection.automaticallyAdjustsVideoMirroring = false
-                    connection.isVideoMirrored = false
+                let token=UUID()
+                self.validationToken=token;self.validationContinuation=continuation
+                self.captureNow()
+                self.sessionQueue.asyncAfter(deadline:.now()+15) {
+                    guard self.validationToken == token, let pending=self.validationContinuation else {return}
+                    self.validationContinuation=nil;self.validationToken=nil
+                    pending.resume(throwing:CameraError.outputUnavailable)
                 }
             }
-
-            var liveURL: URL?
-            if self.selectedLivePhoto && self.photoOutput.isLivePhotoCaptureEnabled {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PaletteLiveCapture", isDirectory: true)
-                do {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
-                    settings.livePhotoMovieFileURL = url
-                    liveURL = url
-                } catch { self.report(error.localizedDescription); return }
-            }
-            self.captureState = CaptureState(id: settings.uniqueID,
-                                             formatName: supportsHEVC ? "HEIF" : "JPEG", requestedLiveMovieURL: liveURL)
-            self.publish { $0.livePhotoRecording = liveURL != nil }
-            self.publish {
-                $0.errorMessage = nil
-                $0.isCapturing = true
-            }
-            self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
 
@@ -671,7 +744,7 @@ final class CameraService: NSObject, ObservableObject {
 
     private func configurePhotoOutput(for device: AVCaptureDevice) throws {
         let live = selectedLivePhoto && photoOutput.isLivePhotoCaptureSupported
-        let choices = device.activeFormat.supportedMaxPhotoDimensions.filter { !(live || selectedSemanticInputs) || Int64($0.width) * Int64($0.height) <= 13_000_000 }
+        let choices = device.activeFormat.supportedMaxPhotoDimensions.filter { !(live || selectedSemanticInputs || selectedDeviceStyle) || Int64($0.width) * Int64($0.height) <= 13_000_000 }
         guard let dimensions = preferredDimensions(choices) else {
             throw CameraError.resolutionUnavailable
         }
@@ -681,6 +754,9 @@ final class CameraService: NSObject, ObservableObject {
         // No proxy delivery: all callbacks below handle final still images only.
         photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
         photoOutput.maxPhotoDimensions = dimensions
+        let nativeStyle=PaletteDeviceStyleBridge.configure(output:photoOutput,enabled:selectedDeviceStyle)
+        NativeLabLog.write(nativeStyle)
+        if selectedDeviceStyle, nativeStyle["accepted"] as? Bool != true { throw CameraError.outputUnavailable }
         if photoOutput.isDepthDataDeliverySupported { photoOutput.isDepthDataDeliveryEnabled = selectedSemanticInputs }
         if photoOutput.isPortraitEffectsMatteDeliverySupported {
             photoOutput.isPortraitEffectsMatteDeliveryEnabled = selectedSemanticInputs && photoOutput.isDepthDataDeliveryEnabled
@@ -946,6 +1022,12 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
             if state.requestedLiveMovieURL != nil, !state.liveMovieProcessed || state.liveMovieURL == nil {
                 message = message ?? state.liveMovieError ?? "Live Photo 视频未完成，未把不完整的结果标成 Live Photo。"
             }
+            if let pending=self.validationContinuation {
+                self.validationContinuation=nil;self.validationToken=nil
+                if let message {pending.resume(throwing:NSError(domain:"PaletteNativeCapture",code:1,userInfo:[NSLocalizedDescriptionKey:message]))}
+                else if let data=state.data {pending.resume(returning:data)}
+                else {pending.resume(throwing:CameraError.outputUnavailable)}
+            }
             self.publish { service in
                 service.isCapturing = false
                 service.livePhotoRecording = false
@@ -977,7 +1059,11 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
 extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         auditedFrames += 1
-        if [30, 60].contains(auditedFrames) { NativeLabLog.write(PaletteStyleDiagnostics.inspect(sample: sampleBuffer)) }
+        if [30, 60].contains(auditedFrames) {
+            var report=PaletteStyleDiagnostics.inspect(sample:sampleBuffer)
+            report["phase"]=auditPhase
+            NativeLabLog.write(report)
+        }
         timeLapse.append(sampleBuffer)
     }
 }

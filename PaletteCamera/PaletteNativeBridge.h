@@ -1,7 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
-@class AVCapturePhoto;
+@class AVCapturePhoto, AVCapturePhotoOutput, AVCapturePhotoSettings, AVCaptureVideoPreviewLayer;
 
 NS_ASSUME_NONNULL_BEGIN
 @interface PaletteNativeInputProbe : NSObject
@@ -27,6 +27,13 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)refreshController:(UIViewController *)controller NS_SWIFT_NAME(refresh(controller:));
 + (void)startTracingController:(UIViewController *)controller NS_SWIFT_NAME(startTracing(controller:));
 + (void)stopTracing NS_SWIFT_NAME(stopTracing());
+@end
+
+@interface PaletteDeviceStyleBridge : NSObject
++ (NSDictionary<NSString *, id> *)inspectFactoryWithTone:(float)tone warmth:(float)warmth NS_SWIFT_NAME(inspectFactory(tone:warmth:));
++ (NSDictionary<NSString *, id> *)configureOutput:(AVCapturePhotoOutput *)output enabled:(BOOL)enabled NS_SWIFT_NAME(configure(output:enabled:));
++ (NSDictionary<NSString *, id> *)applyPreview:(AVCaptureVideoPreviewLayer *)layer enabled:(BOOL)enabled tone:(float)tone warmth:(float)warmth NS_SWIFT_NAME(apply(preview:enabled:tone:warmth:));
++ (NSDictionary<NSString *, id> *)applyPhoto:(AVCapturePhotoSettings *)settings tone:(float)tone warmth:(float)warmth NS_SWIFT_NAME(apply(photo:tone:warmth:));
 @end
 
 @interface PaletteSoftwareRenderer : NSObject

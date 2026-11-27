@@ -8,6 +8,11 @@ struct CameraPreview: UIViewRepresentable {
     var onLock: ((CGPoint) -> Void)? = nil
     var onZoom: ((Double) -> Void)? = nil
     var zoomFactor: Double = 1
+    var deviceStyleEnabled = false
+    var deviceStyleTone: Double = 0
+    var deviceStyleWarmth: Double = 0
+    var cameraRunning = false
+    var onDeviceStyleReport: (([String:Any])->Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onFocus: onFocus, onLock: onLock, onZoom: onZoom, zoomFactor: zoomFactor)
@@ -38,6 +43,14 @@ struct CameraPreview: UIViewRepresentable {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
         }
+        let key="\(deviceStyleEnabled):\(deviceStyleTone):\(deviceStyleWarmth):\(cameraRunning):\(uiView.previewLayer.connection != nil)"
+        if key != context.coordinator.styleKey {
+            context.coordinator.styleKey=key
+            let report=PaletteDeviceStyleBridge.apply(preview:uiView.previewLayer,enabled:deviceStyleEnabled,
+                tone:Float(deviceStyleTone),warmth:Float(deviceStyleWarmth))
+            NativeLabLog.write(report)
+            if let callback=onDeviceStyleReport { DispatchQueue.main.async { callback(report) } }
+        }
         uiView.setNeedsLayout()
     }
 
@@ -47,6 +60,7 @@ struct CameraPreview: UIViewRepresentable {
         var onZoom: ((Double) -> Void)?
         var zoomFactor: Double
         var initialZoom: Double = 1
+        var styleKey = ""
 
         init(onFocus: ((CGPoint) -> Void)?, onLock: ((CGPoint) -> Void)?, onZoom: ((Double) -> Void)?, zoomFactor: Double) {
             self.onFocus = onFocus
