@@ -282,7 +282,8 @@ struct CameraHomeView: View {
                           onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor,
                           deviceStyleEnabled:camera.deviceStyleEnabled && camera.mode == .photo,
                           deviceStyleTone:camera.deviceStyleTone,deviceStyleWarmth:camera.deviceStyleWarmth,
-                          cameraRunning:camera.isRunning,onDeviceStyleReport:camera.receivedDeviceStylePreview)
+                          cameraRunning:camera.isRunning,
+                          cameraConfiguration:camera.currentLens.rawValue + "-" + String(camera.semanticInputsEnabled),onDeviceStyleReport:camera.receivedDeviceStylePreview)
             if showGrid {
                 CameraGrid().stroke(.white.opacity(0.45), lineWidth: 0.5).allowsHitTesting(false)
             }

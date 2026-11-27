@@ -12,6 +12,7 @@ struct CameraPreview: UIViewRepresentable {
     var deviceStyleTone: Double = 0
     var deviceStyleWarmth: Double = 0
     var cameraRunning = false
+    var cameraConfiguration = ""
     var onDeviceStyleReport: (([String:Any])->Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -43,7 +44,7 @@ struct CameraPreview: UIViewRepresentable {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
         }
-        let key="\(deviceStyleEnabled):\(deviceStyleTone):\(deviceStyleWarmth):\(cameraRunning):\(uiView.previewLayer.connection != nil)"
+        let key="\(cameraConfiguration):\(deviceStyleEnabled):\(deviceStyleTone):\(deviceStyleWarmth):\(cameraRunning):\(uiView.previewLayer.connection != nil)"
         if key != context.coordinator.styleKey {
             context.coordinator.styleKey=key
             let report=PaletteDeviceStyleBridge.apply(preview:uiView.previewLayer,enabled:deviceStyleEnabled,
