@@ -15,5 +15,6 @@
 | 空间照片/视频、微距、超广角自动对焦 | 用户最新要求允许尝试；独立可选实验，先探测真实能力和几何依赖，禁止套用 16 的标定或把软件近摄标成光学微距 |
 | 原生风格实时预览、iPhone 16 色彩/降噪算法 | 继续同 Build 框架分析和运行时验证；照片后期成功不能代替这些项目 |
 | 本机 CameraUI 原生相机界面宿主 | build 5 手动进入基线组，用户确认出现正常苹果相机界面；自动启动路径黑屏，暂不作为功能否定证据；具体模式及拍前风格待逐项验证 |
+| 拍前原生二维盘展示与参数操作 | build 6 已由用户和 USB 截图确认；参数变化时预览不变，实时渲染仍未通过；build 7 继续定位参数及格式支持检查 |
 
 原生 UI/功能基线：[Apple iOS 26 相机基础](https://support.apple.com/guide/iphone/camera-basics-iph263472f78/26/ios/26)。视频采集接口基线：[Apple AVCaptureMovieFileOutput](https://developer.apple.com/documentation/avfoundation/avcapturemoviefileoutput)。清单是开发范围及进度，不是已经全部实现的声明。
