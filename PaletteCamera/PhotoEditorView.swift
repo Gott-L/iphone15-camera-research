@@ -4,6 +4,7 @@ import UIKit
 struct PhotoEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model: PhotoEditorModel
+    @State private var showOriginalHDR = true
 
     init(document: PhotoDocument, store: PhotoStore,
          renderer: StyleRenderer, transfer: StyleTransferService) {
@@ -16,7 +17,15 @@ struct PhotoEditorView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    preview
+                    Picker("显示", selection: $showOriginalHDR) {
+                        Text("原片 · 原生 HDR").tag(true)
+                        Text("自定义调色 · SDR").tag(false)
+                    }.pickerStyle(.segmented)
+                    if showOriginalHDR {
+                        NativeHDRPreview(original:model.document.original)
+                        Text("按原文件请求系统 HDR 解码与显示。是否有 HDR 取决于原片；不是 iPhone 16 新算法已移植的声明。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else { preview }
                     if let photo = model.document.originalFileURL, let movie = model.document.pairedVideoURL {
                         LivePhotoPreview(photoURL: photo, movieURL: movie).frame(height: 320)
                         Text("长按播放 Live Photo；“保存原片”会保留照片与配对视频。自定义调色副本为单张静态图片。")
@@ -51,7 +60,7 @@ struct PhotoEditorView: View {
         }
         .interactiveDismissDisabled(model.isWorking)
         .task { await model.prepare() }
-        .onChange(of: model.recipe) { _, _ in model.schedulePreview() }
+        .onChange(of: model.recipe) { _, _ in showOriginalHDR = false; model.schedulePreview() }
         .onDisappear { model.finishEditing() }
         .alert("处理结果", isPresented: Binding(
             get: { model.message != nil }, set: { if !$0 { model.message = nil } }

@@ -359,11 +359,13 @@ final class CameraService: NSObject, ObservableObject {
             connection.preferredVideoStabilizationMode = supported ? selectedStabilization.mode : .standard
             publish { $0.stabilizationSummary = supported ? self.selectedStabilization.label : "所选防抖不支持，使用标准防抖" }
         }
+        if #available(iOS 18.0, *) {
         let playback = AVMutableMetadataItem()
         playback.keySpace = .quickTimeMetadata
         playback.key = AVMetadataKey.quickTimeMetadataKeyFullFrameRatePlaybackIntent as NSString
         playback.value = NSNumber(value: selectedMode == .slowMotion ? 0 : 1)
         movieOutput.metadata = [playback]
+        }
         if movieOutput.availableVideoCodecTypes.contains(.hevc) {
             movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
         }
