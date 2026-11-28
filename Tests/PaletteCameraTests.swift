@@ -150,10 +150,10 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(StylePorter.eligibility(of: result.data, allowSDR: true), .addTexture)
     }
 
-    func testNonstandardLiveCoverKeepsCaptureGainMap() throws {
+    func testAdjustedLiveCoverKeepsCaptureGainMap() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let original = try Data(contentsOf: url)
-        let look = CameraStyleSelection(cast: "Colorful", tone: -0.3, color: 0.33)
+        let look = CameraStyleSelection(tone: -0.3, color: 0.33)
         let cover = try CameraStyleRendering().still(original, selection: look, nativeCapture: true, matchLiveMotion: true)
         let styled = try StyleBatchConversion.convert(cover, date: nil, livePhoto: true, preservePhotoGraph: true)
         XCTAssertTrue(styled.hdrPreserved)
