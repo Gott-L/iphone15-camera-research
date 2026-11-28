@@ -160,7 +160,7 @@ final class CameraStyleRendering {
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
         }
-        return heic
+        return nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
     }
 
     static func denoise(_ image: CIImage, level: Float) -> CIImage {

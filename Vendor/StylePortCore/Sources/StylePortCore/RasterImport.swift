@@ -32,7 +32,12 @@ public enum RasterImport {
         guard CGImageDestinationFinalize(destination) else {
             throw StylePortError.invalidData("HDR JPEG could not be encoded as HEIC.")
         }
-        let heic = output as Data
+        return try attachCameraExif(to: output as Data, from: data, captureDate: captureDate)
+    }
+
+    /// Restore the original capture metadata on an encoded HEIF without encoding its pixels again.
+    /// The existing primary image geometry remains authoritative.
+    public static func attachCameraExif(to heic: Data, from data: Data, captureDate: Date?) throws -> Data {
         guard let encodedSource = CGImageSourceCreateWithData(heic as CFData, nil),
               let encodedProperties = CGImageSourceCopyPropertiesAtIndex(encodedSource, 0, nil) as? [CFString: Any] else {
             throw StylePortError.invalidData("ImageIO output could not be decoded as HEIC.")
