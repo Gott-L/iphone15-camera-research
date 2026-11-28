@@ -179,6 +179,8 @@ struct NativeCameraLab: View {
         case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
         case "batchStylesStop":SystemPhotosStyleBatch.shared.stop()
         case "batchStylesStatus":log(SystemPhotosStyleBatch.shared.report)
+        case "batchStylesPlacePilot": SystemPhotosStyleBatch.shared.organize(limit: 3)
+        case "batchStylesPlaceAll": SystemPhotosStyleBatch.shared.organize()
         case "batchLivePilot14":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:14)
         case "batchLivePilot16":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:16)
         case "batchLiveVerified14":SystemPhotosStyleBatch.shared.confirmLivePilot(schema:14)

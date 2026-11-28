@@ -790,7 +790,7 @@ enum HEIF {
 // v0.5.1-v0.6.2 additions: idat items and the edits the photo's-own-graph path needs.
 extension HEIF {
     /// Normalize only storage addresses. The original item data and associations are preserved.
-    static func styleGraphMeta(_ meta: Bytes, discovery: Discovery) throws -> Bytes {
+    static func styleGraphMeta(_ meta: Bytes, discovery: Discovery, needsInlineItems: Bool = true) throws -> Bytes {
         let source = discovery.locations
         guard source.version <= 2, source.items.count <= Int(UInt16.max),
               discovery.infos.keys.allSatisfy({ (1...Int(UInt16.max)).contains($0) }) else {
@@ -834,7 +834,9 @@ extension HEIF {
             }
         }
         if !children.contains(where: { $0.type == "iref" }) { body += makeBox("iref", payload: references) }
-        if !children.contains(where: { $0.type == "idat" }) { body += makeBox("idat", payload: []) }
+        if needsInlineItems, !children.contains(where: { $0.type == "idat" }) {
+            body += makeBox("idat", payload: [])
+        }
         return makeBox("meta", payload: body)
     }
 
@@ -988,4 +990,3 @@ extension HEIF {
         }
     }
 }
-

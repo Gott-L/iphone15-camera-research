@@ -70,7 +70,7 @@ public enum AppleExif {
         throw StylePortError.invalidData("Apple MakerNote tag 0x927c was not found.")
     }
 
-    private static func makerNoteBlob(from exifPayload: Bytes) throws -> Bytes {
+    static func makerNoteBlob(from exifPayload: Bytes) throws -> Bytes {
         let location = try locateMakerNote(in: exifPayload)
         let type = try tiffUInt(
             location.tiff,

@@ -14,6 +14,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
     @Published private(set) var converted=0
     @Published private(set) var already=0
     @Published private(set) var pending=0
+    @Published private(set) var archivedOriginals = 0
     @Published private(set) var recentIssues:[String]=[]
     private var ledger=StyleBatchLedger()
     private var loadError:Error?
@@ -31,6 +32,9 @@ final class SystemPhotosStyleBatch:ObservableObject {
     var report:[String:Any] {
         ["stage":"system_style_batch_status","running":running,"processed":processed,"total":total,
          "converted":converted,"alreadyCompatible":already,"pending":pending,"status":status,
+         "archivedOriginals": archivedOriginals,
+         "replacedAlbumMemberships": ledger.albumPlacements?.values.reduce(0) { $0 + $1.replacedMemberships } ?? 0,
+         "readOnlyAlbumMemberships": ledger.albumPlacements?.values.reduce(0) { $0 + $1.readOnlyMemberships } ?? 0,
          "liveSchemaVerified":ledger.verifiedLiveSchema.map{Int($0)} ?? 0]
     }
     func audit() {
@@ -70,6 +74,97 @@ final class SystemPhotosStyleBatch:ObservableObject {
         work=Task {await run(limit:limit,pilotSchema:livePilotSchema)}
     }
     func stop() {work?.cancel();if running {status="当前步骤结束后停止，进度保留。"}}
+    func organize(limit: Int? = nil) {
+        guard !running, loadError == nil else { return }
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
+            status = "整理原相簿需要完整的照片访问权限。"
+            return
+        }
+        running = true
+        status = "正在整理已转换照片…"
+        UIApplication.shared.isIdleTimerDisabled = true
+        background = UIApplication.shared.beginBackgroundTask(withName: "PaletteStylesAlbums") { [weak self] in
+            Task { @MainActor in self?.stop(); self?.endBackground() }
+        }
+        work = Task { await organizeConverted(limit: limit) }
+    }
+
+    private func organizeConverted(limit: Int?) async {
+        defer {
+            running = false
+            work = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+            endBackground()
+            NativeLabLog.write(report)
+        }
+        do {
+            let archive = try await ensureOriginalArchive()
+            let candidates = ledger.receipts.values.filter { $0.status == "converted" && $0.outputIdentifier != nil }
+            let sourceIDs = Array(Set(candidates.map(\.sourceIdentifier)))
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: sourceIDs, options: fetchOptions())
+            var organized = 0, failed = 0
+            for index in 0..<assets.count {
+                try Task.checkCancellation()
+                let source = assets.object(at: index)
+                let key = StyleBatchLedger.key(identifier: source.localIdentifier, modified: source.modificationDate)
+                guard let receipt = ledger.receipts[key], receipt.status == "converted",
+                      let copyID = receipt.outputIdentifier, ledger.albumPlacements?[copyID] == nil,
+                      let copy = PHAsset.fetchAssets(withLocalIdentifiers: [copyID], options: fetchOptions()).firstObject else {
+                    continue
+                }
+                do {
+                    let result = try await SystemPhotosAlbumPlacement.moveOriginal(
+                        source, copy: copy, archive: archive, reviewAlbumID: ledger.albumIdentifier)
+                    var next = ledger
+                    var entries = next.albumPlacements ?? [:]
+                    entries[copyID] = StyleBatchPlacement(sourceIdentifier: source.localIdentifier,
+                        replacedMemberships: result.replaced, readOnlyMemberships: result.readOnly)
+                    next.albumPlacements = entries
+                    let updated = PHAsset.fetchAssets(withLocalIdentifiers: [source.localIdentifier], options: fetchOptions()).firstObject
+                    let currentKey = StyleBatchLedger.key(identifier: source.localIdentifier, modified: updated?.modificationDate ?? source.modificationDate)
+                    if currentKey != key {
+                        next.receipts[currentKey] = StyleBatchReceipt(sourceIdentifier: receipt.sourceIdentifier,
+                            sourceKey: currentKey, status: receipt.status, outputIdentifier: copyID, detail: receipt.detail, bytes: receipt.bytes)
+                    }
+                    try next.save(to: stateURL)
+                    ledger = next
+                    updateCounts()
+                    organized += 1
+                    status = "已归档 \(archivedOriginals) 张原片。"
+                    if let limit, organized >= limit { break }
+                } catch {
+                    failed += 1
+                    recentIssues = Array((recentIssues + [error.localizedDescription]).suffix(12))
+                }
+            }
+            status = "本轮整理 \(organized) 张，未完成 \(failed) 张。累计归档原片 \(archivedOriginals) 张。"
+        } catch is CancellationError {
+            status = "相簿整理已停止，可从已保存的进度继续。"
+        } catch {
+            status = "无法整理相簿：" + error.localizedDescription
+        }
+    }
+
+    private func ensureOriginalArchive() async throws -> PHAssetCollection {
+        if let id = ledger.originalArchiveIdentifier,
+           let archive = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject {
+            return archive
+        }
+        var created: String?
+        try await PHPhotoLibrary.shared().performChanges {
+            created = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: "Palette · 转换前原片")
+                .placeholderForCreatedAssetCollection.localIdentifier
+        }
+        guard let created,
+              let archive = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [created], options: nil).firstObject else {
+            throw PhotoStoreError.photosSaveFailed
+        }
+        var next = ledger
+        next.originalArchiveIdentifier = created
+        try next.save(to: stateURL)
+        ledger = next
+        return archive
+    }
     func confirmLivePilot(schema:Int64) {
         guard !running,lastPilotValid,lastPilotSchema==schema else{status="完整动态配对尚未验证，不能启用整库动态转换。";return}
         var next=ledger
@@ -267,6 +362,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
         converted=Set(ledger.receipts.values.filter{$0.status=="converted"}.compactMap(\.outputIdentifier)).count
         already=ledger.receipts.values.filter{$0.status=="already"}.count
         pending=ledger.receipts.values.filter{$0.status=="pending"}.count
+        archivedOriginals = Set(ledger.albumPlacements?.values.map(\.sourceIdentifier) ?? []).count
     }
 }
 
@@ -294,6 +390,12 @@ struct SystemPhotosStyleBatchView:View {
                 Section("动态照片验证") {
                     Button("验证最新Live Photo完整转换") {model.start(limit:1,livePilotSchema:16)}.disabled(model.running)
                     Text("验证副本保留原始视频与声音，添加来自同一段视频的缩略图及风格轨。系统编辑验证通过后才处理其余动态照片。")
+                }
+                Section("整理原片和可调副本") {
+                    Text("原片归入“Palette · 转换前原片”，副本接替原片在普通相簿中的位置。图库会显示原片和副本。")
+                    Button("归档原片并将副本放回原相簿") { model.organize() }
+                        .disabled(model.running || model.converted == 0)
+                    if model.archivedOriginals > 0 { Text("已归档 \(model.archivedOriginals) 张原片") }
                 }
                 if !model.recentIssues.isEmpty {Section("最近待处理原因") {ForEach(Array(model.recentIssues.enumerated()),id:\.offset) {_,text in Text(text).font(.caption)}}}
             }.navigationTitle("批量兼容摄影风格")

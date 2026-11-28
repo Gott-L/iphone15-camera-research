@@ -33,6 +33,10 @@ public enum RasterImport {
             throw StylePortError.invalidData("HDR JPEG could not be encoded as HEIC.")
         }
         let heic = output as Data
+        guard let encodedSource = CGImageSourceCreateWithData(heic as CFData, nil),
+              let encodedProperties = CGImageSourceCopyPropertiesAtIndex(encodedSource, 0, nil) as? [CFString: Any] else {
+            throw StylePortError.invalidData("ImageIO output could not be decoded as HEIC.")
+        }
         let bytes = heic.stylePortBytes
         let discovery = try HEIF.discover(bytes)
         guard let width = HEIF.dimensions(discovery.properties, itemID: discovery.primary).0,
@@ -40,15 +44,21 @@ public enum RasterImport {
             throw StylePortError.invalidData("Encoded HEIC has no image dimensions.")
         }
         let originalExif = sourceTIFF(in: data.stylePortBytes)
-        let orientationFromHEIC = CGImageSourceCreateWithData(heic as CFData, nil).flatMap {
-            (CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int
-        } ?? 1
+        let orientationFromHEIC = encodedProperties[kCGImagePropertyOrientation] as? Int ?? 1
         let hasItemTransform = HEIF.property(discovery.properties, itemID: discovery.primary, type: "irot") != nil
             || HEIF.property(discovery.properties, itemID: discovery.primary, type: "imir") != nil
         let exif = originalExif.flatMap {
             carryExif(tiff: $0, width: width, height: height, orientation: hasItemTransform ? 1 : orientationFromHEIC)
         } ?? appleExif(width: width, height: height, date: captureDate)
-        var meta = try HEIF.styleGraphMeta(byteSlice(bytes, discovery.meta.offset, discovery.meta.size), discovery: discovery)
+        if let existingID = discovery.exifItem,
+           let existingExif = try? HEIF.extractItem(bytes, locations: discovery.locations, itemID: existingID),
+           let existingMaker = try? AppleExif.makerNoteBlob(from: existingExif),
+           let requiredMaker = try? AppleExif.makerNoteBlob(from: exif),
+           existingMaker == requiredMaker {
+            return heic
+        }
+        var meta = try HEIF.styleGraphMeta(byteSlice(bytes, discovery.meta.offset, discovery.meta.size),
+                                         discovery: discovery, needsInlineItems: false)
         let exifItem: Int
         if let existing = discovery.exifItem {
             exifItem = existing

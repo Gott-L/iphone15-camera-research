@@ -315,6 +315,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "F428C47829821B00D2118160";
 		};
+		"CCF050AAB01BCFF20CC383F7" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemPhotosAlbumPlacement.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"06FFB94D6AD0B80506DA9EDC" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "CCF050AAB01BCFF20CC383F7";
+		};
 		"F1B63FA00115C53FB877AF7E" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -381,6 +391,7 @@
 				"1282A51B9C7B9A0931C6ECA0",
 				"ED8100B4974FC028F16FA92C",
 				"F428C47829821B00D2118160",
+				"CCF050AAB01BCFF20CC383F7",
 				"F1B63FA00115C53FB877AF7E",
 				"F09FDA32B58879CCC2E80A53",
 				"26B218C7DCF93851B877590A",
@@ -424,6 +435,7 @@
 				"886366490DA6EDDEE6AAA7E1",
 				"6CF794F28B4EF5A86985A674",
 				"18370CB74745836019F01626",
+				"06FFB94D6AD0B80506DA9EDC",
 				"4DCEAA11B4FC1D7CC083231C",
 				"225A3497F005150DDBC813A4",
 			);

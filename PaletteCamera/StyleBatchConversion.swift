@@ -174,6 +174,8 @@ struct StyleBatchLedger:Codable,Sendable {
     var cursor=0
     var albumIdentifier:String?
     var verifiedLiveSchema:Int64?
+    var originalArchiveIdentifier: String?
+    var albumPlacements: [String: StyleBatchPlacement]?
     var receipts:[String:StyleBatchReceipt]=[:]
     static func key(identifier:String,modified:Date?)->String {
         let value=identifier+"|"+(modified.map{String($0.timeIntervalSince1970)} ?? "unknown")+"|styles-v1"
@@ -193,4 +195,10 @@ struct StyleBatchLedger:Codable,Sendable {
         guard value.cursor>=0,value.cursor<=value.queue.count else{throw PhotoStoreError.invalidRecord}
         return value
     }
+}
+
+struct StyleBatchPlacement: Codable, Sendable {
+    let sourceIdentifier: String
+    let replacedMemberships: Int
+    let readOnlyMemberships: Int
 }
