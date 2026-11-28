@@ -14,6 +14,8 @@ struct CameraPreview: UIViewRepresentable {
     var cameraRunning = false
     var cameraConfiguration = ""
     var onDeviceStyleReport: (([String:Any])->Void)? = nil
+    var showSoftwareStyle = false
+    var setStyledPreviewSink: ((@escaping (CGImage?) -> Void) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onFocus: onFocus, onLock: onLock, onZoom: onZoom, zoomFactor: zoomFactor)
@@ -37,6 +39,11 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
+        uiView.showSoftwareStyle = showSoftwareStyle
+        if !showSoftwareStyle { uiView.showStyledFrame(nil) }
+        setStyledPreviewSink? { [weak uiView] picture in
+            uiView?.showStyledFrame(picture)
+        }
         context.coordinator.onFocus = onFocus
         context.coordinator.onLock = onLock
         context.coordinator.onZoom = onZoom
@@ -100,11 +107,30 @@ struct CameraPreview: UIViewRepresentable {
 
     final class PreviewView: UIView {
         private let focusBox = CALayer()
+        private let styledFrame = CALayer()
+        var showSoftwareStyle = false
         private var focusRevision = 0
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
         var previewLayer: AVCaptureVideoPreviewLayer {
             layer as! AVCaptureVideoPreviewLayer
+        }
+
+        func showStyledFrame(_ picture: CGImage?) {
+            if let picture, showSoftwareStyle {
+                if styledFrame.superlayer == nil {
+                    styledFrame.contentsGravity = .resizeAspectFill
+                    styledFrame.masksToBounds = true
+                    layer.insertSublayer(styledFrame, at: 0)
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                styledFrame.frame = bounds
+                styledFrame.contents = picture
+                CATransaction.commit()
+            } else {
+                styledFrame.contents = nil
+            }
         }
 
         func showFocus(at point: CGPoint, locked: Bool) {
@@ -126,6 +152,7 @@ struct CameraPreview: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            styledFrame.frame = bounds
             updateRotation()
         }
 

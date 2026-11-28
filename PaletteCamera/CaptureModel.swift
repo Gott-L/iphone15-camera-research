@@ -26,7 +26,8 @@ final class CaptureModel: ObservableObject {
     @Published var message: String?
     @Published var thumbnail: UIImage?
 
-    func ingest(_ data: Data, source: String, openEditor: Bool = true, pairedVideoURL: URL? = nil, saveToSystemPhotos:Bool = false) async {
+    func ingest(_ data: Data, source: String, openEditor: Bool = true, pairedVideoURL: URL? = nil,
+                saveToSystemPhotos: Bool = false, cameraStyle: CameraStyleSelection? = nil) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -36,10 +37,26 @@ final class CaptureModel: ObservableObject {
             let evidence=await Task.detached(priority:.utility) {CaptureEvidence.inspect(data)}.value
             NativeLabLog.write(evidence)
             if let pairedVideoURL { try await store.attachPairedVideo(pairedVideoURL, to: record) }
+            var thumbnailInput = data
             if saveToSystemPhotos {
                 do {
-                    let pair=try await store.pairedVideoURL(for:record)
-                    let identifier=try await PhotoStore.saveToPhotos(data:data,pairedVideoURL:pair)
+                    let identifier: String
+                    if let cameraStyle, !cameraStyle.isNeutral, pairedVideoURL == nil {
+                        do {
+                            let rendered = try await Task.detached(priority: .userInitiated) {
+                                try CameraStyleRendering().still(data, selection: cameraStyle)
+                            }.value
+                            identifier = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: rendered)
+                            thumbnailInput = rendered
+                        } catch {
+                            identifier = try await PhotoStore.saveToPhotos(data: data)
+                            message = "新版风格成片失败，已保存未调色原片。"
+                            NativeLabLog.write(["stage":"camera_software_style_failed","error":error.localizedDescription])
+                        }
+                    } else {
+                        let pair=try await store.pairedVideoURL(for:record)
+                        identifier=try await PhotoStore.saveToPhotos(data:data,pairedVideoURL:pair)
+                    }
                     try await store.linkSystemAsset(identifier,to:record)
                 } catch {NativeLabLog.write(["stage":"system_photos_write_failed","error":error.localizedDescription]);message="保存到系统照片失败："+error.localizedDescription+" 本地恢复副本已保留。"}
             }
@@ -47,7 +64,8 @@ final class CaptureModel: ObservableObject {
                 editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source,
                     originalFileURL: try await store.originalFileURL(for: record), pairedVideoURL: try await store.pairedVideoURL(for: record))
             }
-            thumbnail = await Task.detached(priority: .utility) { Self.makeThumbnail(data) }.value
+            let thumbnailData = thumbnailInput
+            thumbnail = await Task.detached(priority: .utility) { Self.makeThumbnail(thumbnailData) }.value
             await reloadRecords()
         } catch {
             message = error.localizedDescription

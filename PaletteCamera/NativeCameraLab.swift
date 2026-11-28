@@ -207,6 +207,8 @@ struct NativeCameraLab: View {
         case "nativeRenderProbe": probeNativeInputs(rendering: true)
         case "softwareInspect": software.inspect()
         case "softwareProbe": software.probe(command)
+        case "cameraStyleCubeAudit":
+            Task.detached(priority: .userInitiated) { NativeLabLog.write(CameraStyleRendering.verifyPixels()) }
         case "softwareOpen", "softwareLive":
             guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
             showSoftware = true

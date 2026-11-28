@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 enum CameraLens: String, CaseIterable, Identifiable {
     case ultraWide
@@ -75,13 +76,20 @@ final class CameraService: NSObject, ObservableObject {
     private var nativeInputProbe: NativeUncompressedInputProbe?
     private var auditPhase = "normal"
     private let frameOutput = AVCaptureVideoDataOutput()
+    private let stylePreviewOutput = AVCaptureVideoDataOutput()
     private let frameQueue = DispatchQueue(label: "PaletteCamera.frames", qos: .userInitiated)
+    private var softwareSelection: CameraStyleSelection?
+    private var frameSelection: CameraStyleSelection?
+    private var softwareRenderer: CameraStyleRendering?
+    private var lastStyleFrame = 0.0
+    private var lastStyleFailure: CameraStyleSelection?
+    var onStyledPreview: ((CGImage?) -> Void)?
     private let timeLapse = TimeLapseRecorder()
     private var auditedFrames = 0
 
     /// Called on the main queue, once, only after the entire capture succeeds.
     /// Data is AVCapturePhoto's original file representation, without re-encoding.
-    var onCapture: ((Data, URL?) -> Void)?
+    var onCapture: ((Data, URL?, CameraStyleSelection?) -> Void)?
     var onMovie: ((URL) -> Void)?
 
     private let sessionQueue = DispatchQueue(label: "PaletteCamera.capture", qos: .userInitiated)
@@ -112,6 +120,7 @@ final class CameraService: NSObject, ObservableObject {
         var liveMovieProcessed = false
         var liveMovieError: String?
         var requestedLiveMovieURL: URL?
+        var softwareSelection: CameraStyleSelection?
     }
 
     private enum CameraError: LocalizedError {
@@ -155,7 +164,7 @@ final class CameraService: NSObject, ObservableObject {
                 } catch { }
             }
             if self.session.isRunning { self.session.stopRunning() }
-            self.publish { $0.isRunning = false }
+            self.publish { $0.isRunning = false; $0.onStyledPreview?(nil) }
         }
     }
 
@@ -520,6 +529,21 @@ final class CameraService: NSObject, ObservableObject {
 
     func capture() { sessionQueue.async { [weak self] in self?.captureNow() } }
 
+    func setSoftwareStyle(_ selection: CameraStyleSelection?) {
+        sessionQueue.async {
+            let hadEffect = self.softwareSelection.map { !$0.isNeutral } ?? false
+            let hasEffect = selection.map { !$0.isNeutral } ?? false
+            self.softwareSelection = selection
+            self.frameQueue.async { self.frameSelection = selection }
+            if !hasEffect { self.publish { $0.onStyledPreview?(nil) } }
+            if self.isConfigured, self.selectedMode == .photo, hadEffect != hasEffect {
+                self.session.beginConfiguration()
+                self.updateSoftwarePreviewOutput()
+                self.session.commitConfiguration()
+            }
+        }
+    }
+
     private func captureNow() {
         guard self.selectedMode == .photo, self.isConfigured, self.session.isRunning else {
             self.report("相机尚未就绪，请先允许相机访问并稍后重试。")
@@ -533,7 +557,8 @@ final class CameraService: NSObject, ObservableObject {
         let codec: AVVideoCodecType = supportsHEVC ? .hevc : .jpeg
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
         settings.photoQualityPrioritization = .quality
-        if self.selectedDeviceStyle {
+        let software = self.selectedLivePhoto ? nil : self.softwareSelection
+        if self.selectedDeviceStyle, software == nil {
             let native=PaletteDeviceStyleBridge.apply(photo:settings,tone:Float(self.selectedStyleTone),warmth:Float(self.selectedStyleWarmth))
             NativeLabLog.write(native)
             guard native["accepted"] as? Bool == true else { self.report("原生风格照片请求未被接受，未把普通成片当作成功。"); return }
@@ -582,8 +607,8 @@ final class CameraService: NSObject, ObservableObject {
                 liveURL = url
             } catch { self.report(error.localizedDescription); return }
         }
-        self.captureState = CaptureState(id: settings.uniqueID,
-                                         formatName: supportsHEVC ? "HEIF" : "JPEG", requestedLiveMovieURL: liveURL)
+        self.captureState = CaptureState(id: settings.uniqueID, formatName: supportsHEVC ? "HEIF" : "JPEG",
+                                         requestedLiveMovieURL: liveURL, softwareSelection: software)
         self.publish { $0.livePhotoRecording = liveURL != nil }
         self.publish {
             $0.errorMessage = nil
@@ -847,6 +872,34 @@ final class CameraService: NSObject, ObservableObject {
         frameQueue.async { self.auditedFrames = 0 }
     }
 
+    private func updateSoftwarePreviewOutput() {
+        let enabled = selectedMode == .photo && (softwareSelection.map { !$0.isNeutral } ?? false)
+        if !enabled {
+            if session.outputs.contains(stylePreviewOutput) { session.removeOutput(stylePreviewOutput) }
+            publish { $0.onStyledPreview?(nil) }
+            return
+        }
+        if !session.outputs.contains(stylePreviewOutput) {
+            guard session.canAddOutput(stylePreviewOutput) else {
+                report("当前相机配置无法开启新版风格预览。")
+                return
+            }
+            stylePreviewOutput.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            ]
+            stylePreviewOutput.alwaysDiscardsLateVideoFrames = true
+            stylePreviewOutput.setSampleBufferDelegate(self, queue: frameQueue)
+            session.addOutput(stylePreviewOutput)
+        }
+        if let connection = stylePreviewOutput.connection(with: .video) {
+            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = selectedLens == .front
+            }
+        }
+    }
+
     func setStabilization(_ choice: StabilizationChoice) {
         sessionQueue.async {
             guard !self.movieOutput.isRecording, !self.recordingRequested else { return }
@@ -941,7 +994,9 @@ final class CameraService: NSObject, ObservableObject {
             try configurePhotoOutput(for: device)
             // PreviewLayer needs no CPU video output. Research input capture is explicit.
             if selectedSemanticInputs {installFrameOutput()}
+            updateSoftwarePreviewOutput()
         } else {
+            updateSoftwarePreviewOutput()
             if session.outputs.contains(frameOutput) { session.removeOutput(frameOutput) }
             if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
             guard session.canSetSessionPreset(selectedVideoResolution.preset) else { throw CameraError.videoFormatUnavailable }
@@ -1101,7 +1156,7 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
                 service.livePhotoRecording = false
                 if let message {
                     // Preserve a valid still even if its paired movie failed. Never label it Live.
-                    if let data = state.data { service.onCapture?(data, nil) }
+                    if let data = state.data { service.onCapture?(data, nil, state.softwareSelection) }
                     service.errorMessage = message + (state.data == nil ? "" : " 静态原片已保留。")
                     return
                 }
@@ -1114,7 +1169,7 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
                 }
                 // Deliberately do not assert that every HDR/auxiliary attachment
                 // is present. Preserve the delivered container bytes as-is.
-                service.onCapture?(data, state.liveMovieURL)
+                service.onCapture?(data, state.liveMovieURL, state.softwareSelection)
                 NativeLabLog.write(["stage":"native_photo_delivery", "captureID":String(id),
                     "photoBytes":data.count, "pairedVideo":state.liveMovieURL != nil,
                     "source":"AVCapturePhotoOutput original photo and paired movie; no donor video"])
@@ -1126,6 +1181,26 @@ extension CameraService: AVCapturePhotoCaptureDelegate {
 
 extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === stylePreviewOutput {
+            let now = CACurrentMediaTime()
+            guard let selection = frameSelection, !selection.isNeutral, now - lastStyleFrame >= 1.0 / 24,
+                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            lastStyleFrame = now
+            if softwareRenderer == nil { softwareRenderer = CameraStyleRendering() }
+            do {
+                if let picture = try softwareRenderer?.preview(pixelBuffer, selection: selection) {
+                    lastStyleFailure = nil
+                    publish { $0.onStyledPreview?(picture) }
+                }
+            } catch {
+                if lastStyleFailure != selection {
+                    lastStyleFailure = selection
+                    report("新版风格引擎未返回可用画面，已恢复普通预览。")
+                    publish { $0.onStyledPreview?(nil) }
+                }
+            }
+            return
+        }
         auditedFrames += 1
         if [30, 60].contains(auditedFrames) {
             var report=PaletteStyleDiagnostics.inspect(sample:sampleBuffer)

@@ -29,6 +29,8 @@ struct CameraHomeView: View {
     @State private var showStyleBatch=false
     @StateObject private var styleBatch=SystemPhotosStyleBatch.shared
     @State private var showDeviceStyles = false
+    @State private var showCameraStyle = false
+    @State private var cameraStyle: CameraStyleSelection?
     @State private var testingNativeStyle = false
     @State private var nativeComparisonTask: Task<Void,Never>?
     @AppStorage("camera.grid") private var showGrid = false
@@ -104,7 +106,15 @@ struct CameraHomeView: View {
                     }
                     if camera.focusLocked { Text("自动曝光 / 自动对焦锁定").font(.caption).foregroundStyle(.yellow) }
                     Spacer(minLength: 20)
-                    if camera.deviceStyleEnabled, showDeviceStyles, camera.mode == .photo {
+                    if cameraStyle != nil, showCameraStyle, camera.mode == .photo {
+                        CameraStyleControls(selection: Binding(
+                            get: { cameraStyle ?? CameraStyleSelection() },
+                            set: { cameraStyle = $0 }
+                        ), close: { showCameraStyle = false },
+                           reset: { cameraStyle = CameraStyleSelection() },
+                           disable: { cameraStyle = nil; showCameraStyle = false })
+                    }
+                    if camera.deviceStyleEnabled, cameraStyle == nil, showDeviceStyles, camera.mode == .photo {
                         DeviceStyleControls(camera:camera,testing:testingNativeStyle,close:{ showDeviceStyles=false })
                     }
                     if showControls { controlsPanel }
@@ -148,10 +158,11 @@ struct CameraHomeView: View {
     private var cameraLifecycle: some View {
         cameraScreen
         .task {
-            camera.onCapture = { [weak camera, weak model] data, pairedVideo in
+            camera.onCapture = { [weak camera, weak model] data, pairedVideo, look in
                 guard let model else { return }
                 let source = "相机 · \(camera?.resolutionSummary ?? "实际尺寸见诊断")"
-                Task { await model.ingest(data, source: source, openEditor: false, pairedVideoURL: pairedVideo, saveToSystemPhotos:true) }
+                Task { await model.ingest(data, source: source, openEditor: false, pairedVideoURL: pairedVideo,
+                                          saveToSystemPhotos: true, cameraStyle: look) }
             }
             camera.onMovie = { url in
                 refreshMovies()
@@ -178,6 +189,7 @@ struct CameraHomeView: View {
             if id != nil { camera.stop() }
         }
         .onChange(of: exposure) { _, value in camera.setExposure(value) }
+        .onChange(of: cameraStyle) { _, selection in camera.setSoftwareStyle(selection) }
         .onChange(of: camera.isRunning) { _, running in UIApplication.shared.isIdleTimerDisabled = running }
         .onChange(of: camera.mode) { _, _ in cancelCountdown() }
         .onChange(of: showLibrary) { _, showing in
@@ -248,20 +260,26 @@ struct CameraHomeView: View {
                         .foregroundStyle(camera.livePhotoEnabled ? .yellow : .white)
                         .frame(width: 44, height: 44).background(.black.opacity(0.3), in: Circle())
                 }
-                .disabled(!camera.livePhotoAvailable || camera.isCapturing)
+                .disabled(!camera.livePhotoAvailable || camera.isCapturing || cameraStyle != nil)
                 .accessibilityLabel(camera.livePhotoEnabled ? "Live Photo 已开启" : "Live Photo 已关闭")
             }
             Button {
-                if camera.deviceStyleEnabled { withAnimation { showDeviceStyles.toggle() } }
-                else { camera.setDeviceStyle(enabled:true,tone:0,warmth:0); showDeviceStyles=true }
+                if cameraStyle != nil { withAnimation { showCameraStyle.toggle() } }
+                else {
+                    camera.setDeviceStyle(enabled: false, tone: 0, warmth: 0)
+                    showDeviceStyles = false
+                    cameraStyle = CameraStyleSelection()
+                    showCameraStyle = true
+                }
             } label: {
                 Image(systemName: "paintpalette")
-                    .foregroundStyle(camera.deviceStyleEnabled ? .yellow : .white)
+                    .foregroundStyle(cameraStyle != nil ? .yellow : .white)
                     .frame(width: 36, height: 44)
             }
-            .accessibilityLabel("拍前色调与冷暖调色板")
-            .accessibilityValue(camera.deviceStyleEnabled ? "已启用" : "未启用")
-            .disabled(camera.mode != .photo || camera.isCapturing || camera.isRecording || camera.isPreparingRecording)
+            .accessibilityLabel("拍前摄影风格调色板")
+            .accessibilityValue(cameraStyle != nil ? "已启用" : "未启用")
+            .accessibilityHint(camera.livePhotoEnabled ? "关闭实况拍摄后可使用软件风格" : "选择风格并调整色调和颜色")
+            .disabled(camera.mode != .photo || camera.livePhotoEnabled || camera.isCapturing || camera.isRecording || camera.isPreparingRecording)
             Button { withAnimation { showControls.toggle() } } label: {
                 Image(systemName: showControls ? "chevron.down" : "chevron.up")
                     .font(.system(size: 13, weight: .bold))
@@ -288,6 +306,14 @@ struct CameraHomeView: View {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
                     Button("批量启用系统相册摄影风格") {showStyleBatch=true}
+                    if cameraStyle != nil {
+                        Button("关闭新版软件摄影风格") { cameraStyle = nil; showCameraStyle = false }
+                    } else if !camera.deviceStyleEnabled {
+                        Button("旧版拍前色调与冷暖") {
+                            camera.setDeviceStyle(enabled: true, tone: 0, warmth: 0)
+                            showDeviceStyles = true
+                        }
+                    }
                     if camera.deviceStyleEnabled {
                         Button("关闭摄影风格") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0);showDeviceStyles=false }
                         Button("自动验证拍前风格") { runNativeStyleComparison() }
@@ -320,10 +346,13 @@ struct CameraHomeView: View {
         ZStack {
             CameraPreview(session: camera.session, onFocus: camera.focus,
                           onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor,
-                          deviceStyleEnabled:camera.deviceStyleEnabled && camera.mode == .photo,
+                          deviceStyleEnabled:cameraStyle == nil && camera.deviceStyleEnabled && camera.mode == .photo,
                           deviceStyleTone:camera.deviceStyleTone,deviceStyleWarmth:camera.deviceStyleWarmth,
                           cameraRunning:camera.isRunning,
-                          cameraConfiguration:camera.currentLens.rawValue + "-" + String(camera.semanticInputsEnabled),onDeviceStyleReport:camera.receivedDeviceStylePreview)
+                          cameraConfiguration:camera.currentLens.rawValue + "-" + String(camera.semanticInputsEnabled),
+                          onDeviceStyleReport:camera.receivedDeviceStylePreview,
+                          showSoftwareStyle: camera.isRunning && camera.mode == .photo && (cameraStyle.map { !$0.isNeutral } ?? false),
+                          setStyledPreviewSink: { sink in camera.onStyledPreview = sink })
             if showGrid {
                 CameraGrid().stroke(.white.opacity(0.45), lineWidth: 0.5).allowsHitTesting(false)
             }

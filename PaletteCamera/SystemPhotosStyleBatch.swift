@@ -165,6 +165,36 @@ final class SystemPhotosStyleBatch:ObservableObject {
         ledger = next
         return archive
     }
+
+    func saveStyledCameraCapture(original: Data, copy: Data) async throws -> String {
+        guard loadError == nil else { throw PhotoStoreError.invalidRecord }
+        try await SystemPhotos.authorizeAdding()
+        let archive = try await ensureOriginalArchive()
+        let format = try PhotoStore.imageFormat(original)
+        let date = Date()
+        var identifier: String?
+        try await PHPhotoLibrary.shared().performChanges {
+            guard let archiveRequest = PHAssetCollectionChangeRequest(for: archive) else { return }
+            let originalRequest = PHAssetCreationRequest.forAsset()
+            let originalOptions = PHAssetResourceCreationOptions()
+            originalOptions.uniformTypeIdentifier = format.identifier
+            originalRequest.addResource(with: .photo, data: original, options: originalOptions)
+            originalRequest.creationDate = date
+            guard let originalPlaceholder = originalRequest.placeholderForCreatedAsset else { return }
+            let styledRequest = PHAssetCreationRequest.forAsset()
+            let styledOptions = PHAssetResourceCreationOptions()
+            styledOptions.uniformTypeIdentifier = "public.heic"
+            styledOptions.originalFilename = "PaletteCameraStyle-\(UUID().uuidString).heic"
+            styledRequest.addResource(with: .photo, data: copy, options: styledOptions)
+            styledRequest.creationDate = date
+            archiveRequest.addAssets([originalPlaceholder] as NSArray)
+            identifier = originalPlaceholder.localIdentifier
+        }
+        guard let identifier else { throw PhotoStoreError.photosSaveFailed }
+        NativeLabLog.write(["stage": "camera_software_style_saved", "styledBytes": copy.count,
+                            "originalBytes": original.count, "originalArchived": true])
+        return identifier
+    }
     func confirmLivePilot(schema:Int64) {
         guard !running,lastPilotValid,lastPilotSchema==schema else{status="完整动态配对尚未验证，不能启用整库动态转换。";return}
         var next=ledger
@@ -341,6 +371,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
     private func isOutput(_ asset:PHAsset)->Bool {
         PHAssetResource.assetResources(for:asset).contains {r in
             r.originalFilename.hasPrefix("PaletteStyle-v1-") || r.originalFilename.hasPrefix("PaletteLivePilot-")
+                || r.originalFilename.hasPrefix("PaletteCameraStyle-")
         }
     }
     private func fetchOptions()->PHFetchOptions {

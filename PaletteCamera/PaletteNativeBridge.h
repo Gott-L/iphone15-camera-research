@@ -54,5 +54,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithConfiguration:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(init(configuration:));
 @property (nonatomic, readonly) NSDictionary<NSString *, id> *status;
 - (NSDictionary<NSString *, id> *)renderPixelBuffer:(CVPixelBufferRef)input options:(NSDictionary<NSString *, NSString *> *)options NS_SWIFT_NAME(render(pixelBuffer:options:));
+- (nullable NSData *)colorCubeWithOptions:(NSDictionary<NSString *, NSString *> *)options
+    NS_SWIFT_NAME(colorCube(options:));
 @end
 NS_ASSUME_NONNULL_END

@@ -118,6 +118,16 @@ static NSString *PaletteSHA(NSData *data) {
     return string;
 }
 
+static uint8_t PaletteEncodeSRGB(double linear) {
+    double encoded = linear <= 0.0031308 ? linear * 12.92 : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+    return (uint8_t)lround(encoded * 255.0);
+}
+
+static float PaletteDecodeSRGB(uint8_t byte) {
+    float encoded = byte / 255.0f;
+    return encoded <= 0.04045f ? encoded / 12.92f : powf((encoded + 0.055f) / 1.055f, 2.4f);
+}
+
 @implementation PaletteSoftwareRenderer {
     id<PaletteCMIProxy> _proxy;
     id<MTLCommandQueue> _commandQueue;
@@ -316,6 +326,69 @@ static NSString *PaletteSHA(NSData *data) {
     return self;
 }
 - (NSDictionary *)status { return _status; }
+- (NSData *)colorCubeWithOptions:(NSDictionary<NSString *, NSString *> *)options {
+    if (![_status[@"ready"] boolValue] || !_proxy) { return nil; }
+    NSDictionary *configuration = PaletteConfiguration(options);
+    NSString *cast = PaletteCast(configuration[@"cast"]);
+    if (!cast) { return nil; }
+    const NSUInteger side = 17, width = 128, height = 40, count = side * side * side;
+    CVPixelBufferRef input = PaletteBuffer(width, height);
+    CVPixelBufferRef output = PaletteBuffer(width, height);
+    if (!input || !output) {
+        if (input) { CVPixelBufferRelease(input); }
+        if (output) { CVPixelBufferRelease(output); }
+        return nil;
+    }
+    NSData *result = nil;
+    @try {
+        if (CVPixelBufferLockBaseAddress(input, 0) != kCVReturnSuccess) { return nil; }
+        uint8_t *base = CVPixelBufferGetBaseAddress(input);
+        size_t stride = CVPixelBufferGetBytesPerRow(input);
+        for (NSUInteger i = 0; i < width * height; i++) {
+            NSUInteger sample = MIN(i, count - 1);
+            uint8_t *pixel = base + (i / width) * stride + (i % width) * 4;
+            pixel[0] = PaletteEncodeSRGB((double)(sample / (side * side)) / (side - 1));
+            pixel[1] = PaletteEncodeSRGB((double)((sample / side) % side) / (side - 1));
+            pixel[2] = PaletteEncodeSRGB((double)(sample % side) / (side - 1));
+            pixel[3] = 255;
+        }
+        CVPixelBufferUnlockBaseAddress(input, 0);
+        id<PaletteCMIStyle> allocated = [NSClassFromString(@"CMISmartStyleV1") alloc];
+        id style = [allocated initWithCastType:cast castIntensity:[configuration[@"intensity"] floatValue]
+            toneBias:[configuration[@"tone"] floatValue] colorBias:[configuration[@"color"] floatValue]];
+        if (!style) { return nil; }
+        _proxy.inputStyles = @[style];
+        _proxy.inputPixelBuffer = input;
+        _proxy.outputPixelBuffer = output;
+        _proxy.inputMetadata = @{};
+        int process = [_proxy process];
+        int finish = [_proxy finishProcessing];
+        if (process != 0 || finish != 0) { return nil; }
+        NSData *samples = PalettePixels(output);
+        if (samples.length < count * 4) { return nil; }
+        const uint8_t *rgb = samples.bytes;
+        NSMutableData *cube = [NSMutableData dataWithLength:count * 4 * sizeof(float)];
+        float *rgba = cube.mutableBytes;
+        uint8_t low = 255, high = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            rgba[i*4] = PaletteDecodeSRGB(rgb[i*4+2]);
+            rgba[i*4+1] = PaletteDecodeSRGB(rgb[i*4+1]);
+            rgba[i*4+2] = PaletteDecodeSRGB(rgb[i*4]);
+            rgba[i*4+3] = 1.0f;
+            low = MIN(low, rgb[i*4+1]);
+            high = MAX(high, rgb[i*4+1]);
+        }
+        if (high - low >= 16) { result = cube; }
+    } @catch (__unused NSException *exception) {
+        result = nil;
+    } @finally {
+        _proxy.inputPixelBuffer = NULL;
+        _proxy.outputPixelBuffer = NULL;
+        CVPixelBufferRelease(input);
+        CVPixelBufferRelease(output);
+    }
+    return result;
+}
 - (NSDictionary *)renderPixelBuffer:(CVPixelBufferRef)input options:(NSDictionary<NSString *, NSString *> *)options {
     NSMutableDictionary *report = [@{@"stage": @"software_renderer_frame", @"configuration": PaletteConfiguration(options), @"initialization": _status} mutableCopy];
     if (![_status[@"ready"] boolValue] || !input) { report[@"result"] = @"not ready"; return @{@"report": report}; }

@@ -1,4 +1,5 @@
 import CryptoKit
+import CoreImage
 import CoreVideo
 import Foundation
 import ImageIO
@@ -55,30 +56,33 @@ enum StyleBatchConversion {
         return (image.width, image.height, pixels)
     }
     private static func comparableBase(_ original: Data, _ converted: Data) throws -> Bool {
-        func dimensions(_ data: Data) -> [Int]? {
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = p[kCGImagePropertyPixelWidth] as? Int,
-                  let height = p[kCGImagePropertyPixelHeight] as? Int else { return nil }
-            let swapsAxes = (5...8).contains(p[kCGImagePropertyOrientation] as? Int ?? 1)
-            return swapsAxes ? [height, width] : [width, height]
+        // Compare the oriented SDR bases with the same decoder, scaling and color space.
+        // ImageIO's fast thumbnails may use codec-specific subsampling and different rounding.
+        guard let before = CIImage(data: original, options: [.applyOrientationProperty: true]),
+              let after = CIImage(data: converted, options: [.applyOrientationProperty: true]),
+              before.extent.size == after.extent.size,
+              before.extent.width > 0, before.extent.height > 0,
+              let color = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        let scale = min(1.0, 64.0 / max(before.extent.width, before.extent.height))
+        let width = max(1, Int((before.extent.width * scale).rounded()))
+        let height = max(1, Int((before.extent.height * scale).rounded()))
+        let context = CIContext(options: [.cacheIntermediates: false])
+        func pixels(_ image: CIImage) -> [UInt8] {
+            let relative = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+            let sample = relative.transformed(by: CGAffineTransform(scaleX: CGFloat(width) / image.extent.width,
+                                                                    y: CGFloat(height) / image.extent.height))
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            bytes.withUnsafeMutableBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                context.render(sample, toBitmap: base, rowBytes: width * 4,
+                               bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                               format: .RGBA8, colorSpace: color)
+            }
+            return bytes
         }
-        let targetSize = dimensions(converted)
-        guard let sourceSize = dimensions(original), sourceSize == targetSize else {
-#if DEBUG
-            print("HDR JPEG base dimensions differ: \(String(describing: dimensions(original))) vs \(String(describing: targetSize))")
-#endif
-            return false
-        }
-        let a = try comparisonPixels(original), b = try comparisonPixels(converted)
-        guard a.width == b.width, a.height == b.height else {
-#if DEBUG
-            print("HDR JPEG thumbnail dimensions differ: \(a.width)x\(a.height) vs \(b.width)x\(b.height)")
-#endif
-            return false
-        }
-        let difference = zip(a.pixels, b.pixels).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-        let average = Double(difference) / Double(a.width * a.height * 3)
+        let a = pixels(before), b = pixels(after)
+        let difference = zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        let average = Double(difference) / Double(width * height * 3)
 #if DEBUG
         print("HDR JPEG base mean absolute RGB difference: \(average)")
 #endif
