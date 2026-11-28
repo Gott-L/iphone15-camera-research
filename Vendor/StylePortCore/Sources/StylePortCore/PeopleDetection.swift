@@ -6,6 +6,17 @@ import ImageIO
 import UniformTypeIdentifiers
 import Vision
 
+public enum PortraitSkinMask {
+    /// Returns an upright, feathered estimate based on the subject's own facial colors.
+    public static func estimate(in data: Data) -> CGImage? {
+        guard let image = PeopleDetection.uprightImage(data.stylePortBytes),
+              case let .success(matte) = PeopleDetection.estimate(
+                upright: image, irot: 0, width: image.width, height: image.height, faces: []
+              ) else { return nil }
+        return PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height)
+    }
+}
+
 /// Experimental, off by default (`StylePortOptions.detectPeople`): what Soft Skin needs, for a
 /// photo that lacks Apple's own people data. Apple's Vision framework finds the faces and the
 /// person matte on the device, and a skin matte is estimated from each face's colour inside the
@@ -68,6 +79,29 @@ enum PeopleDetection {
                                          known: knownFaces)
         }
         #endif
+        switch estimate(upright: upright, irot: irot, width: width, height: height, faces: knownFaces) {
+        case let .failure(error): return .failure(error)
+        case let .success(estimate):
+            guard let skin = encodeMatte(estimate.skin, width: estimate.width, height: estimate.height) else {
+                return .failure(.skinEncoding)
+            }
+            guard let person = encodeMatte(estimate.person, width: estimate.width, height: estimate.height) else {
+                return .failure(.personEncoding)
+            }
+            return .success(Found(faces: estimate.faces, skin: skin, person: person))
+        }
+    }
+
+    struct Estimate {
+        let faces: [Texture.Face]
+        let skin: [UInt8]
+        let person: [UInt8]
+        let width: Int
+        let height: Int
+    }
+
+    static func estimate(upright: CGImage, irot: Int, width: Int, height: Int,
+                         faces knownFaces: [Texture.Face]) -> Result<Estimate, Failure> {
         let handler = VNImageRequestHandler(cgImage: upright, options: [:])
         var faces = knownFaces
         if faces.isEmpty {
@@ -99,13 +133,7 @@ enum PeopleDetection {
         let colour = toStored(uprightColour, channels: 4, uprightWidth: uprightWidth,
                               uprightHeight: uprightHeight, irot: irot)
         let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces)
-        guard let skinSource = encodeMatte(skin, width: matteWidth, height: matteHeight) else {
-            return .failure(.skinEncoding)
-        }
-        guard let personSource = encodeMatte(person, width: matteWidth, height: matteHeight) else {
-            return .failure(.personEncoding)
-        }
-        return .success(Found(faces: faces, skin: skinSource, person: personSource))
+        return .success(Estimate(faces: faces, skin: skin, person: person, width: matteWidth, height: matteHeight))
     }
 
     // MARK: Geometry (stored orientation is the photo's pixels before irot)

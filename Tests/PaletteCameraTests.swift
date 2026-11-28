@@ -43,6 +43,28 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertGreaterThan(rgb(result, at: 1)[0], rgb(baseline, at: 1)[0])
     }
 
+    func testNativeDenoisingChangesFineNoiseWithoutCropping() throws {
+        let filter = CIFilter.checkerboardGenerator()
+        filter.color0 = CIColor(red: 0.46, green: 0.46, blue: 0.46)
+        filter.color1 = CIColor(red: 0.50, green: 0.50, blue: 0.50)
+        filter.width = 1
+        filter.sharpness = 1
+        let extent = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let image = try XCTUnwrap(filter.outputImage).cropped(to: extent)
+        let cleaned = CameraStyleRendering.denoise(image, level: 0.035)
+        let context = CIContext()
+        func sample(_ image: CIImage) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 32 * 32 * 4)
+            bytes.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: 32 * 4,
+                               bounds: extent, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            }
+            return bytes
+        }
+        XCTAssertEqual(cleaned.extent, image.extent)
+        XCTAssertNotEqual(sample(cleaned), sample(image))
+    }
+
     func testStandardPaletteChangesMidtonesAndChromaIndependently() throws {
         let renderer = CameraStyleRendering()
         let context = CIContext()

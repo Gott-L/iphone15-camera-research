@@ -1,6 +1,7 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
+import StylePortCore
 
 struct CameraStyleSelection: Equatable, Sendable {
     var cast = "Standard"
@@ -28,33 +29,17 @@ final class CameraStyleRendering {
 
     func styled(_ image: CIImage, with selection: CameraStyleSelection, preserveHighlights: Bool = false) throws -> CIImage {
         if selection.isNeutral { return image }
-        if selection.cast == "Standard" {
-            // The iPhone 15 proxy returns an almost identity table for this cast,
-            // even at the limits of the native picker's tone and color axes.
-            let strength = min(1, max(0, selection.intensity))
-            let tone = min(1, max(-1, selection.tone)) * strength
-            let color = min(1, max(-1, selection.color)) * strength
-            var adjusted = image
-            if tone != 0 {
-                let gamma = CIFilter.gammaAdjust()
-                gamma.inputImage = adjusted
-                gamma.power = Float(pow(2.0, -tone * 0.75))
-                guard let output = gamma.outputImage else { throw StyleRenderError.renderFailed }
-                adjusted = output
-            }
-            if color != 0 {
-                let saturation = CIFilter.colorControls()
-                saturation.inputImage = adjusted
-                saturation.saturation = Float(1 + color)
-                guard let output = saturation.outputImage else { throw StyleRenderError.renderFailed }
-                adjusted = output
-            }
-            return adjusted
+        if selection.cast == "Standard" { return try Self.applyAxes(to: image, selection: selection) }
+        var cubeSelection = selection
+        if selection.cast == "Neutral" {
+            // Keep the preset's color response at the center and apply both controls after it.
+            cubeSelection.tone = 0
+            cubeSelection.color = 0
         }
-        if selection != cachedSelection {
-            if proxy == nil { proxy = PaletteSoftwareRenderer(configuration: selection.rendererOptions) }
-            cachedCube = proxy?.colorCube(options: selection.rendererOptions)
-            cachedSelection = selection
+        if cubeSelection != cachedSelection {
+            if proxy == nil { proxy = PaletteSoftwareRenderer(configuration: cubeSelection.rendererOptions) }
+            cachedCube = proxy?.colorCube(options: cubeSelection.rendererOptions)
+            cachedSelection = cubeSelection
         }
         guard let cachedCube else { throw StyleRenderError.renderFailed }
         let filter = CIFilter.colorCubeWithColorSpace()
@@ -64,7 +49,30 @@ final class CameraStyleRendering {
         filter.colorSpace = linearSpace
         filter.extrapolate = preserveHighlights
         guard let output = filter.outputImage else { throw StyleRenderError.renderFailed }
-        return try Self.finishColor(output, with: selection)
+        let adjusted = selection.cast == "Neutral" ? try Self.applyAxes(to: output, selection: selection) : output
+        return try Self.finishColor(adjusted, with: selection)
+    }
+
+    private static func applyAxes(to image: CIImage, selection: CameraStyleSelection) throws -> CIImage {
+        let strength = min(1, max(0, selection.intensity))
+        let tone = min(1, max(-1, selection.tone)) * strength
+        let color = min(1, max(-1, selection.color)) * strength
+        var adjusted = image
+        if tone != 0 {
+            let gamma = CIFilter.gammaAdjust()
+            gamma.inputImage = adjusted
+            gamma.power = Float(pow(2.0, -tone * 0.75))
+            guard let output = gamma.outputImage else { throw StyleRenderError.renderFailed }
+            adjusted = output
+        }
+        if color != 0 {
+            let saturation = CIFilter.colorControls()
+            saturation.inputImage = adjusted
+            saturation.saturation = Float(1 + color)
+            guard let output = saturation.outputImage else { throw StyleRenderError.renderFailed }
+            adjusted = output
+        }
+        return adjusted
     }
 
     // The proxy supplies tone and color mapping. Monochrome presets also need a saturation stage.
@@ -103,7 +111,17 @@ final class CameraStyleRendering {
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
         let noiseLevel = nativeCapture && mainCamera && iso >= 320 ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
-        let skin = selection.isMonochrome ? nil : skinMatte?.oriented(forExifOrientation: orientation)
+        var skin: CIImage?
+        var skinSource = "none"
+        if nativeCapture, !selection.isMonochrome, !selection.isNeutral {
+            if let skinMatte {
+                skin = skinMatte.oriented(forExifOrientation: orientation)
+                skinSource = "camera"
+            } else if let estimated = PortraitSkinMask.estimate(in: data) {
+                skin = CIImage(cgImage: estimated)
+                skinSource = "vision"
+            }
+        }
         func adjusted(_ input: CIImage, preserveHighlights: Bool) throws -> CIImage {
             let cleaned = Self.denoise(input, level: noiseLevel)
             let styledImage = try styled(cleaned, with: selection, preserveHighlights: preserveHighlights)
@@ -139,7 +157,7 @@ final class CameraStyleRendering {
                 outputHeadroom = CIImage(data: heic, options: [.expandToHDR: true])?.contentHeadroom ?? 1
             }
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
-                                "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,
+                                "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
         }
         return heic
@@ -232,10 +250,16 @@ final class CameraStyleRendering {
             let cool = try pixels(.init(cast: "Cool", tone: 0.8, color: -0.8))
             let stark = try pixels(.init(cast: "StarkBW"))
             let gray = try pixels(.init(cast: "LongGray"))
+            let natural = try pixels(.init(cast: "Neutral"))
+            let naturalTone = try pixels(.init(cast: "Neutral", tone: 0.8))
+            let naturalColor = try pixels(.init(cast: "Neutral", color: -0.8))
             let repeated = try pixels(.init())
             return ["stage": "camera_software_style_cube_audit", "baselineStable": control == repeated,
                     "warmChanged": control != warm, "coolChanged": control != cool, "stylesDiffer": warm != cool,
                     "toneAxisChanged": warm != warmOtherTone, "colorAxisChanged": warm != warmOtherColor,
+                    "neutralToneAxisChanged": natural != naturalTone, "neutralColorAxisChanged": natural != naturalColor,
+                    "neutralRGB":Array(natural.prefix(3)), "neutralToneRGB":Array(naturalTone.prefix(3)),
+                    "neutralColorRGB":Array(naturalColor.prefix(3)),
                     "standardRGB": Array(control.prefix(3)), "warmRGB": Array(warm.prefix(3)),
                     "coolRGB": Array(cool.prefix(3)), "starkRGB": Array(stark.prefix(3)),
                     "grayRGB": Array(gray.prefix(3))]
