@@ -168,7 +168,7 @@ final class CameraStyleRendering {
     func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection) throws {
         let source = CIImage(cvPixelBuffer: input)
         let attachments = CVBufferCopyAttachments(input, .shouldPropagate)
-        let space = attachments.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0) }
+        let space = attachments.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
             ?? CGColorSpace(name: CGColorSpace.itur_709) ?? displaySpace
         let transfer = CVBufferCopyAttachment(input, kCVImageBufferTransferFunctionKey, nil) as? String
         let hdr = transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
@@ -202,8 +202,12 @@ final class CameraStyleRendering {
 
     private static func distance(_ first: [UInt8], _ second: [UInt8]) -> Double {
         let count = first.count / 4
-        let difference = stride(from: 0, to: first.count, by: 4).reduce(0) { value, i in
-            value + (0..<3).reduce(0) { $0 + abs(Int(first[i + $1]) - Int(second[i + $1])) }
+        var difference = 0
+        for offset in stride(from: 0, to: first.count, by: 4) {
+            for channel in 0..<3 {
+                let index = offset + channel
+                difference += abs(Int(first[index]) - Int(second[index]))
+            }
         }
         return Double(difference) / Double(count * 3)
     }
