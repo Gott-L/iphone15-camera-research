@@ -25,94 +25,51 @@ struct NativeCameraLab: View {
     @StateObject private var metadataAudit = NativeMetadataAudit()
     @StateObject private var nativeProcessor = NativeProcessorProbeModel()
     private let automaticOpen: Bool
+    private let expandStylesOnOpen: Bool
+    private let onCameraExit: (() -> Void)?
 
     private func takeNativeStylePhoto() {
         host?.takeStylePhoto { message in nativeCaptureStatus = message }
     }
 
-    init(automaticOpen: Bool = false, requestStyles: Bool = false) {
+    init(automaticOpen: Bool = false, requestStyles: Bool = false, expandStylesOnOpen: Bool = true,
+         onCameraExit: (() -> Void)? = nil) {
         self.automaticOpen = automaticOpen
+        self.expandStylesOnOpen = expandStylesOnOpen
+        self.onCameraExit = onCameraExit
         _requestStyles = State(initialValue: requestStyles)
     }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("拍前原生摄影风格适配") {
-                    Text("新版调色盘的界面可出现，但这台手机的新风格预览和成片渲染尚未接通。此处为研究入口。")
-                    Toggle("请求原生 Smart Styles（进程内实验）", isOn: $requestStyles)
-                        .onChange(of: requestStyles) { _, _ in refresh() }
-                    Button("打开原生相机实验") {
-                        refresh()
-                        log(["stage": "before_native_controller", "requestedStyles": requestStyles])
-                        showNative = true
-                    }
-                    .disabled(metadataAudit.running || nativeProcessor.running)
-                    Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("本次运行证据") {
-                    Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
-                    if nativeProcessor.running { ProgressView("正在验证原生引擎…") }
-                    Text(nativeProcessor.status).font(.callout)
-                        .accessibilityIdentifier("nativeProcessorProbeStatus")
-                    Button(nativeProcessor.running ? "验证中，请稍候…" : "验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("继续验证原生处理准备（类型 13）") { probeNativeProcessor(preparing: true) }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Text("继续调用苹果原生 prepareToProcess:13，检查渲染器及风格引擎准备结果；尚不输入图像。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("验证真实样片输入解码") { probeNativeInputs() }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Text("只读取 USB 放入本 App 的固定参考样片，解码原生线性缩略图与语义辅助图；不访问系统照片。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("验证原生目标与风格学习输出") { probeNativeInputs(rendering: true) }
-                        .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
-                    Text("离线调用苹果拍后风格引擎，追踪原生处理调用并对比真实像素。尚不代表实时相机或 HDR 已适配。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if !nativeProcessor.report.isEmpty {
-                        DisclosureGroup("查看原生引擎详细日志") {
-                            Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                    }
-                    ForEach(Array(nativeProcessor.previewImages.enumerated()), id: \.offset) { index, image in
-                        VStack(alignment: .leading) {
-                            Text(["固定参考图", "原生输出：标准", "原生输出：暖色参数"][index]).font(.caption)
-                            Image(uiImage: image).resizable().scaledToFit()
-                        }
-                    }
-                    Button("独立原生软件风格验证") { showSoftware = true }
-                        .disabled(metadataAudit.running || nativeProcessor.running)
-                    Button("重新读取能力与接口") { refresh() }
-                    Button("本批功能与镜头能力总览") { log(PaletteStyleDiagnostics.inventory()); log(PaletteNativeBridge.inspectHardware()) }
-                    Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
-                    Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(report).font(.caption.monospaced()).textSelection(.enabled)
+            Group {
+                if onCameraExit != nil {
+                    Color.black.ignoresSafeArea().toolbar(.hidden, for: .navigationBar)
+                } else {
+                    experimentForm
                 }
             }
-            .navigationTitle("原生相机适配")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .task {
+                if let onCameraExit {
+                    let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+                    let allowed = authorization == .notDetermined
+                        ? await AVCaptureDevice.requestAccess(for: .video) : authorization == .authorized
+                    guard !Task.isCancelled else { return }
+                    guard allowed else { onCameraExit(); return }
+                }
                 UIApplication.shared.isIdleTimerDisabled = true
                 // Ignore commands left over from a prior lab visit or process.
                 if let data = try? Data(contentsOf: URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")),
                    let old = try? JSONSerialization.jsonObject(with: data) as? [String: String] { lastCommandID = old["id"] }
                 refresh()
                 if automaticOpen {
-                    try? await Task.sleep(for: .milliseconds(400))
-                    log(["stage": "before_native_controller", "requestedStyles": requestStyles, "launchArgumentTest": true])
+                    do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                    log(["stage": "before_native_controller", "requestedStyles": requestStyles,
+                         "defaultCameraEntry": onCameraExit != nil])
                     showNative = true
                 }
-                // Opt-in diagnostic channel: only this lab, only while the app is
-                // foreground active, only the fixed actions below. No arbitrary selectors.
-                while !Task.isCancelled {
+                // The research page accepts only the fixed diagnostic actions below.
+                while onCameraExit == nil && !Task.isCancelled {
                     if UIApplication.shared.applicationState == .active { pollCommand() }
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { break }
                 }
@@ -124,77 +81,9 @@ struct NativeCameraLab: View {
                 nativeCaptureStatus = ""
                 nativeLiveEnabled = false
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
+                onCameraExit?()
             }) {
-                NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
-                                    captureStatus: { nativeCaptureStatus = $0 },
-                                    captureThumbnail: { nativeThumbnail = $0 })
-                    .overlay(alignment: .topTrailing) {
-                        HStack(spacing: 14) {
-                            Button {
-                                guard let host else { return }
-                                nativeLiveEnabled = host.selectLivePhoto(!nativeLiveEnabled)
-                            } label: { Image(systemName: nativeLiveEnabled ? "livephoto" : "livephoto.slash") }
-                                .accessibilityLabel("原生模式实况照片")
-                                .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
-                            Button { host?.focusCloseOnMainCamera() } label: { Image(systemName: "viewfinder.circle") }
-                                .accessibilityLabel("主摄近摄")
-                            Button { takeNativeStylePhoto() } label: { Image(systemName: "camera.aperture") }
-                                .accessibilityLabel("按当前原生风格拍照")
-                            Button { host?.showStylePicker() } label: { Image(systemName: "paintpalette.fill") }
-                                .accessibilityLabel("显示原生二维风格盘")
-                            Button { showNative = false } label: { Image(systemName: "xmark.circle.fill") }
-                                .accessibilityLabel("关闭原生相机")
-                        }.font(.title2).tint(.yellow).padding(12).background(.black.opacity(0.65), in: Capsule())
-                            .padding(.top, 54).padding(.trailing, 12)
-                    }
-                    .overlay(alignment: .bottomLeading) {
-                        Button {
-                            galleryAsset = nil
-                            showNativeGallery = true
-                            log(["stage":"native_gallery_opened","hasThumbnail":nativeThumbnail != nil || nativeLibrary.thumbnail != nil])
-                        } label: {
-                            Group {
-                                if let image = nativeThumbnail ?? nativeLibrary.thumbnail {
-                                    Image(uiImage: image).resizable().scaledToFill()
-                                } else {
-                                    Image(systemName: "photo.on.rectangle").font(.title3)
-                                }
-                            }
-                            .frame(width: 50, height: 50)
-                            .background(.black.opacity(0.75))
-                            .clipShape(RoundedRectangle(cornerRadius: 11))
-                            .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("原生相机相册")
-                        .accessibilityValue(nativeThumbnail != nil || nativeLibrary.thumbnail != nil ? "有最近照片" : "")
-                        .padding(.leading, 22).padding(.bottom, 30)
-                    }
-                    .sheet(isPresented: $showNativeGallery) {
-                        NavigationStack {
-                            SystemPhotosBrowser(library: nativeLibrary) { galleryAsset = $0 }
-                                .navigationTitle("照片与视频")
-                                .toolbar { ToolbarItem(placement: .confirmationAction) {
-                                    Button("完成") { showNativeGallery = false }
-                                } }
-                                .navigationDestination(item: $galleryAsset) { NativeGalleryPhoto(asset: $0) }
-                        }
-                    }
-                    .overlay(alignment: .topLeading) {
-                        if !nativeCaptureStatus.isEmpty {
-                            Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
-                                .padding(6).background(.black.opacity(0.7)).padding(.top, 112)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .task {
-                        await nativeLibrary.refresh(requestAccess: false)
-                        guard requestStyles else { return }
-                        try? await Task.sleep(for: .seconds(2))
-                        host?.showStylePicker()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
-                .onDisappear { log(["stage": "native_controller_dismissed"]) }
+                nativeCameraScreen
             }
             .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
         }
@@ -207,6 +96,172 @@ struct NativeCameraLab: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { metadataAudit.cancel() }
         }
+    }
+
+    private var experimentForm: some View {
+        Form {
+            Section("拍前原生摄影风格适配") {
+                Text("原生相机可切换新版摄影风格并预览成片。此页用于检查系统接口和拍摄处理。")
+                Toggle("请求原生 Smart Styles（进程内实验）", isOn: $requestStyles)
+                    .onChange(of: requestStyles) { _, _ in refresh() }
+                Button("打开原生相机实验") {
+                    refresh()
+                    log(["stage": "before_native_controller", "requestedStyles": requestStyles])
+                    showNative = true
+                }
+                .disabled(metadataAudit.running || nativeProcessor.running)
+                Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("本次运行证据") {
+                Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
+                if nativeProcessor.running { ProgressView("正在验证原生引擎…") }
+                Text(nativeProcessor.status).font(.callout)
+                    .accessibilityIdentifier("nativeProcessorProbeStatus")
+                Button(nativeProcessor.running ? "验证中，请稍候…" : "验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("继续验证原生处理准备（类型 13）") { probeNativeProcessor(preparing: true) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("继续调用苹果原生 prepareToProcess:13，检查渲染器及风格引擎准备结果；尚不输入图像。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("验证真实样片输入解码") { probeNativeInputs() }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("只读取 USB 放入本 App 的固定参考样片，解码原生线性缩略图与语义辅助图；不访问系统照片。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("验证原生目标与风格学习输出") { probeNativeInputs(rendering: true) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("离线调用苹果拍后风格引擎，追踪原生处理调用并对比真实像素。尚不代表实时相机或 HDR 已适配。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !nativeProcessor.report.isEmpty {
+                    DisclosureGroup("查看原生引擎详细日志") {
+                        Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                ForEach(Array(nativeProcessor.previewImages.enumerated()), id: \.offset) { index, image in
+                    VStack(alignment: .leading) {
+                        Text(["固定参考图", "原生输出：标准", "原生输出：暖色参数"][index]).font(.caption)
+                        Image(uiImage: image).resizable().scaledToFit()
+                    }
+                }
+                Button("独立原生软件风格验证") { showSoftware = true }
+                    .disabled(metadataAudit.running || nativeProcessor.running)
+                Button("重新读取能力与接口") { refresh() }
+                Button("本批功能与镜头能力总览") { log(PaletteStyleDiagnostics.inventory()); log(PaletteNativeBridge.inspectHardware()) }
+                Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
+                Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(report).font(.caption.monospaced()).textSelection(.enabled)
+            }
+        }
+        .navigationTitle("原生相机适配")
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+    }
+
+    private var nativeCameraScreen: some View {
+        NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
+                            captureStatus: { nativeCaptureStatus = $0 },
+                            captureThumbnail: { nativeThumbnail = $0 })
+            .overlay(alignment: .topLeading) {
+                VStack(spacing: 2) {
+                    Button {
+                        guard let host else { return }
+                        let enabled = !nativeLiveEnabled
+                        Task {
+                            if enabled, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                            }
+                            guard self.host === host else { return }
+                            nativeLiveEnabled = host.selectLivePhoto(enabled)
+                        }
+                    } label: {
+                        toolIcon(nativeLiveEnabled ? "livephoto" : "livephoto.slash")
+                            .foregroundStyle(nativeLiveEnabled ? Color.yellow : .white)
+                    }
+                        .accessibilityLabel("原生模式实况照片")
+                        .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
+                    Button { host?.focusCloseOnMainCamera() } label: { toolIcon("viewfinder") }
+                        .accessibilityLabel("主摄近摄")
+                    Button { takeNativeStylePhoto() } label: { toolIcon("camera.aperture") }
+                        .accessibilityLabel("按当前原生风格拍照")
+                    Button { host?.showStylePicker() } label: { toolIcon("paintpalette") }
+                        .accessibilityLabel("显示原生二维风格盘")
+                    Button { showNative = false } label: { toolIcon("xmark") }
+                        .accessibilityLabel("关闭原生相机")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .padding(3)
+                .background(.black.opacity(0.58), in: Capsule())
+                .padding(.top, 116).padding(.leading, 8)
+            }
+            .overlay(alignment: .bottomLeading) {
+                Button {
+                    Task { await openPhotos() }
+                } label: {
+                    Group {
+                        if let image = nativeThumbnail ?? nativeLibrary.thumbnail {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "photo.on.rectangle").font(.title3)
+                        }
+                    }
+                    .frame(width: 50, height: 50)
+                    .background(.black.opacity(0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("原生相机相册")
+                .accessibilityValue(nativeThumbnail != nil || nativeLibrary.thumbnail != nil ? "有最近照片" : "")
+                .padding(.leading, 22).padding(.bottom, 30)
+            }
+            .sheet(isPresented: $showNativeGallery) {
+                NavigationStack {
+                    SystemPhotosBrowser(library: nativeLibrary) { galleryAsset = $0 }
+                        .navigationTitle("照片与视频")
+                        .toolbar { ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showNativeGallery = false }
+                        } }
+                        .navigationDestination(item: $galleryAsset) { NativeGalleryPhoto(asset: $0) }
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if !nativeCaptureStatus.isEmpty {
+                    Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
+                        .padding(6).background(.black.opacity(0.7)).padding(.top, 116).padding(.leading, 64)
+                        .allowsHitTesting(false)
+                }
+            }
+            .task {
+                await nativeLibrary.refresh(requestAccess: false)
+                guard expandStylesOnOpen, requestStyles else { return }
+                try? await Task.sleep(for: .seconds(2))
+                host?.showStylePicker()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
+        .onDisappear { log(["stage": "native_controller_dismissed"]) }
+    }
+
+    private func toolIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 19, weight: .medium))
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+
+    private func openPhotos() async {
+        let hasThumbnail = nativeThumbnail != nil || nativeLibrary.thumbnail != nil
+        if let url = URL(string: "photos-redirect://"), await UIApplication.shared.open(url) {
+            log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos"])
+            return
+        }
+        galleryAsset = nil
+        showNativeGallery = true
+        log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"inAppLibrary"])
     }
 
     private func refresh() {

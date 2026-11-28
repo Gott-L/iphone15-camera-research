@@ -3,12 +3,22 @@ import UIKit
 
 @main
 struct PaletteCameraApp: App {
+#if targetEnvironment(simulator)
+    @State private var opensNativeCamera = false
+#else
+    @State private var opensNativeCamera = true
+#endif
+
     var body: some Scene {
         WindowGroup {
             Group {
                 if ProcessInfo.processInfo.arguments.contains("--native-camera-lab") {
                     NativeCameraLab(automaticOpen: ProcessInfo.processInfo.arguments.contains("--native-open"),
                                     requestStyles: ProcessInfo.processInfo.arguments.contains("--native-request-styles"))
+                } else if opensNativeCamera {
+                    NativeCameraLab(automaticOpen: true, requestStyles: true, expandStylesOnOpen: false) {
+                        opensNativeCamera = false
+                    }
                 } else {
                     CameraHomeView()
                 }
