@@ -18,6 +18,7 @@ struct NativeCameraLab: View {
     @State private var nativeThumbnail: UIImage?
     @State private var showNativeGallery = false
     @State private var galleryAsset: PHAsset?
+    @State private var nativeLiveEnabled = false
     @StateObject private var nativeLibrary = SystemPhotosModel()
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
@@ -121,6 +122,7 @@ struct NativeCameraLab: View {
                 PaletteStyleDiagnostics.stopTracing()
                 host = nil
                 nativeCaptureStatus = ""
+                nativeLiveEnabled = false
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
                 NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
@@ -128,6 +130,14 @@ struct NativeCameraLab: View {
                                     captureThumbnail: { nativeThumbnail = $0 })
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: 14) {
+                            Button {
+                                guard let host else { return }
+                                nativeLiveEnabled = host.selectLivePhoto(!nativeLiveEnabled)
+                            } label: { Image(systemName: nativeLiveEnabled ? "livephoto" : "livephoto.slash") }
+                                .accessibilityLabel("原生模式实况照片")
+                                .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
+                            Button { host?.focusCloseOnMainCamera() } label: { Image(systemName: "viewfinder.circle") }
+                                .accessibilityLabel("主摄近摄")
                             Button { takeNativeStylePhoto() } label: { Image(systemName: "camera.aperture") }
                                 .accessibilityLabel("按当前原生风格拍照")
                             Button { host?.showStylePicker() } label: { Image(systemName: "paintpalette.fill") }
@@ -574,6 +584,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private let styledViewfinder = NativeStyleViewfinder()
     private var previewTimer: Timer?
     private var bottomShutterConnected = false
+    private var requestedLivePhoto: Bool?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -638,6 +649,73 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     private var pendingPhoto: NativeStylePhoto?
 
+    func selectLivePhoto(_ enabled: Bool) -> Bool {
+        guard pendingPhoto == nil else { return requestedLivePhoto == true }
+        guard enabled else {
+            requestedLivePhoto = false
+            captureStatus?("实况照片已关闭")
+            return false
+        }
+        guard let native, let session = PaletteStyleDiagnostics.preview(for: native)?.session,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              output.isLivePhotoCaptureSupported else {
+            captureStatus?("当前相机模式不支持实况照片")
+            return false
+        }
+        session.beginConfiguration()
+        if !session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }),
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+           let microphone = AVCaptureDevice.default(for: .audio),
+           let input = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(input) {
+            session.addInput(input)
+        }
+        if !output.isLivePhotoCaptureEnabled { output.isLivePhotoCaptureEnabled = true }
+        if output.isLivePhotoCaptureSuspended { output.isLivePhotoCaptureSuspended = false }
+        session.commitConfiguration()
+        requestedLivePhoto = output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        captureStatus?(requestedLivePhoto == true ? "实况照片已开启" : "当前相机模式不支持实况照片")
+        NativeLabLog.write(["stage":"native_live_mode","enabled":requestedLivePhoto == true,
+                            "audioInput":session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }])
+        return requestedLivePhoto == true
+    }
+
+    func focusCloseOnMainCamera() {
+        guard pendingPhoto == nil, let native, let preview = PaletteStyleDiagnostics.preview(for: native),
+              let device = preview.session?.inputs.compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
+                .first(where: { $0.hasMediaType(.video) && $0.position == .back }),
+              let main = ([device] + device.constituentDevices).first(where: {
+                  $0.deviceType == .builtInWideAngleCamera && $0.isFocusModeSupported(.continuousAutoFocus)
+              }) else {
+            captureStatus?("请切换到可对焦的后置主摄")
+            return
+        }
+        guard device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) else {
+            captureStatus?("当前后摄配置无法连续对焦")
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.deviceType == .builtInDualWideCamera,
+               let threshold = device.virtualDeviceSwitchOverVideoZoomFactors.first {
+                let firstWide = CGFloat(threshold.doubleValue)
+                device.videoZoomFactor = min(device.maxAvailableVideoZoomFactor,
+                                             max(device.minAvailableVideoZoomFactor, firstWide))
+            }
+            let point = preview.captureDevicePointConverted(fromLayerPoint: CGPoint(x: preview.bounds.midX, y: preview.bounds.midY))
+            device.focusPointOfInterest = point
+            device.focusMode = .continuousAutoFocus
+            captureStatus?(main.minimumFocusDistance > 0 ? "主摄近摄 · 最近约 \(main.minimumFocusDistance) 毫米" : "主摄近摄 · 已请求连续对焦")
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak device] in
+                guard let device else { return }
+                NativeLabLog.write(["stage":"native_close_focus","camera":(device.activePrimaryConstituent ?? device).deviceType.rawValue,
+                                    "minimumFocusDistanceMM":main.minimumFocusDistance,
+                                    "zoomFactor":device.videoZoomFactor,"continuousFocus":device.focusMode == .continuousAutoFocus,
+                                    "adjustingFocus":device.isAdjustingFocus])
+            }
+        } catch { captureStatus?(error.localizedDescription) }
+    }
+
     private func connectBottomShutter(_ native: UIViewController) {
         guard !bottomShutterConnected else { return }
         bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
@@ -676,9 +754,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
         let device = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
             .first(where: { $0.hasMediaType(.video) })
-        let mainCamera = device?.deviceType == .builtInWideAngleCamera && device?.position == .back
+        let physical = device?.activePrimaryConstituent ?? device
+        let mainCamera = physical?.deviceType == .builtInWideAngleCamera && physical?.position == .back
         let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
-        let live = liveMode > 0 && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        let wantsLive = requestedLivePhoto ?? (liveMode > 0)
+        let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        if requestedLivePhoto == true && !live {
+            status("当前实况拍摄暂不可用")
+            return
+        }
         let root = live ? URL.temporaryDirectory.appending(path: "PaletteNativeCapture-\(UUID())", directoryHint: .isDirectory) : nil
         if let root {
             do { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
@@ -738,12 +822,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         settings.maxPhotoDimensions = output.maxPhotoDimensions
         let maximumQuality = output.maxPhotoQualityPrioritization
         settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
+        settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
+        settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
         if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
             settings.enabledSemanticSegmentationMatteTypes = [.skin]
         }
         if let root { settings.livePhotoMovieFileURL = root.appending(path: "capture.mov") }
         NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
                             "deviceType":device?.deviceType.rawValue ?? "",
+                            "primaryCamera":physical?.deviceType.rawValue ?? "",
                             "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
                             "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
                             "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
