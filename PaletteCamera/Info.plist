@@ -26,6 +26,8 @@
 	<string>用于拍摄照片和视频，并将拍摄结果保存到系统照片图库。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于在录制视频时保存声音。</string>
+	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+	<true/>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>查看系统照片图库，读取你选择的照片、Live Photo和视频原始资源。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

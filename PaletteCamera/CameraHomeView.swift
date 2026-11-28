@@ -40,6 +40,38 @@ struct CameraHomeView: View {
     }
 
     var body: some View {
+        cameraInputFlows
+        .sheet(isPresented: $showNativeLab, onDismiss: { camera.start() }) {
+            NativeCameraLab(automaticOpen: openNativeStyles, requestStyles: openNativeStyles)
+        }
+        .sheet(isPresented:$showNativeThumbnails,onDismiss:{
+            Task {try? await Task.sleep(for:.milliseconds(700));camera.start()}
+        }) {NativeThumbnailLab()}
+        .onChange(of:showNativeThumbnails) {_,showing in if showing {camera.stop()}}
+        .sheet(isPresented: $showFeatureBatch) { CameraFeatureBatchView() }
+        .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
+        .sheet(isPresented: $showLibrary, onDismiss: {
+            if let asset=pendingSystemAsset {
+                pendingSystemAsset=nil
+                Task {await model.openSystemAsset(asset);if model.editor == nil {camera.start()}}
+            } else if let record=pendingRecord {
+                pendingRecord=nil
+                Task {await model.open(record)}
+            }
+        }) {
+            library
+        }
+        .alert("提示", isPresented: Binding(
+            get: { model.message != nil || camera.errorMessage != nil },
+            set: { if !$0 { model.message = nil; camera.errorMessage = nil } }
+        )) {
+            Button("知道了") { model.message = nil; camera.errorMessage = nil }
+        } message: {
+            Text(model.message ?? camera.errorMessage ?? "")
+        }
+    }
+
+    private var cameraScreen: some View {
         NavigationStack {
             ZStack {
                 viewfinder.ignoresSafeArea()
@@ -106,6 +138,10 @@ struct CameraHomeView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+
+    private var cameraLifecycle: some View {
+        cameraScreen
         .task {
             camera.onCapture = { [weak camera, weak model] data, pairedVideo in
                 guard let model else { return }
@@ -158,6 +194,10 @@ struct CameraHomeView: View {
                 pickerItem = nil
             }
         }
+    }
+
+    private var cameraInputFlows: some View {
+        cameraLifecycle
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.heic, .heif, .jpeg, .png, .tiff],
                       allowsMultipleSelection: false) { result in
@@ -170,34 +210,6 @@ struct CameraHomeView: View {
         .sheet(item: $model.editor, onDismiss: { camera.start() }) { document in
             PhotoEditorView(document: document, store: model.store,
                             renderer: model.renderer, transfer: model.transfer)
-        }
-        .sheet(isPresented: $showNativeLab, onDismiss: { camera.start() }) {
-            NativeCameraLab(automaticOpen: openNativeStyles, requestStyles: openNativeStyles)
-        }
-        .sheet(isPresented:$showNativeThumbnails,onDismiss:{
-            Task {try? await Task.sleep(for:.milliseconds(700));camera.start()}
-        }) {NativeThumbnailLab()}
-        .onChange(of:showNativeThumbnails) {_,showing in if showing {camera.stop()}}
-        .sheet(isPresented: $showFeatureBatch) { CameraFeatureBatchView() }
-        .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
-        .sheet(isPresented: $showLibrary, onDismiss: {
-            if let asset=pendingSystemAsset {
-                pendingSystemAsset=nil
-                Task {await model.openSystemAsset(asset);if model.editor == nil {camera.start()}}
-            } else if let record=pendingRecord {
-                pendingRecord=nil
-                Task {await model.open(record)}
-            }
-        }) {
-            library
-        }
-        .alert("提示", isPresented: Binding(
-            get: { model.message != nil || camera.errorMessage != nil },
-            set: { if !$0 { model.message = nil; camera.errorMessage = nil } }
-        )) {
-            Button("知道了") { model.message = nil; camera.errorMessage = nil }
-        } message: {
-            Text(model.message ?? camera.errorMessage ?? "")
         }
     }
 
