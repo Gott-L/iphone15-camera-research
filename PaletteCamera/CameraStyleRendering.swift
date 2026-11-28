@@ -141,7 +141,7 @@ final class CameraStyleRendering {
                 // The capture's gain still applies at the same pixels after the color-only edit.
                 options[.hdrGainMapImage] = gain
             } else {
-                options[.hdrImage] = try adjusted(expanded, preserveHighlights: true).settingContentHeadroom(originalHeadroom)
+                options[.hdrImage] = try adjusted(expanded, preserveHighlights: true)
             }
         }
         guard let heic = context.heifRepresentation(of: output, format: .RGBA8, colorSpace: displaySpace,
