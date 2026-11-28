@@ -54,6 +54,21 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(StyleRecipe.self, from: recipe).preset, .cool)
     }
 
+    func testSystemPhotosLinkSurvivesStoreRecreationWithoutChangingOriginal() async throws {
+        let base=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:base)}
+        let store=PhotoStore(baseDirectory:base)
+        let original=try fixture()
+        let record=try await store.create(original:original,recipe:JSONEncoder().encode(StyleRecipe()))
+        let absent=try await store.systemAssetIdentifier(for:record);XCTAssertNil(absent)
+        try await store.linkSystemAsset("test-asset/L0/001",to:record)
+        let reopened=PhotoStore(baseDirectory:base)
+        let identifier=try await reopened.systemAssetIdentifier(for:record)
+        XCTAssertEqual(identifier,"test-asset/L0/001")
+        let bytes=try await reopened.originalData(for:record);XCTAssertEqual(bytes,original)
+        let records=try await reopened.records();XCTAssertEqual(records.count,1)
+    }
+
     func testFrameworkIncludesProfileDirectories() throws {
         let bundle = try XCTUnwrap(Bundle.allFrameworks.first {
             $0.bundleURL.lastPathComponent == "StylePortCore.framework"

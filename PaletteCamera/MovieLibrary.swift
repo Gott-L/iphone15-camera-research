@@ -50,15 +50,14 @@ enum MovieLibrary {
             }.sorted { $0.date > $1.date }
     }
 
-    static func saveToPhotos(_ url: URL) async throws {
-        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-        if status == .notDetermined { status = await PHPhotoLibrary.requestAuthorization(for: .addOnly) }
-        guard status == .authorized || status == .limited else { throw PhotoStoreError.photosAccessDenied }
-        try await PHPhotoLibrary.shared().performChanges {
-            let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .video, fileURL: url, options: nil)
-        }
+    static func saveToPhotos(_ url:URL) async throws {
+        let link=url.appendingPathExtension("photos.json")
+        if FileManager.default.fileExists(atPath:link.path),
+           let data=try? Data(contentsOf:link),let existing=try? JSONDecoder().decode(String.self,from:data),!existing.isEmpty {return}
+        let identifier=try await SystemPhotos.saveMovie(url)
+        try JSONEncoder().encode(identifier).write(to:link,options:.atomic)
     }
+
 }
 
 struct MovieDetailView: View {

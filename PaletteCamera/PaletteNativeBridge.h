@@ -4,6 +4,15 @@
 @class AVCapturePhoto, AVCapturePhotoOutput, AVCapturePhotoSettings, AVCaptureVideoPreviewLayer;
 
 NS_ASSUME_NONNULL_BEGIN
+@interface PaletteThumbnailStyleProbe : NSObject
+- (instancetype)initWithLog:(void (^)(NSDictionary<NSString *,id> *))log NS_SWIFT_NAME(init(log:));
+- (void)start;
+- (void)stop;
+@property(nonatomic,readonly) NSDictionary<NSString *,id> *report;
+@property(nonatomic,readonly,nullable) id contents;
+- (CGRect)contentsRectAtIndex:(NSUInteger)index NS_SWIFT_NAME(contentsRect(at:));
+@end
+
 @interface PaletteNativeInputProbe : NSObject
 + (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(run(log:));
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(render(log:));

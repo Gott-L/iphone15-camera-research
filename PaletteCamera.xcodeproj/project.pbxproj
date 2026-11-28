@@ -135,6 +135,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "5D56AA302945BF0775953DE2";
 		};
+		"C249370D86FDF1256D8C646A" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeThumbnailLab.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"014D5F9118BE373B9F0F7B7F" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "C249370D86FDF1256D8C646A";
+		};
 		"460033BB39B0BAA264C8EFE0" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -204,6 +214,16 @@
 		"C9011D206776B1C32BE43082" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "BA065A6180C3FC110D2264D0";
+		};
+		"D399773BC27A8480FF9C4C67" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteThumbnailStyleProbe.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"7B9F101159FA7FACE31179FD" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "D399773BC27A8480FF9C4C67";
 		};
 		"1317F3627A74DEB3BF94A40B" = {
 			"isa" = "PBXFileReference";
@@ -275,6 +295,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "ED8100B4974FC028F16FA92C";
 		};
+		"F428C47829821B00D2118160" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemPhotos.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"18370CB74745836019F01626" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "F428C47829821B00D2118160";
+		};
 		"F09FDA32B58879CCC2E80A53" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -313,6 +343,7 @@
 				"271AA48EEC48504C65DC9683",
 				"BAC86E58E0D32B26C116CD26",
 				"5D56AA302945BF0775953DE2",
+				"C249370D86FDF1256D8C646A",
 				"460033BB39B0BAA264C8EFE0",
 				"3E7AA7C97C7C9CD9C0F4DD77",
 				"DF25B781B59C941240E8642C",
@@ -320,6 +351,7 @@
 				"C3659B12F5FFBBD0A258EB75",
 				"35F5549F0F10BC61CAED9A06",
 				"BA065A6180C3FC110D2264D0",
+				"D399773BC27A8480FF9C4C67",
 				"1317F3627A74DEB3BF94A40B",
 				"1A014F7220C3E13350D1FFC8",
 				"4038FAAE6132A5C94BB7E2E3",
@@ -327,6 +359,7 @@
 				"99CE1ED4E0B685BAA72313D9",
 				"1282A51B9C7B9A0931C6ECA0",
 				"ED8100B4974FC028F16FA92C",
+				"F428C47829821B00D2118160",
 				"F09FDA32B58879CCC2E80A53",
 				"26B218C7DCF93851B877590A",
 				"BDC7110A82A8726352455D9A",
@@ -351,6 +384,7 @@
 				"95ACAEBB46D4986050B699DE",
 				"C6772CC9914D08559B4FCD2F",
 				"5DA0367DE8AF224D1E74B72B",
+				"014D5F9118BE373B9F0F7B7F",
 				"F05568BD40160964E2027D66",
 				"C1F39A7E88254D3BCC07BE97",
 				"B8A78EFF37E0B2CDF94D5F20",
@@ -358,6 +392,7 @@
 				"E6191310703AB92B48FB4D8B",
 				"4B5D591CB254104907193A7C",
 				"C9011D206776B1C32BE43082",
+				"7B9F101159FA7FACE31179FD",
 				"D2D97AF5F4E53702AEA2446A",
 				"2720C2A0EF315DED53DABC23",
 				"E5403FC72D37C5DE3312696C",
@@ -365,6 +400,7 @@
 				"F4F3D42FD5469EC3E2080C5E",
 				"886366490DA6EDDEE6AAA7E1",
 				"6CF794F28B4EF5A86985A674",
+				"18370CB74745836019F01626",
 				"225A3497F005150DDBC813A4",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
@@ -763,7 +799,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "21";
+				"CURRENT_PROJECT_VERSION" = "22";
 			};
 			"name" = "Debug";
 		};
@@ -780,7 +816,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "21";
+				"CURRENT_PROJECT_VERSION" = "22";
 			};
 			"name" = "Release";
 		};

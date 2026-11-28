@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import ImageIO
+import Photos
 import UIKit
 
 struct PhotoDocument: Identifiable {
@@ -25,7 +26,7 @@ final class CaptureModel: ObservableObject {
     @Published var message: String?
     @Published var thumbnail: UIImage?
 
-    func ingest(_ data: Data, source: String, openEditor: Bool = true, pairedVideoURL: URL? = nil) async {
+    func ingest(_ data: Data, source: String, openEditor: Bool = true, pairedVideoURL: URL? = nil, saveToSystemPhotos:Bool = false) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -34,6 +35,13 @@ final class CaptureModel: ObservableObject {
             let record = try await store.create(original: data, recipe: JSONEncoder().encode(recipe))
             NativeLabLog.write(CaptureEvidence.inspect(data))
             if let pairedVideoURL { try await store.attachPairedVideo(pairedVideoURL, to: record) }
+            if saveToSystemPhotos {
+                do {
+                    let pair=try await store.pairedVideoURL(for:record)
+                    let identifier=try await PhotoStore.saveToPhotos(data:data,pairedVideoURL:pair)
+                    try await store.linkSystemAsset(identifier,to:record)
+                } catch {NativeLabLog.write(["stage":"system_photos_write_failed","error":error.localizedDescription]);message="保存到系统照片失败："+error.localizedDescription+" 本地恢复副本已保留。"}
+            }
             if openEditor {
                 editor = PhotoDocument(record: record, original: data, recipe: recipe, source: source,
                     originalFileURL: try await store.originalFileURL(for: record), pairedVideoURL: try await store.pairedVideoURL(for: record))
@@ -43,6 +51,22 @@ final class CaptureModel: ObservableObject {
         } catch {
             message = error.localizedDescription
         }
+    }
+
+    func openSystemAsset(_ asset:PHAsset) async {
+        guard !isBusy else{return}
+        isBusy=true;defer{isBusy=false}
+        do {
+            let value=try await SystemPhotos.original(asset)
+            defer {try? FileManager.default.removeItem(at:value.fileURL.deletingLastPathComponent())}
+            let recipe=StyleRecipe()
+            let record=try await store.create(original:value.data,recipe:JSONEncoder().encode(recipe))
+            if let pair=value.pairedVideo {try await store.attachPairedVideo(pair,to:record)}
+            try await store.linkSystemAsset(value.identifier,to:record)
+            editor=PhotoDocument(record:record,original:value.data,recipe:recipe,source:"系统照片 · 原始资源",
+                originalFileURL:try await store.originalFileURL(for:record),pairedVideoURL:try await store.pairedVideoURL(for:record))
+            await reloadRecords()
+        } catch {message="读取系统照片失败："+error.localizedDescription}
     }
 
     func importFile(_ url: URL) async {

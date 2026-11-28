@@ -30,7 +30,7 @@ enum PhotoStoreError: LocalizedError, Sendable {
         case .localStorageFailed:
             return "无法读写 App 内的照片记录，请检查可用存储空间后重试。"
         case .photosAccessDenied:
-            return "请在系统设置中允许此 App 向“照片”添加图片。App 不需要读取整个图库。"
+            return "请在系统设置中允许访问“照片”，以保存拍摄结果或查看图库。"
         case .photosSaveFailed:
             return "无法把这张图片添加到系统“照片”，App 内的原片仍然保留。"
         }
@@ -188,36 +188,25 @@ actor PhotoStore {
             .write(to: directory.appendingPathComponent("report.json"), options: .atomic)
     }
 
-    /// Adds exactly the caller's chosen bytes as a new asset; never reads, replaces or deletes assets.
-    static func saveToPhotos(data: Data, filename: String, pairedVideoURL: URL? = nil) async throws {
-        let format = try imageFormat(data)
-        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-        if status == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        }
-        guard status == .authorized || status == .limited else {
-            throw PhotoStoreError.photosAccessDenied
-        }
-        let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-        let safeFilename = (stem.isEmpty ? "PaletteCamera" : stem) + "." + format.fileExtension
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let options = PHAssetResourceCreationOptions()
-                options.originalFilename = safeFilename
-                options.uniformTypeIdentifier = format.identifier
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: data, options: options)
-                if let pairedVideoURL {
-                    let movie = PHAssetResourceCreationOptions()
-                    movie.originalFilename = "Palette-Live.mov"
-                    movie.shouldMoveFile = false // Keep the original pair in app storage.
-                    request.addResource(with: .pairedVideo, fileURL: pairedVideoURL, options: movie)
-                }
-            }
-        } catch {
-            throw PhotoStoreError.photosSaveFailed
-        }
+    /// Exact original bytes and native Live Photo resources enter the system library.
+    @discardableResult
+    static func saveToPhotos(data:Data,filename:String?=nil,pairedVideoURL:URL?=nil) async throws -> String {
+        try await SystemPhotos.savePhoto(data,filename:filename,pairedVideo:pairedVideoURL)
     }
+
+    func systemAssetIdentifier(for record:CaptureRecord) throws -> String? {
+        let url=try checkedDirectory(for:record).appendingPathComponent("system-photos.json")
+        guard FileManager.default.fileExists(atPath:url.path) else{return nil}
+        let record=try JSONDecoder().decode(SystemAssetLink.self,from:Data(contentsOf:url))
+        guard !record.identifier.isEmpty,record.identifier.count<=512 else{throw PhotoStoreError.invalidRecord}
+        return record.identifier
+    }
+    func linkSystemAsset(_ identifier:String,to record:CaptureRecord) throws {
+        guard !identifier.isEmpty,identifier.count<=512,!identifier.contains("\n") else{throw PhotoStoreError.invalidRecord}
+        let url=try checkedDirectory(for:record).appendingPathComponent("system-photos.json")
+        try JSONEncoder().encode(SystemAssetLink(identifier:identifier)).write(to:url,options:.atomic)
+    }
+    private struct SystemAssetLink:Codable {let identifier:String}
 
     private func checkedDirectory(for record: CaptureRecord) throws -> URL {
         guard Self.isOriginalFilename(record.originalFilename) else {
@@ -241,7 +230,7 @@ actor PhotoStore {
         }
     }
 
-    private static func imageFormat(_ data: Data) throws -> (identifier: String, fileExtension: String) {
+    static func imageFormat(_ data: Data) throws -> (identifier: String, fileExtension: String) {
         guard !data.isEmpty,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String?,

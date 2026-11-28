@@ -19,15 +19,17 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>21</string>
+	<string>22</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>用于拍摄照片，并把原片保存在此 App 内。</string>
+	<string>用于拍摄照片和视频，并将拍摄结果保存到系统照片图库。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于在录制视频时保存声音。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>查看系统照片图库，读取你选择的照片、Live Photo和视频原始资源。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>仅在你点击保存时，把所选原片或风格副本添加到系统照片。</string>
+	<string>将拍摄的原片、Live Photo和视频自动保存到系统照片图库，并保存你选择的编辑副本。</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

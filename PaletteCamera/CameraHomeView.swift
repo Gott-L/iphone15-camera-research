@@ -1,4 +1,5 @@
 import PhotosUI
+import Photos
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,6 +7,9 @@ struct CameraHomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraService()
     @StateObject private var model = CaptureModel()
+    @StateObject private var systemPhotos = SystemPhotosModel()
+    @State private var showSystemPhotos = true
+    @State private var pendingSystemAsset:PHAsset?
     @State private var exposure: Double = 0
     @State private var pickerItem: PhotosPickerItem?
     @State private var showFileImporter = false
@@ -19,6 +23,7 @@ struct CameraHomeView: View {
     @State private var countdownTask: Task<Void, Never>?
     @State private var movies: [MovieRecord] = []
     @State private var showNativeLab = false
+    @State private var showNativeThumbnails = false
     @State private var openNativeStyles = false
     @State private var showFeatureBatch = false
     @State private var showDeviceStyles = false
@@ -105,17 +110,25 @@ struct CameraHomeView: View {
             camera.onCapture = { [weak camera, weak model] data, pairedVideo in
                 guard let model else { return }
                 let source = "相机 · \(camera?.resolutionSummary ?? "实际尺寸见诊断")"
-                Task { await model.ingest(data, source: source, openEditor: false, pairedVideoURL: pairedVideo) }
+                Task { await model.ingest(data, source: source, openEditor: false, pairedVideoURL: pairedVideo, saveToSystemPhotos:true) }
             }
-            camera.onMovie = { _ in refreshMovies() }
+            camera.onMovie = { url in
+                refreshMovies()
+                Task {
+                    do {try await MovieLibrary.saveToPhotos(url);await systemPhotos.refresh(requestAccess:false)}
+                    catch {model.message="视频保存到系统照片失败："+error.localizedDescription+" 本地原片已保留。"}
+                }
+            }
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, !layoutPreview {
                 camera.start()
             }
             await model.reloadRecords()
+            await systemPhotos.refresh(requestAccess:false)
             refreshMovies()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, model.editor == nil, !showNativeLab, !showLibrary,
+            if phase == .active {Task {await systemPhotos.refresh(requestAccess:false)}}
+            if phase == .active, model.editor == nil, !showNativeLab, !showNativeThumbnails, !showLibrary,
                ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                !layoutPreview { camera.start() }
             else { camera.stop() }
@@ -128,7 +141,7 @@ struct CameraHomeView: View {
         .onChange(of: camera.mode) { _, _ in cancelCountdown() }
         .onChange(of: showLibrary) { _, showing in
             if showing { camera.stop() }
-            else if pendingRecord == nil, model.editor == nil { camera.start() }
+            else if pendingRecord == nil, pendingSystemAsset == nil, model.editor == nil { camera.start() }
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { cancelCountdown() } }
         .onDisappear { nativeComparisonTask?.cancel(); cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
@@ -161,12 +174,20 @@ struct CameraHomeView: View {
         .sheet(isPresented: $showNativeLab, onDismiss: { camera.start() }) {
             NativeCameraLab(automaticOpen: openNativeStyles, requestStyles: openNativeStyles)
         }
+        .sheet(isPresented:$showNativeThumbnails,onDismiss:{
+            Task {try? await Task.sleep(for:.milliseconds(700));camera.start()}
+        }) {NativeThumbnailLab()}
+        .onChange(of:showNativeThumbnails) {_,showing in if showing {camera.stop()}}
         .sheet(isPresented: $showFeatureBatch) { CameraFeatureBatchView() }
         .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
         .sheet(isPresented: $showLibrary, onDismiss: {
-            guard let record = pendingRecord else { return }
-            pendingRecord = nil
-            Task { await model.open(record) }
+            if let asset=pendingSystemAsset {
+                pendingSystemAsset=nil
+                Task {await model.openSystemAsset(asset);if model.editor == nil {camera.start()}}
+            } else if let record=pendingRecord {
+                pendingRecord=nil
+                Task {await model.open(record)}
+            }
         }) {
             library
         }
@@ -253,6 +274,7 @@ struct CameraHomeView: View {
                         Button("关闭摄影风格") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0);showDeviceStyles=false }
                         Button("自动验证拍前风格") { runNativeStyleComparison() }
                     }
+                    Button("验证原生新风格缩略图（实验）") {showNativeThumbnails=true}
                     Button("读取未压缩原生输入（实验）") { camera.probeUncompressedInputs() }
                     Button("iPhone 16 原生风格实验") { openNativeStyles=true;showNativeLab=true }
                     Button(camera.semanticInputsEnabled ? "关闭风格原生输入采集" : "采集风格原生输入（12MP，支持时嵌入语义图）") {
@@ -381,7 +403,7 @@ struct CameraHomeView: View {
         HStack {
             Button { showLibrary = true } label: {
                 ZStack {
-                    if let image = model.thumbnail { Image(uiImage: image).resizable().scaledToFill() }
+                    if let image = systemPhotos.thumbnail ?? model.thumbnail { Image(uiImage: image).resizable().scaledToFill() }
                     else { Image(systemName: "photo").font(.title2) }
                     if model.isBusy { ProgressView() }
                 }
@@ -419,7 +441,15 @@ struct CameraHomeView: View {
 
     private var library: some View {
         NavigationStack {
-            List {
+            VStack(spacing:0) {
+                Picker("照片来源",selection:$showSystemPhotos) {
+                    Text("系统照片").tag(true)
+                    Text("本地恢复副本").tag(false)
+                }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom,8)
+                if showSystemPhotos {
+                    SystemPhotosBrowser(library:systemPhotos) {asset in pendingSystemAsset=asset;showLibrary=false}
+                } else {
+                List {
                 if !movies.isEmpty {
                     Section("视频") {
                         ForEach(movies) { record in
@@ -446,7 +476,9 @@ struct CameraHomeView: View {
                     }
                 }
             }
-            .navigationTitle("照片与视频")
+                }
+            }
+            .navigationTitle(showSystemPhotos ? "照片与视频" : "本地恢复副本")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showLibrary = false } } }
             .task { await model.reloadRecords(); refreshMovies() }
         }
