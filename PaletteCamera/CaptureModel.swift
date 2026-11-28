@@ -126,7 +126,7 @@ final class CaptureModel: ObservableObject {
         catch { message = error.localizedDescription }
     }
 
-    nonisolated private static func makeThumbnail(_ data: Data) -> UIImage? {
+    nonisolated static func makeThumbnail(_ data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

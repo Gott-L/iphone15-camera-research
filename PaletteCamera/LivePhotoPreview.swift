@@ -30,7 +30,7 @@ struct LivePhotoPreview: View {
     }
 }
 
-private struct LivePhotoSurface: UIViewRepresentable {
+struct LivePhotoSurface: UIViewRepresentable {
     let photo: PHLivePhoto
     func makeUIView(context: Context) -> PHLivePhotoView {
         let view = PHLivePhotoView()

@@ -266,6 +266,12 @@ static NSDictionary *PaletteInputSummary(id value) {
     return nil;
 }
 
++ (NSInteger)resolvedLivePhotoMode:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id value = PaletteRead(viewfinder, @"_resolvedLivePhotoMode");
+    return [value isKindOfClass:NSNumber.class] ? [value integerValue] : -1;
+}
+
 + (NSDictionary *)inspectController:(UIViewController *)controller {
     id viewfinder = PaletteRead(controller, @"viewfinderViewController");
     id capture = PaletteRead(controller, @"captureController");

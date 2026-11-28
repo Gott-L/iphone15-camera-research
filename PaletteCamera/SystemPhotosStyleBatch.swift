@@ -300,35 +300,21 @@ final class SystemPhotosStyleBatch:ObservableObject {
             let input=data,date=asset.creationDate
             let output=try await Task.detached(priority:.utility) {try StyleBatchConversion.convert(input,date:date,livePhoto:live,schema:schema)}.value
             try Task.checkCancellation()
-            var pair:URL?;var accepted=false;var preserved=true
+            var pair:URL?;var accepted=false
             if live {
                 guard let resource=resources.first(where:{$0.type == (full == nil ? .pairedVideo : .fullSizePairedVideo)}) else{throw StyleBatchError.missingPhoto}
                 let source=root.appendingPathComponent("source.mov");try await SystemPhotos.writeResource(resource,to:source)
                 let target=root.appendingPathComponent("styled.mov")
-                let audit=try await Task.detached(priority:.utility) {() async throws -> Bool in
-                    let original=try Data(contentsOf:source,options:.mappedIfSafe)
-                    let thumbnail=try await LinearThumbnailEncoder.encode(videoURL:source)
-                    let patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail).0
-                    guard try LivePhotoVideo.preservesOriginalMedia(original,in:patched),
-                          try LivePhotoVideo.parts(of:patched).isSuperset(of:.style) else{throw StyleBatchError.invalidOutput}
-                    try patched.write(to:target,options:.atomic);return true
+                try await Task.detached(priority:.utility) {
+                    try await SystemPhotos.prepareStyledLiveMovie(source:source,target:target)
                 }.value
-                preserved=audit
                 let still=root.appendingPathComponent("styled.heic");try output.data.write(to:still,options:.atomic)
-                accepted=await checkPair(still:still,movie:target)
+                accepted=await SystemPhotos.acceptsLivePair(still:still,movie:target)
                 guard accepted else{throw NSError(domain:"PaletteStyles",code:2,userInfo:[NSLocalizedDescriptionKey:"系统未接受动态照片配对，原片保留。"])}
                 pair=target
             }
-            return Converted(root:root,photo:output.data,pair:pair,raster:output.rasterConverted,hdr:output.hdrPreserved,pairAccepted:accepted,mainMediaPreserved:preserved)
+            return Converted(root:root,photo:output.data,pair:pair,raster:output.rasterConverted,hdr:output.hdrPreserved,pairAccepted:accepted,mainMediaPreserved:true)
         } catch {try? FileManager.default.removeItem(at:root);throw error}
-    }
-    private func checkPair(still:URL,movie:URL) async -> Bool {
-        await withCheckedContinuation {continuation in
-            PHLivePhoto.request(withResourceFileURLs:[still,movie],placeholderImage:nil,targetSize:CGSize(width:320,height:320),contentMode:.aspectFit) {value,info in
-                if info[PHLivePhotoInfoIsDegradedKey] as? Bool == true {return}
-                continuation.resume(returning:value != nil)
-            }
-        }
     }
     private func save(_ data:Data,pair:URL?,source:PHAsset,album:PHAssetCollection,filename:String) async throws -> String {
         var identifier:String?

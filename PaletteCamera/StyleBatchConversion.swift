@@ -34,7 +34,13 @@ enum StyleBatchError:LocalizedError {
 enum StyleBatchConversion {
     static func hdrGainMap(_ data: Data) -> [CFString: Any]? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [CFString: Any]
+        if let apple = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [CFString: Any] {
+            return apple
+        }
+        if #available(iOS 18, *) {
+            return CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) as? [CFString: Any]
+        }
+        return nil
     }
     static func pixelSignature(_ data:Data) throws -> String {
         let image = try comparisonPixels(data)
@@ -117,7 +123,8 @@ enum StyleBatchConversion {
             }
         }
     }
-    static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16) throws -> StyleBatchOutput {
+    static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
+                        preservePhotoGraph:Bool=false) throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -125,7 +132,8 @@ enum StyleBatchConversion {
             let eligibility=StylePorter.eligibility(of:original,allowSDR:true)
             if eligibility == .addTexture || eligibility == .alreadyStyled {throw StyleBatchError.alreadyCompatible}
             var gainMap = hdrGainMap(original)
-            let extendedGraph = gainMap != nil
+            let extendedGraph = gainMap != nil || (preservePhotoGraph &&
+                StylePorter.eligibility(of: original, allowSDR: true, preservePhotoGraph: true) == .port)
             var input=original;var raster=false
             if eligibility == .unsupported {
                 if extendedGraph {

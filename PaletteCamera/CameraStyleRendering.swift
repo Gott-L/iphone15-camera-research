@@ -26,7 +26,7 @@ final class CameraStyleRendering {
     private var cachedSelection: CameraStyleSelection?
     private var cachedCube: Data?
 
-    func styled(_ image: CIImage, with selection: CameraStyleSelection) throws -> CIImage {
+    func styled(_ image: CIImage, with selection: CameraStyleSelection, preserveHighlights: Bool = false) throws -> CIImage {
         if selection.isNeutral { return image }
         if selection.cast == "Standard" {
             // The iPhone 15 proxy returns an almost identity table for this cast,
@@ -62,7 +62,7 @@ final class CameraStyleRendering {
         filter.cubeDimension = 17
         filter.cubeData = cachedCube
         filter.colorSpace = linearSpace
-        filter.extrapolate = false
+        filter.extrapolate = preserveHighlights
         guard let output = filter.outputImage else { throw StyleRenderError.renderFailed }
         return try Self.finishColor(output, with: selection)
     }
@@ -92,16 +92,35 @@ final class CameraStyleRendering {
         return picture
     }
 
-    func still(_ data: Data, selection: CameraStyleSelection) throws -> Data {
+    func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
+               mainCamera: Bool = false, skinMatte: CIImage? = nil) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
         var metadata = image.properties
+        let orientation = (metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.int32Value ?? 1
         metadata[kCGImagePropertyOrientation as String] = 1
-        let output = try styled(image, with: selection).settingProperties(metadata)
+        let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
+        let noiseLevel = nativeCapture && mainCamera && iso >= 320 ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
+        let skin = selection.isMonochrome ? nil : skinMatte?.oriented(forExifOrientation: orientation)
+        func adjusted(_ input: CIImage, preserveHighlights: Bool) throws -> CIImage {
+            let cleaned = Self.denoise(input, level: noiseLevel)
+            let styledImage = try styled(cleaned, with: selection, preserveHighlights: preserveHighlights)
+            return Self.protectSkin(styledImage, baseline: cleaned, mask: skin)
+        }
+        let output = try adjusted(image, preserveHighlights: false).settingProperties(metadata)
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        var options: [CIImageRepresentationOption: Any] = [quality: 0.98]
+        var originalHeadroom: Float = 1
+        if #available(iOS 18, *), nativeCapture,
+           let expanded = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+           expanded.contentHeadroom > 1.01 {
+            originalHeadroom = expanded.contentHeadroom
+            options[.hdrImage] = try adjusted(expanded, preserveHighlights: true)
+        }
         guard let heic = context.heifRepresentation(of: output, format: .RGBA8, colorSpace: displaySpace,
-                                                     options: [quality: 0.98]) else {
+                                                     options: options) else {
             throw StyleRenderError.renderFailed
         }
         guard let decoded = CGImageSourceCreateWithData(heic as CFData, nil),
@@ -114,7 +133,43 @@ final class CameraStyleRendering {
             logComparison(stage: "camera_software_style_still_pixels", source: image,
                           result: written, selection: selection)
         }
+        if nativeCapture {
+            var outputHeadroom: Float = 1
+            if #available(iOS 18, *) {
+                outputHeadroom = CIImage(data: heic, options: [.expandToHDR: true])?.contentHeadroom ?? 1
+            }
+            NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
+                                "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,
+                                "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
+        }
         return heic
+    }
+
+    static func denoise(_ image: CIImage, level: Float) -> CIImage {
+        guard level > 0 else { return image }
+        let filter = CIFilter.noiseReduction()
+        filter.inputImage = image.clampedToExtent()
+        filter.noiseLevel = level
+        filter.sharpness = 0.22
+        return filter.outputImage?.cropped(to: image.extent) ?? image
+    }
+
+    static func protectSkin(_ styled: CIImage, baseline: CIImage, mask: CIImage?) -> CIImage {
+        guard let mask, mask.extent.width > 0, mask.extent.height > 0 else { return styled }
+        let aligned = mask.transformed(by: .init(translationX: -mask.extent.minX, y: -mask.extent.minY))
+            .transformed(by: .init(scaleX: styled.extent.width / mask.extent.width,
+                                   y: styled.extent.height / mask.extent.height))
+            .transformed(by: .init(translationX: styled.extent.minX, y: styled.extent.minY))
+        let weight = CIFilter.colorMatrix()
+        weight.inputImage = aligned
+        weight.rVector = CIVector(x: 0.28, y: 0, z: 0, w: 0)
+        weight.gVector = CIVector(x: 0, y: 0.28, z: 0, w: 0)
+        weight.bVector = CIVector(x: 0, y: 0, z: 0.28, w: 0)
+        let blend = CIFilter.blendWithMask()
+        blend.inputImage = baseline
+        blend.backgroundImage = styled
+        blend.maskImage = weight.outputImage
+        return blend.outputImage?.cropped(to: styled.extent) ?? styled
     }
 
     private func logComparison(stage: String, source: CIImage, result: CIImage, selection: CameraStyleSelection) {

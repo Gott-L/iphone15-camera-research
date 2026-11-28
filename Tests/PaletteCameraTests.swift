@@ -11,6 +11,38 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testNativeStyledCaptureIsEditableAndKeepsItsRenderedPixels() throws {
+        let original = try fixture(orientation: 6)
+        let rendered = try CameraStyleRendering().still(original, selection: .init(tone: 0.45),
+                                                       nativeCapture: true, mainCamera: true)
+        let photo = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
+        XCTAssertEqual(StylePorter.eligibility(of: photo.data, allowSDR: true), .addTexture)
+        XCTAssertEqual(try StyleBatchConversion.pixelSignature(photo.data),
+                       try StyleBatchConversion.pixelSignature(rendered))
+    }
+
+    func testSkinProtectionIsLimitedToTheMatte() throws {
+        let extent = CGRect(x: 0, y: 0, width: 8, height: 4)
+        let styled = CIImage(color: CIColor(red: 0.7, green: 0.2, blue: 0.1)).cropped(to: extent)
+        let baseline = CIImage(color: CIColor(red: 0.45, green: 0.31, blue: 0.24)).cropped(to: extent)
+        let mask = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4))
+            .composited(over: CIImage(color: .black).cropped(to: extent))
+        let result = CameraStyleRendering.protectSkin(styled, baseline: baseline, mask: mask)
+        let context = CIContext()
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        func rgb(_ image: CIImage, at x: CGFloat) -> [UInt8] {
+            var values = [UInt8](repeating: 0, count: 4)
+            values.withUnsafeMutableBytes { bytes in
+                context.render(image, toBitmap: bytes.baseAddress!, rowBytes: 4,
+                               bounds: CGRect(x: x, y: 1, width: 1, height: 1), format: .RGBA8, colorSpace: colorSpace)
+            }
+            return Array(values.prefix(3))
+        }
+        XCTAssertEqual(rgb(result, at: 6), rgb(styled, at: 6))
+        XCTAssertLessThan(rgb(result, at: 1)[0], rgb(styled, at: 1)[0])
+        XCTAssertGreaterThan(rgb(result, at: 1)[0], rgb(baseline, at: 1)[0])
+    }
+
     func testStandardPaletteChangesMidtonesAndChromaIndependently() throws {
         let renderer = CameraStyleRendering()
         let context = CIContext()

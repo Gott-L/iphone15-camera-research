@@ -1,5 +1,8 @@
 import AVFoundation
 import Combine
+import CoreImage
+import Photos
+import StylePortCore
 import SwiftUI
 import UIKit
 
@@ -12,6 +15,10 @@ struct NativeCameraLab: View {
     @State private var lastCommandID: String?
     @State private var host: NativeCameraHost?
     @State private var nativeCaptureStatus = ""
+    @State private var nativeThumbnail: UIImage?
+    @State private var showNativeGallery = false
+    @State private var galleryAsset: PHAsset?
+    @StateObject private var nativeLibrary = SystemPhotosModel()
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
     @StateObject private var metadataAudit = NativeMetadataAudit()
@@ -117,7 +124,8 @@ struct NativeCameraLab: View {
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
                 NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
-                                    captureStatus: { nativeCaptureStatus = $0 })
+                                    captureStatus: { nativeCaptureStatus = $0 },
+                                    captureThumbnail: { nativeThumbnail = $0 })
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: 14) {
                             Button { takeNativeStylePhoto() } label: { Image(systemName: "camera.aperture") }
@@ -129,6 +137,39 @@ struct NativeCameraLab: View {
                         }.font(.title2).tint(.yellow).padding(12).background(.black.opacity(0.65), in: Capsule())
                             .padding(.top, 54).padding(.trailing, 12)
                     }
+                    .overlay(alignment: .bottomLeading) {
+                        Button {
+                            galleryAsset = nil
+                            showNativeGallery = true
+                            log(["stage":"native_gallery_opened","hasThumbnail":nativeThumbnail != nil || nativeLibrary.thumbnail != nil])
+                        } label: {
+                            Group {
+                                if let image = nativeThumbnail ?? nativeLibrary.thumbnail {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                } else {
+                                    Image(systemName: "photo.on.rectangle").font(.title3)
+                                }
+                            }
+                            .frame(width: 50, height: 50)
+                            .background(.black.opacity(0.75))
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("原生相机相册")
+                        .accessibilityValue(nativeThumbnail != nil || nativeLibrary.thumbnail != nil ? "有最近照片" : "")
+                        .padding(.leading, 22).padding(.bottom, 30)
+                    }
+                    .sheet(isPresented: $showNativeGallery) {
+                        NavigationStack {
+                            SystemPhotosBrowser(library: nativeLibrary) { galleryAsset = $0 }
+                                .navigationTitle("照片与视频")
+                                .toolbar { ToolbarItem(placement: .confirmationAction) {
+                                    Button("完成") { showNativeGallery = false }
+                                } }
+                                .navigationDestination(item: $galleryAsset) { NativeGalleryPhoto(asset: $0) }
+                        }
+                    }
                     .overlay(alignment: .topLeading) {
                         if !nativeCaptureStatus.isEmpty {
                             Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
@@ -137,6 +178,7 @@ struct NativeCameraLab: View {
                         }
                     }
                     .task {
+                        await nativeLibrary.refresh(requestAccess: false)
                         guard requestStyles else { return }
                         try? await Task.sleep(for: .seconds(2))
                         host?.showStylePicker()
@@ -476,14 +518,47 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
     let hostReady: (NativeCameraHost) -> Void
     let close: () -> Void
     let captureStatus: (String) -> Void
+    let captureThumbnail: (UIImage) -> Void
     func makeUIViewController(context: Context) -> UIViewController {
         let host = NativeCameraHost()
         host.close = close
         host.captureStatus = captureStatus
+        host.captureThumbnail = captureThumbnail
         DispatchQueue.main.async { hostReady(host) }
         return host
     }
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) { }
+}
+
+private struct NativeGalleryPhoto: View {
+    let asset: PHAsset
+    @State private var image: UIImage?
+    @State private var livePhoto: PHLivePhoto?
+    @State private var loaded = false
+
+    var body: some View {
+        Group {
+            if let livePhoto {
+                LivePhotoSurface(photo: livePhoto).accessibilityLabel("实况照片预览")
+            } else if let image {
+                Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("系统照片预览")
+            } else if loaded {
+                ContentUnavailableView("无法读取照片", systemImage: "photo")
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("照片预览")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: asset.localIdentifier) {
+            image = await SystemPhotos.thumbnail(asset, size: CGSize(width: 1800, height: 1800), fullPreview: true)
+            loaded = true
+            if asset.mediaSubtypes.contains(.photoLive) {
+                livePhoto = await SystemPhotos.livePhoto(asset)
+            }
+        }
+    }
 }
 
 // A UIKit container supplies explicit containment, edge constraints and an exit
@@ -491,6 +566,7 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     var close: (() -> Void)?
     var captureStatus: ((String) -> Void)?
+    var captureThumbnail: ((UIImage) -> Void)?
     private var native: UIViewController?
     private var installed = false
     private var styleTimer: Timer?
@@ -514,7 +590,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        guard !installed else { return }
+        if installed { startPreviewUpdates(); return }
         installed = true
         snapshot(stage: "host_visible_before_native_init")
         DispatchQueue.main.async { [weak self] in self?.installNative() }
@@ -533,6 +609,18 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             child.view.topAnchor.constraint(equalTo: view.topAnchor), child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
         child.didMove(toParent: self)
+        startPreviewUpdates()
+        view.layoutIfNeeded()
+        NativeLabLog.write(PaletteStyleDiagnostics.inventory())
+        inspectStyles()
+        snapshot(stage: "native_embedded")
+        for seconds in [1.0, 3.0, 8.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.snapshot(stage: "native_after_\(Int(seconds))s") }
+        }
+    }
+
+    private func startPreviewUpdates() {
+        guard previewTimer == nil else { return }
         previewTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             guard let self, let native = self.native,
                   let layer = PaletteStyleDiagnostics.preview(for: native) else {
@@ -546,13 +634,6 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             }
             self.styledViewfinder.update(layer, selection: look)
         }
-        view.layoutIfNeeded()
-        NativeLabLog.write(PaletteStyleDiagnostics.inventory())
-        inspectStyles()
-        snapshot(stage: "native_embedded")
-        for seconds in [1.0, 3.0, 8.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.snapshot(stage: "native_after_\(Int(seconds))s") }
-        }
     }
 
     private var pendingPhoto: NativeStylePhoto?
@@ -560,7 +641,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private func connectBottomShutter(_ native: UIViewController) {
         guard !bottomShutterConnected else { return }
         bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
-            guard let self, let look = self.styledViewfinder.presentedSelection, !look.isNeutral else { return false }
+            guard let self, let native = self.native else { return false }
+            let look = self.styledViewfinder.presentedSelection ?? self.selectedLook(native) ?? .init()
             self.captureStyledPhoto(look, source: "bottom") { [weak self] message in self?.captureStatus?(message) }
             return true
         }, in: native)
@@ -592,27 +674,79 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             NativeLabLog.write(["stage":"native_style_shutter_unavailable","source":source])
             return
         }
-        let job = NativeStylePhoto { [weak self] data, error in
+        let device = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+            .first(where: { $0.hasMediaType(.video) })
+        let mainCamera = device?.deviceType == .builtInWideAngleCamera && device?.position == .back
+        let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
+        let live = liveMode > 0 && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        let root = live ? URL.temporaryDirectory.appending(path: "PaletteNativeCapture-\(UUID())", directoryHint: .isDirectory) : nil
+        if let root {
+            do { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
+            catch { status(error.localizedDescription); return }
+        }
+        let job = NativeStylePhoto { [weak self] data, skin, movie, error in
             Task { @MainActor in
-                defer { self?.pendingPhoto = nil }
+                defer {
+                    self?.pendingPhoto = nil
+                    if let root { try? FileManager.default.removeItem(at: root) }
+                }
                 do {
                     if let error { throw error }
                     guard let data else { throw StyleRenderError.renderFailed }
-                    let copy = try await Task.detached(priority: .userInitiated) {
-                        try CameraStyleRendering().still(data, selection: look)
+                    guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
+                    let editable = try await Task.detached(priority: .userInitiated) {
+                        NativeLabLog.write(CaptureEvidence.inspect(data))
+                        let rendered = try CameraStyleRendering().still(data, selection: look, nativeCapture: true,
+                                                                         mainCamera: mainCamera, skinMatte: skin)
+                        guard let movie, let root else {
+                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
+                            return (image.data, nil as URL?, image.hdrPreserved, true)
+                        }
+                        let target = root.appending(path: "styled.mov")
+                        try await SystemPhotos.prepareStyledLiveMovie(source: movie, target: target)
+                        let still = root.appending(path: "styled.heic")
+                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
+                            try image.data.write(to: still, options: .atomic)
+                            if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
+                                return (image.data, target, image.hdrPreserved, true)
+                            }
+                        }
+                        let compatible = try StyleBatchConversion.convert(data, date: nil, livePhoto: true, preservePhotoGraph: true)
+                        try compatible.data.write(to: still, options: .atomic)
+                        guard await SystemPhotos.acceptsLivePair(still: still, movie: target) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        return (compatible.data, target, compatible.hdrPreserved, false)
                     }.value
-                    _ = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: copy)
-                    status("已保存 · 原片已归档")
+                    let identifier = try await SystemPhotos.savePhoto(editable.0, filename: "PaletteStyleCapture-\(UUID()).heic",
+                                                                      pairedVideo: editable.1)
+                    if let thumbnail = CaptureModel.makeThumbnail(editable.0) { self?.captureThumbnail?(thumbnail) }
+                    status(live ? (editable.3 ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
+                                : "已保存可调色照片")
                     NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
-                                        "tone":look.tone,"color":look.color,"intensity":look.intensity])
+                                        "tone":look.tone,"color":look.color,"intensity":look.intensity,
+                                        "live":live,"hdrPreserved":editable.2,"captureLookBakedIntoStill":editable.3,
+                                        "assetToken":SystemPhotos.token(identifier),"assetsWritten":1])
                 } catch {
                     status(error.localizedDescription)
                     NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
                 }
             }
         }
-        let settings = AVCapturePhotoSettings()
+        let settings = output.availablePhotoCodecTypes.contains(.hevc)
+            ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
         settings.maxPhotoDimensions = output.maxPhotoDimensions
+        let maximumQuality = output.maxPhotoQualityPrioritization
+        settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
+        if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
+            settings.enabledSemanticSegmentationMatteTypes = [.skin]
+        }
+        if let root { settings.livePhotoMovieFileURL = root.appending(path: "capture.mov") }
+        NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
+                            "deviceType":device?.deviceType.rawValue ?? "",
+                            "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
+                            "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
+                            "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
         if let previewConnection = preview.connection {
             let rotation = previewConnection.videoRotationAngle
             if connection.videoRotationAngle != rotation, connection.isVideoRotationAngleSupported(rotation) {
@@ -807,18 +941,27 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
 }
 
 private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
-    private let finish: (Data?, Error?) -> Void
+    private let finish: (Data?, CIImage?, URL?, Error?) -> Void
     private var photoData: Data?
+    private var skin: CIImage?
+    private var movie: URL?
     private var processingError: Error?
 
-    init(finish: @escaping (Data?, Error?) -> Void) { self.finish = finish }
+    init(finish: @escaping (Data?, CIImage?, URL?, Error?) -> Void) { self.finish = finish }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         photoData = photo.fileDataRepresentation()
-        processingError = error
+        if let matte = photo.semanticSegmentationMatte(for: .skin) { skin = CIImage(cvPixelBuffer: matte.mattingImage) }
+        if let error { processingError = error }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+                     duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if let error { processingError = error }
+        else { movie = outputFileURL }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        finish(photoData, error ?? processingError)
+        finish(photoData, skin, movie, error ?? processingError)
     }
 }

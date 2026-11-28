@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import CryptoKit
 import Photos
+import StylePortCore
 import SwiftUI
 
 /// Photos is the shared media library. Local files are editing/recovery copies.
@@ -41,6 +42,36 @@ enum SystemPhotos {
         NativeLabLog.write(["stage":"system_photos_write","assetToken":token(identifier),"photoSHA256":hash(data),"photoBytes":data.count,"pairedVideo":pairedVideo != nil,"destination":"PHPhotoLibrary"])
         return identifier
     }
+    static func prepareStyledLiveMovie(source:URL,target:URL) async throws {
+        let original=try Data(contentsOf:source,options:.mappedIfSafe)
+        let thumbnail=try await LinearThumbnailEncoder.encode(videoURL:source)
+        let patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail).0
+        guard try LivePhotoVideo.preservesOriginalMedia(original,in:patched),
+              try LivePhotoVideo.parts(of:patched).isSuperset(of:.style) else { throw StyleBatchError.invalidOutput }
+        try patched.write(to:target,options:.atomic)
+    }
+
+    static func acceptsLivePair(still:URL,movie:URL) async -> Bool {
+        await withCheckedContinuation {continuation in
+            PHLivePhoto.request(withResourceFileURLs:[still,movie],placeholderImage:nil,targetSize:CGSize(width:320,height:320),contentMode:.aspectFit) {value,info in
+                if info[PHLivePhotoInfoIsDegradedKey] as? Bool == true {return}
+                continuation.resume(returning:value != nil)
+            }
+        }
+    }
+
+    static func livePhoto(_ asset: PHAsset) async -> PHLivePhoto? {
+        await withCheckedContinuation { continuation in
+            let options = PHLivePhotoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestLivePhoto(for: asset, targetSize: CGSize(width: 1300, height: 1300),
+                                                      contentMode: .aspectFit, options: options) { photo, info in
+                if info?[PHImageResultIsDegradedKey] as? Bool == true { return }
+                continuation.resume(returning: photo)
+            }
+        }
+    }
     static func saveMovie(_ url:URL) async throws -> String {
         try await authorizeAdding()
         let fingerprint=try await Task.detached(priority:.utility) {try Self.fingerprint(url)}.value
@@ -53,12 +84,13 @@ enum SystemPhotos {
         NativeLabLog.write(fingerprint.merging(["stage":"system_photos_movie_write","assetToken":token(identifier),"destination":"PHPhotoLibrary"]){_,new in new})
         return identifier
     }
-    static func thumbnail(_ asset:PHAsset,size:CGSize) async -> UIImage? {
+    static func thumbnail(_ asset:PHAsset,size:CGSize, fullPreview:Bool=false) async -> UIImage? {
         await Task.detached(priority:.utility) {
-            let options=PHImageRequestOptions();options.isSynchronous=true;options.deliveryMode = .fastFormat
-            options.resizeMode = .fast;options.isNetworkAccessAllowed=false
+            let options=PHImageRequestOptions();options.isSynchronous=true
+            options.deliveryMode = fullPreview ? .highQualityFormat : .fastFormat
+            options.resizeMode = .fast;options.isNetworkAccessAllowed=fullPreview
             var image:UIImage?
-            PHImageManager.default().requestImage(for:asset,targetSize:size,contentMode:.aspectFill,options:options) { value,_ in image=value }
+            PHImageManager.default().requestImage(for:asset,targetSize:size,contentMode:fullPreview ? .aspectFit : .aspectFill,options:options) { value,_ in image=value }
             return image
         }.value
     }
