@@ -61,6 +61,15 @@ static BOOL PaletteVoidMethod(id object, SEL selector, NSUInteger args) {
     return signature && signature.numberOfArguments == args && strcmp(signature.methodReturnType, "v") == 0;
 }
 
+static char PaletteStillShutterHandlerKey;
+static IMP PaletteOriginalStillShutter;
+
+static BOOL PaletteCaptureStill(id viewfinder, SEL selector) {
+    BOOL (^handler)(void) = objc_getAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey);
+    if (NSThread.isMainThread && handler && handler()) return YES;
+    return ((BOOL (*)(id, SEL))PaletteOriginalStillShutter)(viewfinder, selector);
+}
+
 static __weak id PaletteTraceViewfinder;
 static __weak id PaletteTraceCapture;
 static __weak id PaletteTraceSession;
@@ -205,6 +214,30 @@ static NSDictionary *PaletteInputSummary(id value) {
 + (AVCaptureVideoPreviewLayer *)previewForController:(UIViewController *)controller {
     id layer = PaletteRead(PaletteRead(controller, @"captureController"), @"videoPreviewLayer");
     return [layer isKindOfClass:AVCaptureVideoPreviewLayer.class] ? layer : nil;
+}
+
++ (BOOL)setStillShutterHandler:(BOOL (^)(void))handler controller:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    Class cls = NSClassFromString(@"CAMViewfinderViewController");
+    if (!cls || ![viewfinder isKindOfClass:cls]) return NO;
+    if (!handler) {
+        objc_setAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return YES;
+    }
+    // The native controller has already resolved photo mode and countdown at this point.
+    SEL selector = NSSelectorFromString(@"_captureStillImageWithCurrentSettings");
+    Method method = class_getInstanceMethod(cls, selector);
+    NSMethodSignature *signature = [viewfinder methodSignatureForSelector:selector];
+    if (!method || signature.numberOfArguments != 2 ||
+        strcmp(signature.methodReturnType, @encode(BOOL)) != 0 ||
+        [viewfinder methodForSelector:selector] != method_getImplementation(method)) return NO;
+    if (!PaletteOriginalStillShutter) {
+        PaletteOriginalStillShutter = method_getImplementation(method);
+        method_setImplementation(method, (IMP)PaletteCaptureStill);
+    }
+    if (method_getImplementation(method) != (IMP)PaletteCaptureStill) return NO;
+    objc_setAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey, handler, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return YES;
 }
 
 + (NSDictionary *)selectedLook:(UIViewController *)controller {

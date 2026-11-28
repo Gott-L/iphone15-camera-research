@@ -116,7 +116,8 @@ struct NativeCameraLab: View {
                 nativeCaptureStatus = ""
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
-                NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false })
+                NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
+                                    captureStatus: { nativeCaptureStatus = $0 })
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: 14) {
                             Button { takeNativeStylePhoto() } label: { Image(systemName: "camera.aperture") }
@@ -474,9 +475,11 @@ enum NativeLabLog {
 private struct NativeCameraSurface: UIViewControllerRepresentable {
     let hostReady: (NativeCameraHost) -> Void
     let close: () -> Void
+    let captureStatus: (String) -> Void
     func makeUIViewController(context: Context) -> UIViewController {
         let host = NativeCameraHost()
         host.close = close
+        host.captureStatus = captureStatus
         DispatchQueue.main.async { hostReady(host) }
         return host
     }
@@ -487,12 +490,14 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 // gesture independently of private control layout. No overlay steals native buttons.
 final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     var close: (() -> Void)?
+    var captureStatus: ((String) -> Void)?
     private var native: UIViewController?
     private var installed = false
     private var styleTimer: Timer?
     private var lastStyleData: Data?
     private let styledViewfinder = NativeStyleViewfinder()
     private var previewTimer: Timer?
+    private var bottomShutterConnected = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -530,9 +535,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         child.didMove(toParent: self)
         previewTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             guard let self, let native = self.native,
-                  let layer = PaletteStyleDiagnostics.preview(for: native),
-                  let look = self.selectedLook(native) else {
+                  let layer = PaletteStyleDiagnostics.preview(for: native) else {
                 self?.styledViewfinder.stop()
+                return
+            }
+            self.connectBottomShutter(native)
+            guard let look = self.selectedLook(native) else {
+                self.styledViewfinder.stop()
                 return
             }
             self.styledViewfinder.update(layer, selection: look)
@@ -548,6 +557,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     private var pendingPhoto: NativeStylePhoto?
 
+    private func connectBottomShutter(_ native: UIViewController) {
+        guard !bottomShutterConnected else { return }
+        bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
+            guard let self, let look = self.styledViewfinder.presentedSelection, !look.isNeutral else { return false }
+            self.captureStyledPhoto(look, source: "bottom") { [weak self] message in self?.captureStatus?(message) }
+            return true
+        }, in: native)
+        if bottomShutterConnected { NativeLabLog.write(["stage":"native_bottom_shutter_connected"]) }
+    }
+
     private func selectedLook(_ controller: UIViewController) -> CameraStyleSelection? {
         guard let values = PaletteStyleDiagnostics.selectedLook(in: controller),
               let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
@@ -556,15 +575,21 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func takeStylePhoto(status: @escaping (String) -> Void) {
+        guard let native, let look = styledViewfinder.presentedSelection ?? selectedLook(native) else {
+            status("当前模式未提供摄影风格")
+            return
+        }
+        captureStyledPhoto(look, source: "styleButton", status: status)
+    }
+
+    private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, status: @escaping (String) -> Void) {
         guard pendingPhoto == nil else { return }
-        guard let native, let look = selectedLook(native),
-              let session = PaletteStyleDiagnostics.preview(for: native)?.session, session.isRunning,
+        guard let native, let preview = PaletteStyleDiagnostics.preview(for: native),
+              let session = preview.session, session.isRunning,
               let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
-              output.connection(with: .video)?.isActive == true else {
-            status("当前模式未提供风格或照片输出")
-            NativeLabLog.write(["stage":"native_style_shutter_unavailable",
-                                "lookAvailable":native.flatMap { PaletteStyleDiagnostics.selectedLook(in: $0) } != nil,
-                                "outputs":native.flatMap { PaletteStyleDiagnostics.preview(for: $0)?.session }?.outputs.map { String(describing: type(of: $0)) } ?? []])
+              let connection = output.connection(with: .video), connection.isActive else {
+            status("当前模式未提供照片输出")
+            NativeLabLog.write(["stage":"native_style_shutter_unavailable","source":source])
             return
         }
         let job = NativeStylePhoto { [weak self] data, error in
@@ -578,7 +603,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     }.value
                     _ = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: copy)
                     status("已保存 · 原片已归档")
-                    NativeLabLog.write(["stage":"native_style_shutter_saved","cast":look.cast,"tone":look.tone,"color":look.color])
+                    NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
+                                        "tone":look.tone,"color":look.color,"intensity":look.intensity])
                 } catch {
                     status(error.localizedDescription)
                     NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
@@ -587,6 +613,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
         let settings = AVCapturePhotoSettings()
         settings.maxPhotoDimensions = output.maxPhotoDimensions
+        if let previewConnection = preview.connection {
+            let rotation = previewConnection.videoRotationAngle
+            if connection.videoRotationAngle != rotation, connection.isVideoRotationAngleSupported(rotation) {
+                connection.videoRotationAngle = rotation
+            }
+            if connection.isVideoMirroringSupported, connection.isVideoMirrored != previewConnection.isVideoMirrored {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = previewConnection.isVideoMirrored
+            }
+        }
         pendingPhoto = job
         status("正在拍摄")
         output.capturePhoto(with: settings, delegate: job)
@@ -640,6 +676,10 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         super.viewDidDisappear(animated)
         previewTimer?.invalidate()
         previewTimer = nil
+        if let native, bottomShutterConnected {
+            _ = PaletteStyleDiagnostics.setStillShutterHandler(nil, in: native)
+            bottomShutterConnected = false
+        }
         styledViewfinder.stop()
         UIApplication.shared.isIdleTimerDisabled = false
         styleTimer?.invalidate()
@@ -668,6 +708,8 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
     private weak var session: AVCaptureSession?
     private var style: CameraStyleSelection?
     private var audited: CameraStyleSelection?
+    private var lastAudit = 0.0
+    private(set) var presentedSelection: CameraStyleSelection?
     private var lastFrame = 0.0
     private var lastAttempt = 0.0
 
@@ -722,6 +764,7 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
         lock.withLock { style = nil }
         overlay.removeFromSuperlayer()
         overlay.contents = nil
+        presentedSelection = nil
         if let session, session.outputs.contains(output) { session.removeOutput(output) }
         session = nil
     }
@@ -733,8 +776,12 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
               delivery.wait(timeout: .now()) == .success else { return }
         lastFrame = now
         do {
-            let first = audited?.cast != selection.cast
-            let image = try renderer.preview(buffer, selection: selection, audit: first)
+            let audit = audited?.cast != selection.cast || (audited != selection && now - lastAudit >= 0.6)
+            let image = try renderer.preview(buffer, selection: selection, audit: audit)
+            if audit {
+                audited = selection
+                lastAudit = now
+            }
             DispatchQueue.main.async { [weak self, delivery] in
                 defer { delivery.signal() }
                 guard let self, self.lock.withLock({ self.style }) == selection,
@@ -743,9 +790,12 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
                 CATransaction.setDisableActions(true)
                 self.overlay.contents = image
                 CATransaction.commit()
-                if first { NativeLabLog.write(["stage":"native_viewfinder_presented","cast":selection.cast]) }
+                self.presentedSelection = selection
+                if audit {
+                    NativeLabLog.write(["stage":"native_viewfinder_presented","cast":selection.cast,
+                                        "tone":selection.tone,"color":selection.color,"intensity":selection.intensity])
+                }
             }
-            audited = selection
         } catch {
             delivery.signal()
             if audited != selection {

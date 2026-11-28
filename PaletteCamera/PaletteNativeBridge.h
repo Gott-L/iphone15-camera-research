@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)inspectController:(UIViewController *)controller NS_SWIFT_NAME(inspect(controller:));
 + (nullable AVCaptureVideoPreviewLayer *)previewForController:(UIViewController *)controller NS_SWIFT_NAME(preview(for:));
 + (nullable NSDictionary<NSString *,id> *)selectedLook:(UIViewController *)controller NS_SWIFT_NAME(selectedLook(in:));
++ (BOOL)setStillShutterHandler:(nullable BOOL (^)(void))handler
+                    controller:(UIViewController *)controller NS_SWIFT_NAME(setStillShutterHandler(_:in:));
 + (NSDictionary<NSString *, id> *)inventory NS_SWIFT_NAME(inventory());
 + (NSDictionary<NSString *, id> *)refreshController:(UIViewController *)controller NS_SWIFT_NAME(refresh(controller:));
 + (void)startTracingController:(UIViewController *)controller NS_SWIFT_NAME(startTracing(controller:));
