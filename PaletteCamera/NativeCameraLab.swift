@@ -491,6 +491,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private var installed = false
     private var styleTimer: Timer?
     private var lastStyleData: Data?
+    private let styledViewfinder = NativeStyleViewfinder()
+    private var previewTimer: Timer?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -526,6 +528,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             child.view.topAnchor.constraint(equalTo: view.topAnchor), child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
         child.didMove(toParent: self)
+        previewTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self, let native = self.native,
+                  let layer = PaletteStyleDiagnostics.preview(for: native),
+                  let look = self.selectedLook(native) else {
+                self?.styledViewfinder.stop()
+                return
+            }
+            self.styledViewfinder.update(layer, selection: look)
+        }
         view.layoutIfNeeded()
         NativeLabLog.write(PaletteStyleDiagnostics.inventory())
         inspectStyles()
@@ -537,11 +548,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     private var pendingPhoto: NativeStylePhoto?
 
+    private func selectedLook(_ controller: UIViewController) -> CameraStyleSelection? {
+        guard let values = PaletteStyleDiagnostics.selectedLook(in: controller),
+              let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
+              let color = values["colorBias"] as? Double, let intensity = values["castIntensity"] as? Double else { return nil }
+        return CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity)
+    }
+
     func takeStylePhoto(status: @escaping (String) -> Void) {
         guard pendingPhoto == nil else { return }
-        guard let native, let values = PaletteStyleDiagnostics.selectedLook(in: native),
-              let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
-              let color = values["colorBias"] as? Double, let intensity = values["castIntensity"] as? Double,
+        guard let native, let look = selectedLook(native),
               let session = PaletteStyleDiagnostics.preview(for: native)?.session, session.isRunning,
               let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
               output.connection(with: .video)?.isActive == true else {
@@ -551,7 +567,6 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                 "outputs":native.flatMap { PaletteStyleDiagnostics.preview(for: $0)?.session }?.outputs.map { String(describing: type(of: $0)) } ?? []])
             return
         }
-        let look = CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity)
         let job = NativeStylePhoto { [weak self] data, error in
             Task { @MainActor in
                 defer { self?.pendingPhoto = nil }
@@ -563,7 +578,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     }.value
                     _ = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: copy)
                     status("已保存 · 原片已归档")
-                    NativeLabLog.write(["stage":"native_style_shutter_saved","cast":cast,"tone":tone,"color":color])
+                    NativeLabLog.write(["stage":"native_style_shutter_saved","cast":look.cast,"tone":look.tone,"color":look.color])
                 } catch {
                     status(error.localizedDescription)
                     NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
@@ -623,6 +638,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        previewTimer?.invalidate()
+        previewTimer = nil
+        styledViewfinder.stop()
         UIApplication.shared.isIdleTimerDisabled = false
         styleTimer?.invalidate()
         styleTimer = nil
@@ -637,6 +655,105 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     @objc private func accessibleExit() -> Bool { close?(); return true }
+}
+
+// Mirrors the native picker's selection onto frames from its own capture session.
+private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let output = AVCaptureVideoDataOutput()
+    private let queue = DispatchQueue(label: "Palette.native.viewfinder", qos: .userInitiated)
+    private let lock = NSLock()
+    private let delivery = DispatchSemaphore(value: 1)
+    private let renderer = CameraStyleRendering()
+    private let overlay = CALayer()
+    private weak var session: AVCaptureSession?
+    private var style: CameraStyleSelection?
+    private var audited: CameraStyleSelection?
+    private var lastFrame = 0.0
+    private var lastAttempt = 0.0
+
+    func update(_ layer: AVCaptureVideoPreviewLayer, selection: CameraStyleSelection) {
+        guard let active = layer.session, active.isRunning, let parent = layer.superlayer else {
+            stop()
+            return
+        }
+        if session !== active { stop() }
+        guard !selection.isNeutral else {
+            if session != nil { stop() }
+            return
+        }
+        if session == nil {
+            let now = CACurrentMediaTime()
+            guard now - lastAttempt > 2 else { return }
+            lastAttempt = now
+            guard active.canAddOutput(output) else { return }
+            output.alwaysDiscardsLateVideoFrames = true
+            active.addOutput(output)
+            if let format = output.availableVideoPixelFormatTypes.first(where: {
+                $0 == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || $0 == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }) { output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format] }
+            output.setSampleBufferDelegate(self, queue: queue)
+            session = active
+            NativeLabLog.write(["stage":"native_viewfinder_attached"])
+        }
+        if let source = layer.connection, let target = output.connection(with: .video) {
+            let angle = source.videoRotationAngle
+            if target.videoRotationAngle != angle, target.isVideoRotationAngleSupported(angle) {
+                target.videoRotationAngle = angle
+            }
+            if target.isVideoMirroringSupported, target.isVideoMirrored != source.isVideoMirrored {
+                target.automaticallyAdjustsVideoMirroring = false
+                target.isVideoMirrored = source.isVideoMirrored
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if overlay.superlayer !== parent { parent.insertSublayer(overlay, above: layer) }
+        overlay.bounds = layer.bounds
+        overlay.position = layer.position
+        overlay.anchorPoint = layer.anchorPoint
+        overlay.transform = layer.transform
+        overlay.masksToBounds = true
+        overlay.contentsGravity = layer.videoGravity == .resizeAspect ? .resizeAspect : .resizeAspectFill
+        CATransaction.commit()
+        lock.withLock { style = selection }
+    }
+
+    func stop() {
+        lock.withLock { style = nil }
+        overlay.removeFromSuperlayer()
+        overlay.contents = nil
+        if let session, session.outputs.contains(output) { session.removeOutput(output) }
+        session = nil
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = CACurrentMediaTime()
+        guard now - lastFrame > 0.03, let selection = lock.withLock({ style }),
+              let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              delivery.wait(timeout: .now()) == .success else { return }
+        lastFrame = now
+        do {
+            let first = audited?.cast != selection.cast
+            let image = try renderer.preview(buffer, selection: selection, audit: first)
+            DispatchQueue.main.async { [weak self, delivery] in
+                defer { delivery.signal() }
+                guard let self, self.lock.withLock({ self.style }) == selection,
+                      self.overlay.superlayer != nil else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.overlay.contents = image
+                CATransaction.commit()
+                if first { NativeLabLog.write(["stage":"native_viewfinder_presented","cast":selection.cast]) }
+            }
+            audited = selection
+        } catch {
+            delivery.signal()
+            if audited != selection {
+                NativeLabLog.write(["stage":"native_viewfinder_render_failed","cast":selection.cast])
+                audited = selection
+            }
+        }
+    }
 }
 
 private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
