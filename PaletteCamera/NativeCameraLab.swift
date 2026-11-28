@@ -168,7 +168,7 @@ struct NativeCameraLab: View {
                             captureStatus: { nativeCaptureStatus = $0 },
                             captureThumbnail: { nativeThumbnail = $0 })
             .overlay(alignment: .topLeading) {
-                VStack(spacing: 2) {
+                HStack(spacing: 0) {
                     Button {
                         guard let host else { return }
                         let enabled = !nativeLiveEnabled
@@ -183,8 +183,8 @@ struct NativeCameraLab: View {
                         toolIcon(nativeLiveEnabled ? "livephoto" : "livephoto.slash")
                             .foregroundStyle(nativeLiveEnabled ? Color.yellow : .white)
                     }
-                        .accessibilityLabel("原生模式实况照片")
-                        .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
+                    .accessibilityLabel("原生模式实况照片")
+                    .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
                     Button { host?.focusCloseOnMainCamera() } label: { toolIcon("viewfinder") }
                         .accessibilityLabel("主摄近摄")
                     Button { takeNativeStylePhoto() } label: { toolIcon("camera.aperture") }
@@ -196,9 +196,11 @@ struct NativeCameraLab: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .padding(3)
-                .background(.black.opacity(0.58), in: Capsule())
-                .padding(.top, 116).padding(.leading, 8)
+                .padding(.horizontal, 3)
+                .background {
+                    Capsule().fill(Color(white: 0.12)).frame(height: 26)
+                }
+                .padding(.top, 35).padding(.leading, 8)
             }
             .overlay(alignment: .bottomLeading) {
                 Button {
@@ -234,7 +236,7 @@ struct NativeCameraLab: View {
             .overlay(alignment: .topLeading) {
                 if !nativeCaptureStatus.isEmpty {
                     Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
-                        .padding(6).background(.black.opacity(0.7)).padding(.top, 116).padding(.leading, 64)
+                        .padding(6).background(.black.opacity(0.7)).padding(.top, 116).padding(.leading, 8)
                         .allowsHitTesting(false)
                 }
             }
@@ -249,7 +251,7 @@ struct NativeCameraLab: View {
     }
 
     private func toolIcon(_ name: String) -> some View {
-        Image(systemName: name).font(.system(size: 19, weight: .medium))
+        Image(systemName: name).font(.system(size: 16, weight: .medium))
             .frame(width: 44, height: 44).contentShape(Rectangle())
     }
 
