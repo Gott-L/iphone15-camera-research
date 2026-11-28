@@ -6,6 +6,29 @@ import XCTest
 final class PaletteDeviceUITests:XCTestCase {
     private let photos=XCUIApplication(bundleIdentifier:"com.apple.mobileslideshow")
     private let blocked=["删除","共享","分享","发送","购买","订阅","移除","Delete","Share","Send","Purchase"]
+    func testNativeCameraStyleShutter() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.activate()
+        let shutter = app.buttons["按当前原生风格拍照"]
+        if !shutter.exists {
+            app.buttons["更多"].tap()
+            app.buttons["iPhone 16 原生风格实验"].tap()
+        }
+        XCTAssertTrue(shutter.waitForExistence(timeout: 12))
+        let picker = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@", "摄影风格选取器")
+        ).firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 8))
+        let previous = String(describing: picker.value) + picker.label
+        picker.swipeLeft()
+        let changed = NSPredicate { _, _ in
+            picker.exists && String(describing: picker.value) + picker.label != previous
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: changed, object: nil)], timeout: 5), .completed)
+        shutter.tap()
+        XCTAssertTrue(app.staticTexts["已保存 · 原片已归档"].waitForExistence(timeout: 18))
+    }
     func testPhotosControlBridge() throws {
         continueAfterFailure=false;executionTimeAllowance=1800
         let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("PhotosControl",isDirectory:true)
