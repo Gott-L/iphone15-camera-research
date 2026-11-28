@@ -10,6 +10,37 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testBatchConversionPreservesOrientedHEICBaseAndRejectsDuplicate() throws {
+        let input=try fixture(orientation:6)
+        let copy=input
+        let base=try XCTUnwrap(RasterImport.convertedForPort(input,captureDate:nil,allowSDR:true))
+        let output=try StyleBatchConversion.convert(base,date:nil)
+        XCTAssertFalse(output.rasterConverted)
+        XCTAssertEqual(try StyleBatchConversion.pixelSignature(base),try StyleBatchConversion.pixelSignature(output.data))
+        XCTAssertTrue(try StyleBatchConversion.pixelSignature(output.data).hasPrefix("16x32:"))
+        XCTAssertEqual(input,copy)
+        XCTAssertThrowsError(try StyleBatchConversion.convert(output.data,date:nil)) { error in
+            guard case StyleBatchError.alreadyCompatible=error else{return XCTFail("Wrong duplicate result: \(error)")}
+        }
+    }
+
+    func testBatchLedgerResumeUsesModificationVersionAndRejectsCorruption() throws {
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("state.json")
+        defer {try? FileManager.default.removeItem(at:url.deletingLastPathComponent())}
+        let first=StyleBatchLedger.key(identifier:"test-source",modified:Date(timeIntervalSince1970:1))
+        let changed=StyleBatchLedger.key(identifier:"test-source",modified:Date(timeIntervalSince1970:2))
+        XCTAssertNotEqual(first,changed)
+        XCTAssertFalse(StyleBatchLedger.filename(first).contains("test-source"))
+        var ledger=StyleBatchLedger();ledger.queue=["test-source","remaining"]
+        ledger.record(StyleBatchReceipt(sourceIdentifier:"test-source",sourceKey:first,status:"converted",outputIdentifier:"copy",detail:"verified",bytes:120))
+        try ledger.save(to:url)
+        let resumed=try StyleBatchLedger.load(from:url)
+        XCTAssertEqual(resumed.queue[resumed.cursor],"remaining")
+        XCTAssertEqual(resumed.receipts[first]?.outputIdentifier,"copy")
+        ledger.cursor=3;try ledger.save(to:url)
+        XCTAssertThrowsError(try StyleBatchLedger.load(from:url))
+    }
+
     func testMovieFingerprintCoversMultipleChunksAndTrailingBytes() throws {
         let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:url)}

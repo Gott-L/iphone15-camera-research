@@ -174,6 +174,15 @@ struct NativeCameraLab: View {
               let action = command["action"] else { return }
         lastCommandID = id
         switch action {
+        case "batchStylesAudit":SystemPhotosStyleBatch.shared.audit()
+        case "batchStylesPilot":SystemPhotosStyleBatch.shared.start(limit:3)
+        case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
+        case "batchStylesStop":SystemPhotosStyleBatch.shared.stop()
+        case "batchStylesStatus":log(SystemPhotosStyleBatch.shared.report)
+        case "batchLivePilot14":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:14)
+        case "batchLivePilot16":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:16)
+        case "batchLiveVerified14":SystemPhotosStyleBatch.shared.confirmLivePilot(schema:14)
+        case "batchLiveVerified16":SystemPhotosStyleBatch.shared.confirmLivePilot(schema:16)
         case "inspect": refresh()
         case "openBaseline", "openStyles":
             guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }

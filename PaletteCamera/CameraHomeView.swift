@@ -26,6 +26,8 @@ struct CameraHomeView: View {
     @State private var showNativeThumbnails = false
     @State private var openNativeStyles = false
     @State private var showFeatureBatch = false
+    @State private var showStyleBatch=false
+    @StateObject private var styleBatch=SystemPhotosStyleBatch.shared
     @State private var showDeviceStyles = false
     @State private var testingNativeStyle = false
     @State private var nativeComparisonTask: Task<Void,Never>?
@@ -49,6 +51,9 @@ struct CameraHomeView: View {
         }) {NativeThumbnailLab()}
         .onChange(of:showNativeThumbnails) {_,showing in if showing {camera.stop()}}
         .sheet(isPresented: $showFeatureBatch) { CameraFeatureBatchView() }
+        .sheet(isPresented:$showStyleBatch,onDismiss:{camera.start()}) {SystemPhotosStyleBatchView(model:styleBatch)}
+        .onChange(of:showStyleBatch) {_,showing in if showing {camera.stop()}}
+        .onChange(of:styleBatch.running) {_,running in systemPhotos.setBatchRefreshSuspended(running)}
         .onChange(of: showNativeLab) { _, showing in if showing { camera.stop() } }
         .sheet(isPresented: $showLibrary, onDismiss: {
             if let asset=pendingSystemAsset {
@@ -164,7 +169,7 @@ struct CameraHomeView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {Task {await systemPhotos.refresh(requestAccess:false)}}
-            if phase == .active, model.editor == nil, !showNativeLab, !showNativeThumbnails, !showLibrary,
+            if phase == .active, model.editor == nil, !showNativeLab, !showNativeThumbnails, !showLibrary, !showStyleBatch,
                ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
                !layoutPreview { camera.start() }
             else { camera.stop() }
@@ -282,6 +287,7 @@ struct CameraHomeView: View {
             } else {
                 Menu {
                     Button { showFileImporter = true } label: { Label("导入原始文件", systemImage: "doc.badge.plus") }
+                    Button("批量启用系统相册摄影风格") {showStyleBatch=true}
                     if camera.deviceStyleEnabled {
                         Button("关闭摄影风格") { camera.setDeviceStyle(enabled:false,tone:0,warmth:0);showDeviceStyles=false }
                         Button("自动验证拍前风格") { runNativeStyleComparison() }

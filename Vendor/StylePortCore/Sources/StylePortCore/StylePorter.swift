@@ -11,6 +11,8 @@ public struct StylePortOptions: Sendable {
     /// only when the video also has the Texture/Grain track (`texturestyle-info`); without
     /// it Photos aborts on Edit.
     public var livePhoto: Bool
+    /// Native-schema compatibility trial for older Photos versions; default retains v16 behavior.
+    public var livePhotoSchema:Int64
     /// Experimental: also port an SDR photo, one without an HDR gain map. Its style items are
     /// attached to the primary image only (the CLI's `--sdr`). Phone-tested on iPhone 11
     /// photos, stills and Live Photos.
@@ -24,10 +26,11 @@ public struct StylePortOptions: Sendable {
     public var detectPeople: Bool
 
     public init(analyzePhoto: Bool = true, texture: Bool = true, livePhoto: Bool = false, sdr: Bool = false,
-                converted: Bool = false, detectPeople: Bool = false) {
+                converted: Bool = false, detectPeople: Bool = false, livePhotoSchema:Int64 = 16) {
         self.analyzePhoto = analyzePhoto
         self.texture = texture
         self.livePhoto = livePhoto
+        self.livePhotoSchema=livePhotoSchema
         self.sdr = sdr
         self.converted = converted
         self.detectPeople = detectPeople
@@ -310,7 +313,8 @@ extension StylePorter {
             styles = try BinaryPlist.setPersonMasksValid(in: styles).0
         }
         if options.livePhoto {
-            styles = try BinaryPlist.setStylesSchema(in: styles, to: Self.livePhotoStylesSchema).0
+            guard [14,16].contains(options.livePhotoSchema) else{throw StylePortError.invalidData("Unsupported Live Photo style schema")}
+            styles = try BinaryPlist.setStylesSchema(in: styles, to: options.livePhotoSchema).0
         }
         return styles
     }

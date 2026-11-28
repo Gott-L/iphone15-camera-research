@@ -154,7 +154,7 @@ final class SoftwareStyleModel: NSObject, ObservableObject, AVCaptureVideoDataOu
         DispatchQueue.main.async { self.report = text }
     }
 
-    static let casts = ["Standard", "WarmAuthentic", "GoldWarm", "Cool", "Colorful", "StarkBW", "LongGray", "Earthy", "Neutral"]
+    static let casts = ["Standard", "WarmAuthentic", "GoldWarm", "Cool", "Colorful", "StarkBW", "LongGray", "Earthy", "Neutral", "BlushWarm", "BrightPop", "CloudCover", "DreamyHues", "TanWarm", "UrbanCool"]
 }
 
 struct SoftwareStyleLab: View {
@@ -182,6 +182,18 @@ struct SoftwareStyleLab: View {
                     Picker("风格", selection: $model.cast) {
                         ForEach(SoftwareStyleModel.casts, id: \.self) { Text($0).tag($0) }
                     }
+                    GeometryReader {geometry in
+                        let size=geometry.size
+                        ZStack {
+                            RoundedRectangle(cornerRadius:16).fill(LinearGradient(colors:[.gray,.orange,.pink],startPoint:.leading,endPoint:.trailing))
+                            RoundedRectangle(cornerRadius:16).fill(LinearGradient(colors:[.white.opacity(0.5),.clear,.black.opacity(0.7)],startPoint:.top,endPoint:.bottom))
+                            Circle().stroke(.white,lineWidth:2).frame(width:22,height:22)
+                                .position(x:12+CGFloat((model.color+1)/2)*(size.width-24),y:12+CGFloat((1-model.tone)/2)*(size.height-24))
+                        }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onChanged {value in
+                            model.color=Double(min(1,max(0,(value.location.x-12)/max(1,size.width-24))))*2-1
+                            model.tone=1-Double(min(1,max(0,(value.location.y-12)/max(1,size.height-24))))*2
+                        }).accessibilityLabel("原生软件风格色调色彩二维盘")
+                    }.frame(height:160)
                     control("色调", value: $model.tone, range: -1...1)
                     control("颜色", value: $model.color, range: -1...1)
                     control("强度", value: $model.intensity, range: 0...1)

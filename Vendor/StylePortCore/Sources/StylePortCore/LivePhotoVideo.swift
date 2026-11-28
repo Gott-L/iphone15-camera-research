@@ -67,6 +67,17 @@ public enum LivePhotoVideo {
         return try movie.sampleDeltas(movie.mainVideo()).count
     }
 
+    /// Verify adding style tracks leaves the original encoded picture/audio samples intact.
+    public static func preservesOriginalMedia(_ original:Data,in styled:Data) throws -> Bool {
+        let a=try Movie(original.stylePortBytes),b=try Movie(styled.stylePortBytes)
+        guard try a.samples(a.mainVideo())==b.samples(b.mainVideo()) else{return false}
+        let audioA=try a.tracks().filter{try a.handler($0)=="soun"}
+        let audioB=try b.tracks().filter{try b.handler($0)=="soun"}
+        guard audioA.count==audioB.count else{return false}
+        for (x,y) in zip(audioA,audioB) {if try a.samples(x) != b.samples(y) {return false}}
+        return true
+    }
+
     /// Adds the `wanted` parts the video lacks. `linearThumbnail` is required when that part
     /// is wanted and missing. Returns the new video and the parts added.
     public static func add(

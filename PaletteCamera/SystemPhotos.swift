@@ -124,10 +124,16 @@ final class SystemPhotosModel:NSObject,ObservableObject,PHPhotoLibraryChangeObse
     @Published private(set) var status=PHPhotoLibrary.authorizationStatus(for:.readWrite)
     @Published private(set) var thumbnail:UIImage?
     private var observing=false
+    private var batchRefreshSuspended=false
+    func setBatchRefreshSuspended(_ value:Bool) {
+        batchRefreshSuspended=value
+        if !value {Task {await refresh(requestAccess:false)}}
+    }
     override init() {super.init()}
     deinit {if observing {PHPhotoLibrary.shared().unregisterChangeObserver(self)}}
     nonisolated func photoLibraryDidChange(_ changeInstance:PHChange) {Task { @MainActor [weak self] in await self?.refresh(requestAccess:false)}}
     func refresh(requestAccess:Bool) async {
+        guard !batchRefreshSuspended else{return}
         var value=PHPhotoLibrary.authorizationStatus(for:.readWrite)
         if requestAccess,value == .notDetermined {value=await PHPhotoLibrary.requestAuthorization(for:.readWrite)}
         status=value

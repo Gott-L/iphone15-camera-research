@@ -48,7 +48,7 @@ static BOOL PaletteLoadCMI(void) {
     return PaletteCMIHandle != NULL;
 }
 static NSDictionary *PaletteConfiguration(NSDictionary<NSString *, NSString *> *options) {
-    NSArray *casts = @[@"Standard", @"WarmAuthentic", @"GoldWarm", @"Cool", @"Colorful", @"StarkBW", @"LongGray", @"Earthy", @"Neutral"];
+    NSArray *casts = @[@"Standard", @"WarmAuthentic", @"GoldWarm", @"Cool", @"Colorful", @"StarkBW", @"LongGray", @"Earthy", @"Neutral", @"BlushWarm", @"BrightPop", @"CloudCover", @"DreamyHues", @"TanWarm", @"UrbanCool"];
     NSString *cast = [casts containsObject:options[@"cast"]] ? options[@"cast"] : @"WarmAuthentic";
     NSString *engine = [options[@"engine"] isEqualToString:@"prior"] ? @"prior" : @"proxy";
     NSMutableDictionary *value = [@{@"cast": cast, @"engine": engine} mutableCopy];

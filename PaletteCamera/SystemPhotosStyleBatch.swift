@@ -1,0 +1,302 @@
+import Foundation
+import Photos
+import PhotosUI
+import StylePortCore
+import SwiftUI
+
+@MainActor
+final class SystemPhotosStyleBatch:ObservableObject {
+    static let shared=SystemPhotosStyleBatch()
+    @Published private(set) var running=false
+    @Published private(set) var status="先检查图库，再试转少量照片。"
+    @Published private(set) var processed=0
+    @Published private(set) var total=0
+    @Published private(set) var converted=0
+    @Published private(set) var already=0
+    @Published private(set) var pending=0
+    @Published private(set) var recentIssues:[String]=[]
+    private var ledger=StyleBatchLedger()
+    private var loadError:Error?
+    private var work:Task<Void,Never>?
+    private var background:UIBackgroundTaskIdentifier = .invalid
+    private var lastPilotSchema:Int64?
+    private var lastPilotValid=false
+    private var lastPilotKey:String?
+    private let stateURL=URL.documentsDirectory.appendingPathComponent("StyleBatch/state.json")
+    private let albumName="Palette · 可调摄影风格"
+    private init() {
+        do {ledger=try StyleBatchLedger.load(from:stateURL);updateCounts()}
+        catch {loadError=error;status="进度文件无法读取，已停止写入。"}
+    }
+    var report:[String:Any] {
+        ["stage":"system_style_batch_status","running":running,"processed":processed,"total":total,
+         "converted":converted,"alreadyCompatible":already,"pending":pending,"status":status,
+         "liveSchemaVerified":ledger.verifiedLiveSchema.map{Int($0)} ?? 0]
+    }
+    func audit() {
+        guard !running else{return}
+        let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
+        guard auth == .authorized || auth == .limited else{status="需要系统照片读取权限。";return}
+        let assets=PHAsset.fetchAssets(with:fetchOptions());var photos=0,live=0,hidden=0
+        assets.enumerateObjects {asset,_,_ in
+            if !self.isOutput(asset) {photos+=1;if asset.mediaSubtypes.contains(.photoLive) {live+=1};if asset.isHidden {hidden+=1}}
+        }
+        status="可访问 \(photos) 张照片，其中 \(live) 张 Live Photo。"+(auth == .limited ? "当前为部分照片授权。" : "")
+        NativeLabLog.write(["stage":"system_style_batch_inventory","photoCount":photos,"liveCount":live,"hiddenCount":hidden,"authorization":auth.rawValue])
+    }
+    func start(limit:Int?=nil,livePilotSchema:Int64?=nil) {
+        guard !running else{return}
+        guard loadError == nil else{status="进度文件无法读取，保留现有进度；没有继续写入。";return}
+        let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
+        guard auth == .authorized || auth == .limited else{status="需要系统照片读取权限。";return}
+        if let s=livePilotSchema,!([14,16].contains(s)) {return}
+        if livePilotSchema != nil || ledger.cursor>=ledger.queue.count || ledger.queue.isEmpty {
+            let assets=PHAsset.fetchAssets(with:fetchOptions());var ids:[String]=[]
+            assets.enumerateObjects {asset,_,stop in
+                if self.isOutput(asset) {return}
+                if livePilotSchema != nil {
+                    guard asset.mediaSubtypes.contains(.photoLive),!asset.isHidden else{return}
+                    ids.append(asset.localIdentifier);stop.pointee=true
+                } else {ids.append(asset.localIdentifier)}
+            }
+            ledger.queue=ids;ledger.cursor=0
+        }
+        do {try ledger.save(to:stateURL)} catch {status="无法保存进度："+error.localizedDescription;return}
+        running=true;status=livePilotSchema == nil ? "正在准备批处理…" : "正在验证完整 Live Photo…"
+        UIApplication.shared.isIdleTimerDisabled=true
+        background=UIApplication.shared.beginBackgroundTask(withName:"PaletteStylesBatch") { [weak self] in
+            Task { @MainActor in self?.stop();self?.endBackground() }
+        }
+        work=Task {await run(limit:limit,pilotSchema:livePilotSchema)}
+    }
+    func stop() {work?.cancel();if running {status="当前步骤结束后停止，进度保留。"}}
+    func confirmLivePilot(schema:Int64) {
+        guard !running,lastPilotValid,lastPilotSchema==schema else{status="完整动态配对尚未验证，不能启用整库动态转换。";return}
+        var next=ledger
+        next.verifiedLiveSchema=schema
+        if let key=lastPilotKey,let receipt=next.receipts[key],
+           let asset=PHAsset.fetchAssets(withLocalIdentifiers:[receipt.sourceIdentifier],options:nil).firstObject {
+            let base=StyleBatchLedger.key(identifier:asset.localIdentifier,modified:asset.modificationDate)
+            next.receipts[base]=StyleBatchReceipt(sourceIdentifier:receipt.sourceIdentifier,sourceKey:base,status:"converted",outputIdentifier:receipt.outputIdentifier,detail:"完整动态系统编辑验证通过",bytes:receipt.bytes)
+        }
+        do {try next.save(to:stateURL);ledger=next;updateCounts();status="动态配对已验证，已记录系统相册编辑测试通过的格式。"}
+        catch {status=error.localizedDescription}
+    }
+    private func endBackground() {
+        if background != .invalid {UIApplication.shared.endBackgroundTask(background);background = .invalid}
+    }
+    private func run(limit:Int?,pilotSchema:Int64?) async {
+        defer {running=false;work=nil;UIApplication.shared.isIdleTimerDisabled=false;endBackground();NativeLabLog.write(report)}
+        do {
+            let album=try await ensureAlbum();let known=existingOutputs(in:album)
+            var made=0
+            while ledger.cursor<ledger.queue.count {
+                try Task.checkCancellation()
+                let identifier=ledger.queue[ledger.cursor]
+                guard let asset=PHAsset.fetchAssets(withLocalIdentifiers:[identifier],options:nil).firstObject else{
+                    try advance();continue
+                }
+                let base=StyleBatchLedger.key(identifier:identifier,modified:asset.modificationDate)
+                let key=pilotSchema.map{SystemPhotos.hash(Data((base+"-pilot-\($0)").utf8))} ?? base
+                if pilotSchema == nil,let receipt=ledger.receipts[key],["converted","already"].contains(receipt.status) {
+                    try advance();continue
+                }
+                let live=asset.mediaSubtypes.contains(.photoLive)
+                let schema=pilotSchema ?? ledger.verifiedLiveSchema
+                if live,schema == nil {
+                    try record(asset,key:key,status:"pending",output:nil,detail:"Live Photo等待完整配对与系统编辑验证",bytes:0);continue
+                }
+                if let recovered=known[key] {
+                    if let schema=pilotSchema {
+                        let checked=try await convert(asset,live:true,schema:schema)
+                        defer {try? FileManager.default.removeItem(at:checked.root)}
+                        lastPilotSchema=schema;lastPilotValid=checked.pairAccepted;lastPilotKey=key
+                        NativeLabLog.write(["stage":"live_style_pilot_result","schema":schema,"pairAccepted":checked.pairAccepted,"mainMediaPreserved":checked.mainMediaPreserved,"assetToken":SystemPhotos.token(recovered),"sourceToken":SystemPhotos.token(identifier),"recovered":true])
+                    }
+                    try record(asset,key:key,status:"converted",output:recovered,detail:"已恢复上次保存的副本",bytes:0);continue
+                }
+                status="正在处理 \(ledger.cursor+1) / \(ledger.queue.count)"+(live ? " · Live Photo" : "")
+                do {
+                    let values=try FileManager.default.temporaryDirectory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey])
+                    if let free=values.volumeAvailableCapacityForImportantUsage,free<512*1024*1024 {throw StyleBatchError.insufficientSpace}
+                    let output=try await convert(asset,live:live,schema:schema ?? 16)
+                    defer {try? FileManager.default.removeItem(at:output.root)}
+                    try Task.checkCancellation()
+                    let filename=pilotSchema.map{"PaletteLivePilot-s\($0)-\(key).heic"} ?? StyleBatchLedger.filename(key)
+                    let saved=try await save(output.photo,pair:output.pair,source:asset,album:album,filename:filename)
+                    try record(asset,key:key,status:"converted",output:saved,detail:live ? "照片及原始动态/音频保留，已添加风格轨" : (output.raster ? "SDR转码副本" : "保留原图像的兼容副本"),bytes:output.photo.count)
+                    if let s=pilotSchema {lastPilotSchema=s;lastPilotValid=output.pairAccepted;lastPilotKey=key
+                        NativeLabLog.write(["stage":"live_style_pilot_result","schema":s,"pairAccepted":output.pairAccepted,"mainMediaPreserved":output.mainMediaPreserved,"assetToken":SystemPhotos.token(saved),"sourceToken":SystemPhotos.token(identifier)])}
+                    made+=1
+                    if let limit,made>=limit {status="试转完成，已保存 \(made) 个兼容副本。";return}
+                } catch is CancellationError {throw CancellationError()}
+                catch StyleBatchError.alreadyCompatible {try record(asset,key:key,status:"already",output:nil,detail:"已有摄影风格",bytes:0)}
+                catch StyleBatchError.insufficientSpace {throw StyleBatchError.insufficientSpace}
+                catch {
+                    let message=error.localizedDescription
+                    try record(asset,key:key,status:"pending",output:nil,detail:message,bytes:0)
+                    recentIssues=Array((recentIssues+[message]).suffix(12))
+                }
+            }
+            status="本轮完成：兼容副本 \(converted)，已有风格 \(already)，待处理 \(pending)。"
+        } catch is CancellationError {status="已停止，进度保留，可继续处理。"}
+        catch {status="已停止："+error.localizedDescription+" 进度保留。"}
+    }
+    private struct Converted {
+        let root:URL;let photo:Data;let pair:URL?;let raster:Bool;let pairAccepted:Bool;let mainMediaPreserved:Bool
+    }
+    private func convert(_ asset:PHAsset,live:Bool,schema:Int64) async throws -> Converted {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("StyleBatch",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        do {
+            let resources=PHAssetResource.assetResources(for:asset)
+            guard let original=resources.first(where:{$0.type == .photo}) else{throw StyleBatchError.missingPhoto}
+            let originalURL=root.appendingPathComponent("source.bin");try await SystemPhotos.writeResource(original,to:originalURL)
+            var data=try Data(contentsOf:originalURL,options:.mappedIfSafe)
+            let eligibility=StylePorter.eligibility(of:data,allowSDR:true)
+            if eligibility == .addTexture || eligibility == .alreadyStyled {
+                if live,let paired=resources.first(where:{$0.type == .pairedVideo}) {
+                    let url=root.appendingPathComponent("existing.mov");try await SystemPhotos.writeResource(paired,to:url)
+                    let movie=try Data(contentsOf:url,options:.mappedIfSafe)
+                    guard try LivePhotoVideo.parts(of:movie).isSuperset(of:.style) else {
+                        throw NSError(domain:"PaletteStyles",code:3,userInfo:[NSLocalizedDescriptionKey:"照片已有风格，但动态轨还需单独兼容处理。"])
+                    }
+                }
+                throw StyleBatchError.alreadyCompatible
+            }
+            let full=resources.first(where:{$0.type == .fullSizePhoto})
+            if let full {
+                if live,resources.first(where:{$0.type == .fullSizePairedVideo}) == nil {throw NSError(domain:"PaletteStyles",code:1,userInfo:[NSLocalizedDescriptionKey:"已编辑Live Photo缺少对应动态版本，待单独处理。"])}
+                let current=root.appendingPathComponent("current.bin");try await SystemPhotos.writeResource(full,to:current);data=try Data(contentsOf:current,options:.mappedIfSafe)
+            }
+            let input=data,date=asset.creationDate
+            let output=try await Task.detached(priority:.utility) {try StyleBatchConversion.convert(input,date:date,livePhoto:live,schema:schema)}.value
+            try Task.checkCancellation()
+            var pair:URL?;var accepted=false;var preserved=true
+            if live {
+                guard let resource=resources.first(where:{$0.type == (full == nil ? .pairedVideo : .fullSizePairedVideo)}) else{throw StyleBatchError.missingPhoto}
+                let source=root.appendingPathComponent("source.mov");try await SystemPhotos.writeResource(resource,to:source)
+                let target=root.appendingPathComponent("styled.mov")
+                let audit=try await Task.detached(priority:.utility) {() async throws -> Bool in
+                    let original=try Data(contentsOf:source,options:.mappedIfSafe)
+                    let thumbnail=try await LinearThumbnailEncoder.encode(videoURL:source)
+                    let patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail).0
+                    guard try LivePhotoVideo.preservesOriginalMedia(original,in:patched),
+                          try LivePhotoVideo.parts(of:patched).isSuperset(of:.style) else{throw StyleBatchError.invalidOutput}
+                    try patched.write(to:target,options:.atomic);return true
+                }.value
+                preserved=audit
+                let still=root.appendingPathComponent("styled.heic");try output.data.write(to:still,options:.atomic)
+                accepted=await checkPair(still:still,movie:target)
+                guard accepted else{throw NSError(domain:"PaletteStyles",code:2,userInfo:[NSLocalizedDescriptionKey:"系统未接受动态照片配对，原片保留。"])}
+                pair=target
+            }
+            return Converted(root:root,photo:output.data,pair:pair,raster:output.rasterConverted,pairAccepted:accepted,mainMediaPreserved:preserved)
+        } catch {try? FileManager.default.removeItem(at:root);throw error}
+    }
+    private func checkPair(still:URL,movie:URL) async -> Bool {
+        await withCheckedContinuation {continuation in
+            PHLivePhoto.request(withResourceFileURLs:[still,movie],placeholderImage:nil,targetSize:CGSize(width:320,height:320),contentMode:.aspectFit) {value,info in
+                if info[PHLivePhotoInfoIsDegradedKey] as? Bool == true {return}
+                continuation.resume(returning:value != nil)
+            }
+        }
+    }
+    private func save(_ data:Data,pair:URL?,source:PHAsset,album:PHAssetCollection,filename:String) async throws -> String {
+        var identifier:String?
+        try await PHPhotoLibrary.shared().performChanges {
+            let request=PHAssetCreationRequest.forAsset();let options=PHAssetResourceCreationOptions()
+            options.originalFilename=filename;options.uniformTypeIdentifier="public.heic"
+            request.addResource(with:.photo,data:data,options:options)
+            if let pair {request.addResource(with:.pairedVideo,fileURL:pair,options:nil)}
+            request.creationDate=source.creationDate;request.location=source.location
+            request.isFavorite=source.isFavorite;request.isHidden=source.isHidden
+            if let placeholder=request.placeholderForCreatedAsset {
+                identifier=placeholder.localIdentifier
+                PHAssetCollectionChangeRequest(for:album)?.addAssets([placeholder] as NSArray)
+            }
+        }
+        guard let identifier else{throw PhotoStoreError.photosSaveFailed}
+        NativeLabLog.write(["stage":"system_style_batch_write","assetToken":SystemPhotos.token(identifier),"sourceToken":SystemPhotos.token(source.localIdentifier),"bytes":data.count,"live":pair != nil,"hiddenPreserved":source.isHidden])
+        return identifier
+    }
+    private func ensureAlbum() async throws -> PHAssetCollection {
+        if let id=ledger.albumIdentifier,let album=PHAssetCollection.fetchAssetCollections(withLocalIdentifiers:[id],options:nil).firstObject {return album}
+        var id:String?
+        try await PHPhotoLibrary.shared().performChanges {id=PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle:self.albumName).placeholderForCreatedAssetCollection.localIdentifier}
+        guard let id,let album=PHAssetCollection.fetchAssetCollections(withLocalIdentifiers:[id],options:nil).firstObject else{throw PhotoStoreError.photosSaveFailed}
+        ledger.albumIdentifier=id;try ledger.save(to:stateURL);return album
+    }
+    private func existingOutputs(in album:PHAssetCollection)->[String:String] {
+        var output:[String:String]=[:]
+        PHAsset.fetchAssets(in:album,options:nil).enumerateObjects {asset,_,_ in
+            for r in PHAssetResource.assetResources(for:asset) where r.type == .photo {
+                let name=r.originalFilename
+                if (name.hasPrefix("PaletteStyle-v1-") || name.hasPrefix("PaletteLivePilot-")),name.hasSuffix(".heic") {
+                    let key=String(name.dropLast(5).suffix(64))
+                    if key.count==64 {output[key]=asset.localIdentifier}
+                }
+            }
+        }
+        return output
+    }
+    private func isOutput(_ asset:PHAsset)->Bool {
+        PHAssetResource.assetResources(for:asset).contains {r in
+            r.originalFilename.hasPrefix("PaletteStyle-v1-") || r.originalFilename.hasPrefix("PaletteLivePilot-")
+        }
+    }
+    private func fetchOptions()->PHFetchOptions {
+        let o=PHFetchOptions();o.predicate=NSPredicate(format:"mediaType == %d",PHAssetMediaType.image.rawValue)
+        o.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)];o.includeHiddenAssets=true;o.includeAllBurstAssets=true
+        return o
+    }
+    private func record(_ asset:PHAsset,key:String,status:String,output:String?,detail:String,bytes:Int) throws {
+        var next=ledger
+        next.record(StyleBatchReceipt(sourceIdentifier:asset.localIdentifier,sourceKey:key,status:status,outputIdentifier:output,detail:detail,bytes:bytes))
+        try next.save(to:stateURL);ledger=next;updateCounts()
+    }
+    private func advance() throws {
+        var next=ledger;next.cursor+=1
+        try next.save(to:stateURL);ledger=next;updateCounts()
+    }
+    private func updateCounts() {
+        processed=ledger.cursor;total=ledger.queue.count
+        converted=Set(ledger.receipts.values.filter{$0.status=="converted"}.compactMap(\.outputIdentifier)).count
+        already=ledger.receipts.values.filter{$0.status=="already"}.count
+        pending=ledger.receipts.values.filter{$0.status=="pending"}.count
+    }
+}
+
+struct SystemPhotosStyleBatchView:View {
+    @ObservedObject var model:SystemPhotosStyleBatch
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section("系统相册摄影风格兼容") {
+                    Text("保留原片，把兼容副本集中放进“Palette · 可调摄影风格”相册。已有风格的照片跳过，进度支持续接。")
+                    Text("JPEG、截图等需转为SDR HEIC；不能可靠保留HDR的项目列为待处理。隐藏照片的副本保持隐藏。")
+                    Text("Live Photo先单独验证照片、动态配对和系统编辑；验证通过后再加入整库处理。")
+                }
+                Section("处理进度") {
+                    Text(model.status)
+                    if model.total>0 {ProgressView(value:Double(model.processed),total:Double(model.total));Text("\(model.processed) / \(model.total)")}
+                    Text("兼容副本 \(model.converted) · 已有风格 \(model.already) · 待处理 \(model.pending)")
+                    Button("检查全部可访问照片") {model.audit()}.disabled(model.running)
+                    Button("试转三张照片") {model.start(limit:3)}.disabled(model.running)
+                    Button("继续处理全部照片") {model.start()}.disabled(model.running)
+                    Button("停止并保留进度") {model.stop()}.disabled(!model.running)
+                }
+                Section("动态照片验证") {
+                    Button("验证最新Live Photo完整转换") {model.start(limit:1,livePilotSchema:16)}.disabled(model.running)
+                    Text("验证副本保留原始视频与声音，添加来自同一段视频的缩略图及风格轨。系统编辑验证通过后才处理其余动态照片。")
+                }
+                if !model.recentIssues.isEmpty {Section("最近待处理原因") {ForEach(Array(model.recentIssues.enumerated()),id:\.offset) {_,text in Text(text).font(.caption)}}}
+            }.navigationTitle("批量兼容摄影风格")
+                .toolbar {Button("完成") {dismiss()}.disabled(model.running)}
+                .interactiveDismissDisabled(model.running)
+                .onChange(of:scenePhase) {_,phase in if phase != .active {model.stop()}}
+        }
+    }
+}
