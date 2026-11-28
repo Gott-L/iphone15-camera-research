@@ -67,6 +67,43 @@ public enum LivePhotoVideo {
         return try movie.sampleDeltas(movie.mainVideo()).count
     }
 
+    /// Expose samples outside a trim to the decoder without moving any chunk offsets.
+    /// This copy is only used to generate auxiliary frames. The saved movie keeps its edits.
+    static func untrimmedThumbnailInput(_ video: Data) throws -> Data? {
+        let movie = try Movie(video.stylePortBytes)
+        let track = try movie.mainVideo()
+        guard let edits = try movie.child(track, "edts"),
+              let trackHeader = try movie.child(track, "tkhd"),
+              let mediaHeader = try movie.child(track, "mdia", "mdhd"),
+              let movieHeader = try movie.moovChild("mvhd") else { return nil }
+
+        func timing(_ box: ISOBox) throws -> (scale: Int, duration: Int, offset: Int, width: Int) {
+            let body = box.offset + box.headerSize
+            let wide = movie.data[body] == 1
+            let scaleOffset = body + (wide ? 20 : 12)
+            let width = wide ? 8 : 4
+            let offset = scaleOffset + 4
+            return (try readUInt(movie.data, scaleOffset, 4), try readUInt(movie.data, offset, width), offset, width)
+        }
+
+        let media = try timing(mediaHeader)
+        let header = try timing(movieHeader)
+        guard media.scale > 0, header.scale > 0, media.duration > 0 else { return nil }
+        let converted = (Double(media.duration) * Double(header.scale) / Double(media.scale)).rounded(.up)
+        guard let duration = Int(exactly: converted), duration > 0 else { return nil }
+        let trackBody = trackHeader.offset + trackHeader.headerSize
+        let wide = movie.data[trackBody] == 1
+        guard (wide || duration <= Int(UInt32.max)), (header.width == 8 || duration <= Int(UInt32.max)) else { return nil }
+
+        var input = movie.data
+        try writeBytes(Array("free".utf8), into: &input, at: edits.offset + 4)
+        try writeBytes(bigEndianBytes(duration, count: wide ? 8 : 4), into: &input, at: trackBody + (wide ? 28 : 20))
+        if duration > header.duration {
+            try writeBytes(bigEndianBytes(duration, count: header.width), into: &input, at: header.offset)
+        }
+        return Data(input)
+    }
+
     /// Verify adding style tracks leaves the original encoded picture/audio samples intact.
     public static func preservesOriginalMedia(_ original:Data,in styled:Data) throws -> Bool {
         let a=try Movie(original.stylePortBytes),b=try Movie(styled.stylePortBytes)
@@ -430,9 +467,7 @@ private func cloneTrack(
             case "trak", "mdia", "minf", "stbl", "tref", "dinf":
                 output.append(makeBox(box.type, payload: try rebuild(body, box.offset + box.size)))
             case "edts":
-                if let edts = try target.child(mainVideo, "edts") {
-                    output.append(try byteSlice(target.data, edts.offset, edts.size))
-                }
+                break
             case "vmap", "cdsc", "cdep":
                 let references = (box.size - box.headerSize) / 4
                 output.append(makeBox(box.type, payload: concatenated(
@@ -453,6 +488,9 @@ private func cloneTrack(
                 try writeBytes(bigEndianBytes(duration, count: version == 1 ? 8 : 4),
                                into: &tkhd, at: idOffset + 8)
                 output.append(tkhd)
+                if let edts = try target.child(mainVideo, "edts") {
+                    output.append(try byteSlice(target.data, edts.offset, edts.size))
+                }
             case "mdhd":
                 guard let mdhd = try target.child(mainVideo, "mdia", "mdhd") else {
                     throw StylePortError.invalidData("The Live Photo video track has no mdhd box.")

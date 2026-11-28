@@ -11,7 +11,14 @@ public enum LinearThumbnailEncoder {
     public static let height = 96
 
     public static func encode(videoURL: URL) async throws -> LivePhotoVideo.LinearThumbnail {
-        return try await encode(videoURL: videoURL, width: width, height: height, aperture: nil)
+        let encoded = try await encode(videoURL: videoURL, width: width, height: height, aperture: nil)
+        let original = try Data(contentsOf: videoURL, options: .mappedIfSafe)
+        guard encoded.samples.count != (try LivePhotoVideo.frameCount(of: original)),
+              let untrimmed = try LivePhotoVideo.untrimmedThumbnailInput(original) else { return encoded }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try untrimmed.write(to: temporary)
+        return try await encode(videoURL: temporary, width: width, height: height, aperture: nil)
     }
 
     /// Re-encode only cropped main videos; untouched/full-aperture videos remain byte-identical.

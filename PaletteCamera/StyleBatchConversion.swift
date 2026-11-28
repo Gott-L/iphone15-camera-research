@@ -139,7 +139,10 @@ enum StyleBatchConversion {
                 if extendedGraph {
                     if jpeg, let originalGain = gainMap {
                         input = try RasterImport.hdrJPEGForPort(original, captureDate: date)
-                        guard try comparableBase(original, input) else { throw StyleBatchError.hdrTranscodeChangedBase }
+                        if try !comparableBase(original, input) {
+                            input = try RasterImport.hdrJPEGForPort(original, captureDate: date, decodeBase: true)
+                            guard try comparableBase(original, input) else { throw StyleBatchError.hdrTranscodeChangedBase }
+                        }
                         guard let convertedGain = hdrGainMap(input),
                               equivalentGainMap(originalGain, convertedGain, tolerance: 2) else {
                             throw StyleBatchError.hdrTranscodeChangedMap
@@ -147,7 +150,16 @@ enum StyleBatchConversion {
                         gainMap = convertedGain
                         raster = true
                     } else if StylePorter.eligibility(of: original, allowSDR: true, preservePhotoGraph: true) != .port {
-                        throw StyleBatchError.unsupportedHDR
+                        guard RasterImport.isHEIF(original), let originalGain = gainMap,
+                              let repaired = try? RasterImport.attachCameraExif(to: original, from: original, captureDate: date),
+                              StylePorter.eligibility(of: repaired, allowSDR: true, preservePhotoGraph: true) == .port else {
+                            throw StyleBatchError.unsupportedHDR
+                        }
+                        guard let repairedGain = hdrGainMap(repaired), equivalentGainMap(originalGain, repairedGain, tolerance: 0),
+                              try pixelSignature(repaired) == pixelSignature(original) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        input = repaired
                     }
                 } else {
                     guard let converted=try RasterImport.convertedForPort(original,captureDate:date,allowSDR:true) else{throw StyleBatchError.invalidOutput}

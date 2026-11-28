@@ -279,31 +279,42 @@ final class SystemPhotosStyleBatch:ObservableObject {
         do {
             let resources=PHAssetResource.assetResources(for:asset)
             guard let original=resources.first(where:{$0.type == .photo}) else{throw StyleBatchError.missingPhoto}
-            let originalURL=root.appendingPathComponent("source.bin");try await SystemPhotos.writeResource(original,to:originalURL)
-            var data=try Data(contentsOf:originalURL,options:.mappedIfSafe)
+            let full=resources.first(where:{$0.type == .fullSizePhoto})
+            let sourceURL=root.appendingPathComponent("source.bin")
+            try await SystemPhotos.writeResource(full ?? original,to:sourceURL)
+            let data=try Data(contentsOf:sourceURL,options:.mappedIfSafe)
             let eligibility=StylePorter.eligibility(of:data,allowSDR:true)
-            if eligibility == .addTexture || eligibility == .alreadyStyled {
-                if live,let paired=resources.first(where:{$0.type == .pairedVideo}) {
-                    let url=root.appendingPathComponent("existing.mov");try await SystemPhotos.writeResource(paired,to:url)
-                    let movie=try Data(contentsOf:url,options:.mappedIfSafe)
-                    guard try LivePhotoVideo.parts(of:movie).isSuperset(of:.style) else {
-                        throw NSError(domain:"PaletteStyles",code:3,userInfo:[NSLocalizedDescriptionKey:"照片已有风格，但动态轨还需单独兼容处理。"])
-                    }
+            let hasStyle = eligibility == .addTexture || eligibility == .alreadyStyled
+            var movie: URL?
+            if live {
+                let pairType: PHAssetResourceType = full == nil ? .pairedVideo : .fullSizePairedVideo
+                guard let resource = resources.first(where: { $0.type == pairType }) else {
+                    throw NSError(domain: "PaletteStyles", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Live Photo 缺少与封面匹配的动态资源。"])
                 }
+                let url = root.appendingPathComponent("source.mov")
+                try await SystemPhotos.writeResource(resource, to: url)
+                if hasStyle, try LivePhotoVideo.parts(of: Data(contentsOf: url, options: .mappedIfSafe)).isSuperset(of: .style) {
+                    throw StyleBatchError.alreadyCompatible
+                }
+                movie = url
+            } else if hasStyle {
                 throw StyleBatchError.alreadyCompatible
             }
-            let full=resources.first(where:{$0.type == .fullSizePhoto})
-            if let full {
-                if live,resources.first(where:{$0.type == .fullSizePairedVideo}) == nil {throw NSError(domain:"PaletteStyles",code:1,userInfo:[NSLocalizedDescriptionKey:"已编辑Live Photo缺少对应动态版本，待单独处理。"])}
-                let current=root.appendingPathComponent("current.bin");try await SystemPhotos.writeResource(full,to:current);data=try Data(contentsOf:current,options:.mappedIfSafe)
+
+            let output: StyleBatchOutput
+            if hasStyle {
+                output = StyleBatchOutput(data: data, rasterConverted: false,
+                                          hdrPreserved: StyleBatchConversion.hdrGainMap(data) != nil, warnings: [])
+            } else {
+                let date = asset.creationDate
+                output = try await Task.detached(priority: .utility) {
+                    try StyleBatchConversion.convert(data, date: date, livePhoto: live, schema: schema)
+                }.value
             }
-            let input=data,date=asset.creationDate
-            let output=try await Task.detached(priority:.utility) {try StyleBatchConversion.convert(input,date:date,livePhoto:live,schema:schema)}.value
             try Task.checkCancellation()
             var pair:URL?;var accepted=false
-            if live {
-                guard let resource=resources.first(where:{$0.type == (full == nil ? .pairedVideo : .fullSizePairedVideo)}) else{throw StyleBatchError.missingPhoto}
-                let source=root.appendingPathComponent("source.mov");try await SystemPhotos.writeResource(resource,to:source)
+            if let source = movie {
                 let target=root.appendingPathComponent("styled.mov")
                 try await Task.detached(priority:.utility) {
                     try await SystemPhotos.prepareStyledLiveMovie(source:source,target:target)

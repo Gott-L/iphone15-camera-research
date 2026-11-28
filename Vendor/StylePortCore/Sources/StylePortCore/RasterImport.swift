@@ -14,21 +14,41 @@ public enum RasterImport {
 
     /// Re-encode the JPEG base with system ImageIO and supply its original HDR auxiliary data.
     /// Reattach the JPEG's own Apple metadata so a Live Photo keeps its content identifier.
-    public static func hdrJPEGForPort(_ data: Data, captureDate: Date?) throws -> Data {
+    public static func hdrJPEGForPort(_ data: Data, captureDate: Date?, decodeBase: Bool = false) throws -> Data {
         guard let input = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetType(input) as String? == UTType.jpeg.identifier,
-              let gainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(input, 0, kCGImageAuxiliaryDataTypeHDRGainMap) else {
-            throw StylePortError.invalidData("Input is not an Apple HDR JPEG.")
+              CGImageSourceGetType(input) as String? == UTType.jpeg.identifier else {
+            throw StylePortError.invalidData("Input is not an HDR JPEG.")
+        }
+        let gainType: CFString
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(input, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            gainType = kCGImageAuxiliaryDataTypeHDRGainMap
+        } else if #available(iOS 18, macOS 15, *) {
+            gainType = kCGImageAuxiliaryDataTypeISOGainMap
+        } else {
+            throw StylePortError.invalidData("No supported HDR JPEG gain map.")
+        }
+        guard let gainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(input, 0, gainType) else {
+            throw StylePortError.invalidData("No supported HDR JPEG gain map.")
         }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, UTType.heic.identifier as CFString, 1, nil) else {
             throw StylePortError.invalidData("The system HEIC encoder is unavailable.")
         }
-        CGImageDestinationAddImageFromSource(destination, input, 0, [
+        var options: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: 1.0,
             kCGImageDestinationEmbedThumbnail: true
-        ] as CFDictionary)
-        CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeHDRGainMap, gainMap)
+        ]
+        if decodeBase {
+            guard let image = CGImageSourceCreateImageAtIndex(input, 0, nil) else {
+                throw StylePortError.invalidData("The HDR JPEG base could not be decoded.")
+            }
+            let properties = CGImageSourceCopyPropertiesAtIndex(input, 0, nil) as? [CFString: Any]
+            options[kCGImagePropertyOrientation] = properties?[kCGImagePropertyOrientation]
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        } else {
+            CGImageDestinationAddImageFromSource(destination, input, 0, options as CFDictionary)
+        }
+        CGImageDestinationAddAuxiliaryDataInfo(destination, gainType, gainMap)
         guard CGImageDestinationFinalize(destination) else {
             throw StylePortError.invalidData("HDR JPEG could not be encoded as HEIC.")
         }
