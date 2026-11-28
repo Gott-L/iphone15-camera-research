@@ -1,0 +1,92 @@
+import Foundation
+import XCTest
+
+/// A device-only test bridge, scoped to the system Photos app. It accepts no code,
+/// URLs, shell commands, library deletion or sharing actions.
+final class PaletteDeviceUITests:XCTestCase {
+    private let photos=XCUIApplication(bundleIdentifier:"com.apple.mobileslideshow")
+    private let blocked=["删除","共享","分享","发送","购买","订阅","移除","Delete","Share","Send","Purchase"]
+    func testPhotosControlBridge() throws {
+        continueAfterFailure=false;executionTimeAllowance=1800
+        let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("PhotosControl",isDirectory:true)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        let ready:[String:Any]=["stage":"photos_control_ready","bundle":"com.apple.mobileslideshow","version":1]
+        try write(ready,to:root.appendingPathComponent("ready.json"))
+        var last="";let deadline=Date().addingTimeInterval(1500)
+        while Date()<deadline {
+            let file=root.appendingPathComponent("command.json")
+            if let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=8192,
+               let data=try? Data(contentsOf:file),let c=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+               let id=c["id"] as? String,id != last,id.count<=80 {
+                last=id
+                do {
+                    var result=try perform(c);result["commandID"]=id;result["stage"]="photos_control_result"
+                    try write(result,to:root.appendingPathComponent("result-"+id+".json"))
+                    if c["action"] as? String == "finish" {return}
+                } catch {
+                    try write(["stage":"photos_control_result","commandID":id,"error":error.localizedDescription],to:root.appendingPathComponent("result-"+id+".json"))
+                }
+            }
+            RunLoop.current.run(until:Date().addingTimeInterval(0.25))
+        }
+    }
+    private func perform(_ c:[String:Any]) throws -> [String:Any] {
+        let action=c["action"] as? String ?? ""
+        if action=="finish" {return ["finished":true]}
+        if action=="launch" {photos.activate();return state()}
+        guard photos.state == .runningForeground else{throw failure("System Photos must be foreground")}
+        switch action {
+        case "state":return state()
+        case "tapLabel","holdLabel","setSlider":
+            let label=c["label"] as? String ?? ""
+            guard !label.isEmpty,!blocked.contains(where:{label.localizedCaseInsensitiveContains($0)}) else{throw failure("Action label outside photo editing scope")}
+            let matches=photos.descendants(matching:.any).matching(NSPredicate(format:"label == %@ OR identifier == %@",label,label))
+            let index=c["index"] as? Int ?? 0
+            guard index>=0,index<matches.count else{throw failure("Observed element absent")}
+            let element=matches.element(boundBy:index)
+            guard element.exists,element.isHittable else{throw failure("Observed element not hittable")}
+            if action=="holdLabel" {element.press(forDuration:1.5)}
+            else if action=="setSlider" {
+                guard element.elementType == .slider,let value=c["value"] as? Double,value.isFinite,(0...1).contains(value) else{throw failure("Valid slider/value required")}
+                element.adjust(toNormalizedSliderPosition:value)
+            } else {element.tap()}
+        case "tapPoint","drag":
+            func coordinate(_ x:String,_ y:String) throws -> XCUICoordinate {
+                guard let a=c[x] as? Double,let b=c[y] as? Double,a.isFinite,b.isFinite,(0...1).contains(a),(0...1).contains(b) else{throw failure("Bounded screen coordinates required")}
+                return photos.coordinate(withNormalizedOffset:CGVector(dx:a,dy:b))
+            }
+            let start=try coordinate("x","y")
+            if action=="drag" {start.press(forDuration:0.1,thenDragTo:try coordinate("endX","endY"))}
+            else {start.tap()}
+        case "swipe":
+            switch c["direction"] as? String {
+            case "up":photos.swipeUp()
+            case "down":photos.swipeDown()
+            case "left":photos.swipeLeft()
+            case "right":photos.swipeRight()
+            default:throw failure("Unsupported swipe")
+            }
+        case "screenshot":
+            let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("PhotosControl")
+            let name="screen-"+(c["id"] as? String ?? UUID().uuidString)+".png"
+            try photos.screenshot().pngRepresentation.write(to:root.appendingPathComponent(name),options:.atomic)
+            return ["screenshot":name,"scope":"System Photos UI; not exported original media"]
+        default:throw failure("Unsupported command")
+        }
+        return state()
+    }
+    private func state()->[String:Any] {
+        var rows:[[String:Any]]=[]
+        for element in photos.descendants(matching:.any).allElementsBoundByIndex.prefix(160) where element.exists {
+            let f=element.frame
+            rows.append(["label":String(element.label.prefix(240)),"identifier":String(element.identifier.prefix(240)),
+                "type":element.elementType.rawValue,"hittable":element.isHittable,"enabled":element.isEnabled,
+                "value":String(describing:element.value ?? ""),"frame":[f.origin.x,f.origin.y,f.width,f.height]])
+        }
+        return ["bundle":"com.apple.mobileslideshow","applicationState":photos.state.rawValue,"elements":rows]
+    }
+    private func write(_ value:[String:Any],to url:URL) throws {
+        try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys,.prettyPrinted]).write(to:url,options:.atomic)
+    }
+    private func failure(_ reason:String)->NSError {NSError(domain:"PalettePhotosControl",code:1,userInfo:[NSLocalizedDescriptionKey:reason])}
+}

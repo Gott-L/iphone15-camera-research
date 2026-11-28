@@ -1,0 +1,46 @@
+name: Build Photos control runner
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - DeviceUITests/**
+      - PaletteControl.xcodeproj/**
+      - scripts/generate_control_project.py
+      - .github/workflows/ios-control.yml
+permissions:
+  contents: read
+jobs:
+  build-control:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify test runner project
+        run: python3 scripts/generate_control_project.py --check
+      - name: Compile physical-device UI test runner
+        run: |
+          mkdir -p work
+          set -o pipefail
+          xcodebuild build-for-testing -project PaletteControl.xcodeproj -scheme PaletteDeviceUITests -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath work/Control CODE_SIGNING_ALLOWED=NO | tee work/control-build.log
+      - name: Package unsigned control app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib,shutil,zipfile
+          products=Path('work/Control/Build/Products/Debug-iphoneos')
+          candidates=list(products.glob('*-Runner.app'))
+          assert len(candidates)==1,candidates
+          app=candidates[0]
+          p=app/'Info.plist';info=plistlib.loads(p.read_bytes());info['UIFileSharingEnabled']=True;info['LSSupportsOpeningDocumentsInPlace']=True;info['CFBundleDisplayName']='Palette 照片测试';p.write_bytes(plistlib.dumps(info))
+          assert (app/'PlugIns/PaletteDeviceUITests.xctest').is_dir()
+          with zipfile.ZipFile('work/PalettePhotosControl-unsigned.ipa','w',zipfile.ZIP_DEFLATED) as z:
+              for path in app.rglob('*'):
+                  if path.is_file():z.write(path,Path('Payload')/app.name/path.relative_to(app))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PalettePhotosControl-build-results
+          path: |
+            work/PalettePhotosControl-unsigned.ipa
+            work/control-build.log
