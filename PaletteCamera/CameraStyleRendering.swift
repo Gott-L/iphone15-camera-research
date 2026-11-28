@@ -9,6 +9,7 @@ struct CameraStyleSelection: Equatable, Sendable {
     var intensity = 1.0
 
     var isNeutral: Bool { intensity == 0 || (cast == "Standard" && tone == 0 && color == 0) }
+    var isMonochrome: Bool { cast == "StarkBW" || cast == "LongGray" }
 
     var rendererOptions: [String: String] {
         ["engine": "proxy", "cast": cast, "tone": String(tone), "color": String(color), "intensity": String(intensity)]
@@ -40,16 +41,30 @@ final class CameraStyleRendering {
         filter.colorSpace = linearSpace
         filter.extrapolate = false
         guard let output = filter.outputImage else { throw StyleRenderError.renderFailed }
+        return try Self.finishColor(output, with: selection)
+    }
+
+    // The proxy supplies tone and color mapping. Monochrome presets also need a saturation stage.
+    static func finishColor(_ image: CIImage, with selection: CameraStyleSelection) throws -> CIImage {
+        guard selection.isMonochrome, selection.intensity > 0 else { return image }
+        let filter = CIFilter.colorControls()
+        filter.inputImage = image
+        filter.saturation = Float(1 - min(1, max(0, selection.intensity)))
+        guard let output = filter.outputImage else { throw StyleRenderError.renderFailed }
         return output
     }
 
-    func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection) throws -> CGImage {
+    func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection, audit: Bool) throws -> CGImage {
         let source = CIImage(cvPixelBuffer: buffer)
         let scale = min(1, 768 / max(source.extent.width, source.extent.height))
         let small = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let output = try styled(small, with: selection)
         guard let picture = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: displaySpace) else {
             throw StyleRenderError.renderFailed
+        }
+        if audit {
+            logComparison(stage: "camera_software_style_preview_pixels", source: small,
+                          result: CIImage(cgImage: picture), selection: selection)
         }
         return picture
     }
@@ -72,7 +87,48 @@ final class CameraStyleRendering {
               properties[kCGImagePropertyPixelHeight] as? Int == Int(image.extent.height) else {
             throw StyleRenderError.renderFailed
         }
+        if let written = CIImage(data: heic, options: [.applyOrientationProperty: true]) {
+            logComparison(stage: "camera_software_style_still_pixels", source: image,
+                          result: written, selection: selection)
+        }
         return heic
+    }
+
+    private func logComparison(stage: String, source: CIImage, result: CIImage, selection: CameraStyleSelection) {
+        let baseline = sample(source)
+        let styled = sample(result)
+        var channelDifference = 0
+        var maxChannelSpread = 0
+        for i in stride(from: 0, to: styled.count, by: 4) {
+            let red = Int(styled[i])
+            let green = Int(styled[i + 1])
+            let blue = Int(styled[i + 2])
+            channelDifference += abs(Int(baseline[i]) - red) +
+                abs(Int(baseline[i + 1]) - green) + abs(Int(baseline[i + 2]) - blue)
+            maxChannelSpread = max(maxChannelSpread, max(red, green, blue) - min(red, green, blue))
+        }
+        NativeLabLog.write([
+            "stage": stage, "cast": selection.cast, "tone": selection.tone, "color": selection.color,
+            "intensity": selection.intensity, "width": Int(result.extent.width), "height": Int(result.extent.height),
+            "meanAbsoluteRGBDifference": Double(channelDifference) / Double(styled.count / 4 * 3),
+            "maxOutputRGBChannelSpread": maxChannelSpread
+        ])
+    }
+
+    private func sample(_ image: CIImage) -> [UInt8] {
+        let side = 32
+        let size = CGFloat(side)
+        let extent = image.extent
+        let normalized = image.transformed(by: .init(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: .init(scaleX: size / extent.width, y: size / extent.height))
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        bytes.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            context.render(normalized, toBitmap: base, rowBytes: side * 4,
+                           bounds: CGRect(x: 0, y: 0, width: size, height: size),
+                           format: .RGBA8, colorSpace: displaySpace)
+        }
+        return bytes
     }
 
     static func verifyPixels() -> [String: Any] {
@@ -93,12 +149,18 @@ final class CameraStyleRendering {
         do {
             let control = try pixels(.init())
             let warm = try pixels(.init(cast: "WarmAuthentic", tone: -0.8, color: 0.8))
+            let warmOtherTone = try pixels(.init(cast: "WarmAuthentic", tone: 0.8, color: 0.8))
+            let warmOtherColor = try pixels(.init(cast: "WarmAuthentic", tone: -0.8, color: -0.8))
             let cool = try pixels(.init(cast: "Cool", tone: 0.8, color: -0.8))
+            let stark = try pixels(.init(cast: "StarkBW"))
+            let gray = try pixels(.init(cast: "LongGray"))
             let repeated = try pixels(.init())
             return ["stage": "camera_software_style_cube_audit", "baselineStable": control == repeated,
                     "warmChanged": control != warm, "coolChanged": control != cool, "stylesDiffer": warm != cool,
+                    "toneAxisChanged": warm != warmOtherTone, "colorAxisChanged": warm != warmOtherColor,
                     "standardRGB": Array(control.prefix(3)), "warmRGB": Array(warm.prefix(3)),
-                    "coolRGB": Array(cool.prefix(3))]
+                    "coolRGB": Array(cool.prefix(3)), "starkRGB": Array(stark.prefix(3)),
+                    "grayRGB": Array(gray.prefix(3))]
         } catch {
             return ["stage": "camera_software_style_cube_audit", "error": error.localizedDescription]
         }

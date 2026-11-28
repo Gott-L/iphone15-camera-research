@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CryptoKit
 import Foundation
 import ImageIO
@@ -10,6 +11,55 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    @MainActor
+    func testStyledPreviewLayerCoversCameraAndClearsOnReset() throws {
+        let view = CameraPreview.PreviewView(frame: CGRect(x: 0, y: 0, width: 240, height: 320))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(fixture() as CFData, nil))
+        let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        view.layoutSubviews()
+        let siblings = try XCTUnwrap(view.layer.sublayers)
+        XCTAssertTrue(siblings.first === view.previewLayer)
+        let styleLayer = try XCTUnwrap(siblings.last)
+        XCTAssertFalse(styleLayer === view.previewLayer)
+        XCTAssertEqual(styleLayer.frame, view.previewLayer.frame)
+        XCTAssertTrue(styleLayer.isHidden)
+
+        view.showSoftwareStyle = true
+        view.showStyledFrame(frame)
+        XCTAssertFalse(styleLayer.isHidden)
+        XCTAssertNotNil(styleLayer.contents)
+        view.showFocus(at: CGPoint(x: 100, y: 100), locked: true)
+        XCTAssertFalse(view.layer.sublayers?.last === styleLayer)
+        view.showStyledFrame(nil)
+        XCTAssertTrue(styleLayer.isHidden)
+        XCTAssertNil(styleLayer.contents)
+    }
+
+    func testMonochromePresetsRemoveChromaAtFullStrength() throws {
+        let source = CIImage(color: CIColor(red: 0.9, green: 0.35, blue: 0.1))
+        let bounds = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = CIContext()
+        func channelSpread(cast: String, intensity: Double) throws -> Int {
+            let output = try CameraStyleRendering.finishColor(source, with: .init(cast: cast, intensity: intensity))
+            var bytes = [UInt8](repeating: 0, count: 4)
+            bytes.withUnsafeMutableBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                context.render(output, toBitmap: base, rowBytes: 4, bounds: bounds, format: .RGBA8, colorSpace: colorSpace)
+            }
+            return Int(bytes.prefix(3).max() ?? 0) - Int(bytes.prefix(3).min() ?? 0)
+        }
+        let original = try channelSpread(cast: "Standard", intensity: 1)
+        XCTAssertGreaterThan(original, 100)
+        for cast in ["StarkBW", "LongGray"] {
+            XCTAssertEqual(try channelSpread(cast: cast, intensity: 0), original)
+            let partial = try channelSpread(cast: cast, intensity: 0.5)
+            XCTAssertGreaterThan(partial, 1)
+            XCTAssertLessThan(partial, original)
+            XCTAssertLessThanOrEqual(try channelSpread(cast: cast, intensity: 1), 1)
+        }
+    }
+
     func testAppleHDRJPEGCanBecomeAnEditableHEICWithGainMap() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let original = try Data(contentsOf: url)

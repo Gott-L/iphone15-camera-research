@@ -22,7 +22,7 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
+        let view = PreviewView(frame: .zero)
         view.previewLayer.videoGravity = .resizeAspectFill
         view.previewLayer.session = session
         let tap = UITapGestureRecognizer(target: context.coordinator,
@@ -106,30 +106,34 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     final class PreviewView: UIView {
+        let previewLayer = AVCaptureVideoPreviewLayer()
         private let focusBox = CALayer()
         private let styledFrame = CALayer()
         var showSoftwareStyle = false
         private var focusRevision = 0
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
-        var previewLayer: AVCaptureVideoPreviewLayer {
-            layer as! AVCaptureVideoPreviewLayer
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.addSublayer(previewLayer)
+            styledFrame.contentsGravity = .resizeAspectFill
+            styledFrame.masksToBounds = true
+            styledFrame.isHidden = true
+            layer.addSublayer(styledFrame)
         }
 
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
         func showStyledFrame(_ picture: CGImage?) {
-            if let picture, showSoftwareStyle {
-                if styledFrame.superlayer == nil {
-                    styledFrame.contentsGravity = .resizeAspectFill
-                    styledFrame.masksToBounds = true
-                    layer.insertSublayer(styledFrame, at: 0)
-                }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                styledFrame.frame = bounds
-                styledFrame.contents = picture
-                CATransaction.commit()
-            } else {
-                styledFrame.contents = nil
+            let visiblePicture = showSoftwareStyle ? picture : nil
+            let wasHidden = styledFrame.isHidden
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            styledFrame.contents = visiblePicture
+            styledFrame.isHidden = visiblePicture == nil
+            CATransaction.commit()
+            if wasHidden, let visiblePicture, window != nil {
+                NativeLabLog.write(["stage": "camera_software_style_preview_presented",
+                                    "width": visiblePicture.width, "height": visiblePicture.height])
             }
         }
 
@@ -152,7 +156,11 @@ struct CameraPreview: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewLayer.frame = bounds
             styledFrame.frame = bounds
+            CATransaction.commit()
             updateRotation()
         }
 

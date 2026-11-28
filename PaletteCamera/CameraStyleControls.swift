@@ -20,7 +20,10 @@ struct CameraStyleControls: View {
                     ForEach(SoftwareStyleModel.casts, id: \.self) { cast in
                         Text(Self.names[cast, default: cast]).tag(cast)
                     }
-                }.pickerStyle(.menu)
+                }
+                .pickerStyle(.menu)
+                .lineLimit(1)
+                .layoutPriority(1)
                 Spacer()
                 Button("重置", action: reset)
                 Button("关闭风格", action: disable)

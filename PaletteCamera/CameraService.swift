@@ -82,7 +82,10 @@ final class CameraService: NSObject, ObservableObject {
     private var frameSelection: CameraStyleSelection?
     private var softwareRenderer: CameraStyleRendering?
     private var lastStyleFrame = 0.0
+    private var lastStyleAudit = 0.0
+    private var lastAuditedStyle: CameraStyleSelection?
     private var lastStyleFailure: CameraStyleSelection?
+    private let stylePreviewDelivery = DispatchSemaphore(value: 1)
     var onStyledPreview: ((CGImage?) -> Void)?
     private let timeLapse = TimeLapseRecorder()
     private var auditedFrames = 0
@@ -876,6 +879,10 @@ final class CameraService: NSObject, ObservableObject {
         let enabled = selectedMode == .photo && (softwareSelection.map { !$0.isNeutral } ?? false)
         if !enabled {
             if session.outputs.contains(stylePreviewOutput) { session.removeOutput(stylePreviewOutput) }
+            frameQueue.async {
+                self.lastAuditedStyle = nil
+                self.lastStyleAudit = 0
+            }
             publish { $0.onStyledPreview?(nil) }
             return
         }
@@ -884,12 +891,20 @@ final class CameraService: NSObject, ObservableObject {
                 report("当前相机配置无法开启新版风格预览。")
                 return
             }
-            stylePreviewOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            ]
             stylePreviewOutput.alwaysDiscardsLateVideoFrames = true
-            stylePreviewOutput.setSampleBufferDelegate(self, queue: frameQueue)
             session.addOutput(stylePreviewOutput)
+            let preferredFormats = [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_32BGRA]
+            let supported = stylePreviewOutput.availableVideoPixelFormatTypes
+            let pixelFormat = preferredFormats.first(where: supported.contains)
+            if let format = pixelFormat {
+                stylePreviewOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+            } else {
+                stylePreviewOutput.videoSettings = [:]
+            }
+            stylePreviewOutput.setSampleBufferDelegate(self, queue: frameQueue)
+            NativeLabLog.write(["stage": "camera_software_style_preview_configured",
+                                "pixelFormat": pixelFormat.map { String($0) } ?? "automatic"])
         }
         if let connection = stylePreviewOutput.connection(with: .video) {
             if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
@@ -1183,16 +1198,26 @@ extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === stylePreviewOutput {
             let now = CACurrentMediaTime()
-            guard let selection = frameSelection, !selection.isNeutral, now - lastStyleFrame >= 1.0 / 24,
+            guard let selection = frameSelection, !selection.isNeutral, now - lastStyleFrame >= 0.03,
                   let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             lastStyleFrame = now
-            if softwareRenderer == nil { softwareRenderer = CameraStyleRendering() }
+            let renderer = softwareRenderer ?? CameraStyleRendering()
+            softwareRenderer = renderer
+            guard stylePreviewDelivery.wait(timeout: .now()) == .success else { return }
             do {
-                if let picture = try softwareRenderer?.preview(pixelBuffer, selection: selection) {
-                    lastStyleFailure = nil
-                    publish { $0.onStyledPreview?(picture) }
+                let audit = lastAuditedStyle != selection && now - lastStyleAudit >= 1
+                let picture = try renderer.preview(pixelBuffer, selection: selection, audit: audit)
+                if audit {
+                    lastStyleAudit = now
+                    lastAuditedStyle = selection
+                }
+                lastStyleFailure = nil
+                DispatchQueue.main.async { [weak self, stylePreviewDelivery] in
+                    defer { stylePreviewDelivery.signal() }
+                    self?.onStyledPreview?(picture)
                 }
             } catch {
+                stylePreviewDelivery.signal()
                 if lastStyleFailure != selection {
                     lastStyleFailure = selection
                     report("新版风格引擎未返回可用画面，已恢复普通预览。")
