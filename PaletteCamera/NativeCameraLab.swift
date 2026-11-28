@@ -278,6 +278,16 @@ struct NativeCameraLab: View {
         case "softwareProbe": software.probe(command)
         case "cameraStyleCubeAudit":
             Task.detached(priority: .userInitiated) { NativeLabLog.write(CameraStyleRendering.verifyPixels()) }
+        case "portraitSkinAudit":
+            Task.detached(priority: .userInitiated) {
+                let file = URL.documentsDirectory.appending(path: "NativeCameraLab/PortraitAudit.png")
+                guard let bytes = try? Data(contentsOf: file), bytes.count == 791555,
+                      SystemPhotos.hash(bytes) == "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5" else {
+                    NativeLabLog.write(["stage":"native_portrait_skin_audit","error":"Portrait fixture unavailable"])
+                    return
+                }
+                NativeLabLog.write(CameraStyleRendering.auditPortraitSample(bytes))
+            }
         case "softwareOpen", "softwareLive":
             guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
             showSoftware = true
@@ -780,21 +790,43 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
                     let editable = try await Task.detached(priority: .userInitiated) {
                         NativeLabLog.write(CaptureEvidence.inspect(data))
-                        let rendered = try CameraStyleRendering().still(data, selection: look, nativeCapture: true,
-                                                                         mainCamera: mainCamera, skinMatte: skin)
+                        let renderer = CameraStyleRendering()
+                        let rendered = try renderer.still(data, selection: look, nativeCapture: true,
+                                                          mainCamera: mainCamera, skinMatte: skin, matchLiveMotion: live)
                         guard let movie, let root else {
                             let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
                         let target = root.appending(path: "styled.mov")
-                        try await SystemPhotos.prepareStyledLiveMovie(source: movie, target: target)
+                        let motionSource: URL
+                        if look.isNeutral {
+                            motionSource = movie.url
+                        } else {
+                            motionSource = root.appending(path: "rendered.mov")
+                            let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) { input, output in
+                                try renderer.renderMotionFrame(input, into: output, selection: look)
+                            }
+                            try renderedMovie.write(to: motionSource, options: .atomic)
+                        }
+                        try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target)
+                        let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
+                        let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
+                        guard try LivePhotoVideo.preservesLivePairTracks(raw, in: finalMovie) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        NativeLabLog.write(["stage":"native_live_tracks_validated","pictureGradesApplied":!look.isNeutral,
+                                            "frameCount":try LivePhotoVideo.frameCount(of:finalMovie),"originalTracksPreserved":true])
                         let still = root.appending(path: "styled.heic")
                         if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
+                                if !look.isNeutral, movie.coverTime.isNumeric {
+                                    await renderer.auditSavedMotion(source: movie.url, result: target, coverTime: movie.coverTime, selection: look)
+                                }
                                 return (image.data, target, image.hdrPreserved, true)
                             }
                         }
+                        guard look.isNeutral else { throw StyleBatchError.invalidOutput }
                         let compatible = try StyleBatchConversion.convert(data, date: nil, livePhoto: true, preservePhotoGraph: true)
                         try compatible.data.write(to: still, options: .atomic)
                         guard await SystemPhotos.acceptsLivePair(still: still, movie: target) else {
@@ -827,7 +859,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
             settings.enabledSemanticSegmentationMatteTypes = [.skin]
         }
-        if let root { settings.livePhotoMovieFileURL = root.appending(path: "capture.mov") }
+        if let root {
+            settings.livePhotoMovieFileURL = root.appending(path: "capture.mov")
+            if !look.isNeutral, output.availableLivePhotoVideoCodecTypes.contains(.hevc) {
+                settings.livePhotoVideoCodecType = .hevc
+            }
+        }
         NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
                             "deviceType":device?.deviceType.rawValue ?? "",
                             "primaryCamera":physical?.deviceType.rawValue ?? "",
@@ -1028,13 +1065,17 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
 }
 
 private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
-    private let finish: (Data?, CIImage?, URL?, Error?) -> Void
+    struct Motion {
+        let url: URL
+        let coverTime: CMTime
+    }
+    private let finish: (Data?, CIImage?, Motion?, Error?) -> Void
     private var photoData: Data?
     private var skin: CIImage?
-    private var movie: URL?
+    private var movie: Motion?
     private var processingError: Error?
 
-    init(finish: @escaping (Data?, CIImage?, URL?, Error?) -> Void) { self.finish = finish }
+    init(finish: @escaping (Data?, CIImage?, Motion?, Error?) -> Void) { self.finish = finish }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         photoData = photo.fileDataRepresentation()
@@ -1045,7 +1086,7 @@ private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
                      duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if let error { processingError = error }
-        else { movie = outputFileURL }
+        else { movie = Motion(url: outputFileURL, coverTime: photoDisplayTime) }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
@@ -101,7 +102,7 @@ final class CameraStyleRendering {
     }
 
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
-               mainCamera: Bool = false, skinMatte: CIImage? = nil) throws -> Data {
+               mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -110,10 +111,11 @@ final class CameraStyleRendering {
         metadata[kCGImagePropertyOrientation as String] = 1
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
-        let noiseLevel = nativeCapture && mainCamera && iso >= 320 ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
+        let noiseLevel = nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
+            ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
         var skin: CIImage?
         var skinSource = "none"
-        if nativeCapture, !selection.isMonochrome, !selection.isNeutral {
+        if nativeCapture, !matchLiveMotion, !selection.isMonochrome, !selection.isNeutral {
             if let skinMatte {
                 skin = skinMatte.oriented(forExifOrientation: orientation)
                 skinSource = "camera"
@@ -161,6 +163,91 @@ final class CameraStyleRendering {
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
         }
         return nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
+    }
+
+    func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection) throws {
+        let source = CIImage(cvPixelBuffer: input)
+        let attachments = CVBufferCopyAttachments(input, .shouldPropagate)
+        let space = attachments.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0) }
+            ?? CGColorSpace(name: CGColorSpace.itur_709) ?? displaySpace
+        let transfer = CVBufferCopyAttachment(input, kCVImageBufferTransferFunctionKey, nil) as? String
+        let hdr = transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+            || transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+        let styled = try styled(source, with: selection, preserveHighlights: hdr)
+        context.render(styled, to: output, bounds: source.extent, colorSpace: space)
+    }
+
+    func auditSavedMotion(source: URL, result: URL, coverTime: CMTime, selection: CameraStyleSelection) async {
+        let original = AVAssetImageGenerator(asset: AVURLAsset(url: source))
+        let graded = AVAssetImageGenerator(asset: AVURLAsset(url: result))
+        for generator in [original, graded] {
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 640, height: 640)
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        }
+        do {
+            let reference = CIImage(cgImage: try await original.image(at: coverTime).image)
+            let exported = CIImage(cgImage: try await graded.image(at: coverTime).image)
+            let expected = try styled(reference, with: selection)
+            NativeLabLog.write(["stage":"native_live_motion_pixels","cast":selection.cast,"tone":selection.tone,
+                                "color":selection.color,"intensity":selection.intensity,
+                                "frameTime":coverTime.seconds,
+                                "sourceToSavedRGBDifference":Self.distance(sample(reference), sample(exported)),
+                                "styledReferenceToSavedRGBDifference":Self.distance(sample(expected), sample(exported))])
+        } catch {
+            NativeLabLog.write(["stage":"native_live_motion_audit_failed","error":error.localizedDescription])
+        }
+    }
+
+    private static func distance(_ first: [UInt8], _ second: [UInt8]) -> Double {
+        let count = first.count / 4
+        let difference = stride(from: 0, to: first.count, by: 4).reduce(0) { value, i in
+            value + (0..<3).reduce(0) { $0 + abs(Int(first[i + $1]) - Int(second[i + $1])) }
+        }
+        return Double(difference) / Double(count * 3)
+    }
+
+    static func auditPortraitSample(_ data: Data) -> [String: Any] {
+        let stage = "native_portrait_skin_audit"
+        guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]),
+              let mask = PortraitSkinMask.estimate(in: data) else {
+            return ["stage":stage,"realPortrait":true,"detectedSkinMask":false]
+        }
+        let renderer = CameraStyleRendering()
+        do {
+            let look = CameraStyleSelection(cast: "WarmAuthentic", tone: -0.65, color: 0.75)
+            let withoutProtection = try renderer.styled(image, with: look)
+            let maskImage = CIImage(cgImage: mask)
+            let protected = protectSkin(withoutProtection, baseline: image, mask: maskImage)
+            let original = renderer.sample(image)
+            let styled = renderer.sample(withoutProtection)
+            let natural = renderer.sample(protected)
+            let maskValues = renderer.sample(maskImage)
+            var inside = 0
+            var outside = 0
+            var before = 0
+            var after = 0
+            var outsideDelta = 0
+            for i in stride(from: 0, to: styled.count, by: 4) {
+                if maskValues[i] >= 100 {
+                    inside += 1
+                    for c in i..<(i + 3) {
+                        before += abs(Int(original[c]) - Int(styled[c]))
+                        after += abs(Int(original[c]) - Int(natural[c]))
+                    }
+                } else if maskValues[i] == 0 {
+                    outside += 1
+                    for c in i..<(i + 3) { outsideDelta += abs(Int(styled[c]) - Int(natural[c])) }
+                }
+            }
+            return ["stage":stage,"realPortrait":true,"detectedSkinMask":true,"skinSamplePixels":inside,
+                    "backgroundSamplePixels":outside,"skinStyleShiftBefore":Double(before) / Double(max(1, inside * 3)),
+                    "skinStyleShiftAfter":Double(after) / Double(max(1, inside * 3)),
+                    "backgroundDifference":Double(outsideDelta) / Double(max(1, outside * 3))]
+        } catch {
+            return ["stage":stage,"error":error.localizedDescription]
+        }
     }
 
     static func denoise(_ image: CIImage, level: Float) -> CIImage {

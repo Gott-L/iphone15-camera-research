@@ -78,6 +78,21 @@ public enum LivePhotoVideo {
         return true
     }
 
+    /// Compare all original non-picture tracks and timing after rendering the main picture.
+    public static func preservesLivePairTracks(_ original: Data, in rendered: Data) throws -> Bool {
+        let a = try Movie(original.stylePortBytes), b = try Movie(rendered.stylePortBytes)
+        let aMain = try a.mainVideo(), bMain = try b.mainVideo()
+        guard try a.sampleDeltas(aMain) == b.sampleDeltas(bMain) else { return false }
+        var newTracks: [Int: ISOBox] = [:]
+        for track in try b.tracks() { newTracks[try b.trackID(track)] = track }
+        for track in try a.tracks() where track != aMain {
+            guard let other = newTracks[try a.trackID(track)],
+                  try a.sampleDeltas(track) == b.sampleDeltas(other),
+                  try a.samples(track) == b.samples(other) else { return false }
+        }
+        return true
+    }
+
     /// Adds the `wanted` parts the video lacks. `linearThumbnail` is required when that part
     /// is wanted and missing. Returns the new video and the parts added.
     public static func add(
@@ -333,6 +348,10 @@ struct Movie {
 
     /// Every sample's bytes, in decode order, from stsz/stsc/stco (co64).
     func samples(_ track: ISOBox) throws -> [Bytes] {
+        try sampleRanges(track).map { try byteSlice(data, $0.lowerBound, $0.count) }
+    }
+
+    func sampleRanges(_ track: ISOBox) throws -> [Range<Int>] {
         let tables = try sampleTables(track)
         guard let stsz = tables["stsz"], let stsc = tables["stsc"],
               let offsets = tables["stco"] ?? tables["co64"] else {
@@ -353,13 +372,17 @@ struct Movie {
         let chunkOffsets = try (0..<(try readUInt(data, body + 4, 4))).map {
             try readUInt(data, body + 8 + width * $0, width)
         }
-        var output: [Bytes] = []
+        var output: [Range<Int>] = []
         for (index, start) in chunkOffsets.enumerated() {
             let perChunk = runs.last { $0.first <= index + 1 }?.perChunk ?? 0
             var offset = start
             for _ in 0..<perChunk where output.count < count {
-                output.append(try byteSlice(data, offset, sizes[output.count]))
-                offset += sizes[output.count - 1]
+                let size = sizes[output.count]
+                guard offset >= 0, offset <= data.count, size <= data.count - offset else {
+                    throw StylePortError.invalidData("Invalid movie sample range.")
+                }
+                output.append(offset..<(offset + size))
+                offset += size
             }
         }
         guard output.count == count else {
