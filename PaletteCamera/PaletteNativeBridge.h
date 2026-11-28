@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithLog:(void (^)(NSDictionary<NSString *,id> *))log NS_SWIFT_NAME(init(log:));
 - (void)start;
 - (void)stop;
+- (void)selectStyleAtIndex:(NSUInteger)index NS_SWIFT_NAME(selectStyle(at:));
 @property(nonatomic,readonly) NSDictionary<NSString *,id> *report;
 @property(nonatomic,readonly,nullable) id contents;
 - (CGRect)contentsRectAtIndex:(NSUInteger)index NS_SWIFT_NAME(contentsRect(at:));

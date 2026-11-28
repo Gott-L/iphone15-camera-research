@@ -8,6 +8,12 @@ import SwiftUI
 enum SystemPhotos {
     static func token(_ identifier:String)->String { SHA256.hash(data:Data(identifier.utf8)).map{String(format:"%02x",$0)}.joined() }
     static func hash(_ data:Data)->String { SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined() }
+    static func fingerprint(_ url:URL) throws -> [String:Any] {
+        let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
+        var digest=SHA256();var count=0
+        while let chunk=try file.read(upToCount:1024*1024),!chunk.isEmpty {digest.update(data:chunk);count+=chunk.count}
+        return ["movieSHA256":digest.finalize().map{String(format:"%02x",$0)}.joined(),"movieBytes":count]
+    }
     static func authorizeAdding() async throws {
         let read=PHPhotoLibrary.authorizationStatus(for:.readWrite)
         if read == .authorized || read == .limited {return}
@@ -37,13 +43,14 @@ enum SystemPhotos {
     }
     static func saveMovie(_ url:URL) async throws -> String {
         try await authorizeAdding()
+        let fingerprint=try await Task.detached(priority:.utility) {try Self.fingerprint(url)}.value
         var identifier:String?
         try await PHPhotoLibrary.shared().performChanges {
             let request=PHAssetCreationRequest.forAsset();request.addResource(with:.video,fileURL:url,options:nil)
             identifier=request.placeholderForCreatedAsset?.localIdentifier
         }
         guard let identifier else{throw PhotoStoreError.photosSaveFailed}
-        NativeLabLog.write(["stage":"system_photos_movie_write","assetToken":token(identifier),"destination":"PHPhotoLibrary"])
+        NativeLabLog.write(fingerprint.merging(["stage":"system_photos_movie_write","assetToken":token(identifier),"destination":"PHPhotoLibrary"]){_,new in new})
         return identifier
     }
     static func thumbnail(_ asset:PHAsset,size:CGSize) async -> UIImage? {
@@ -74,6 +81,7 @@ enum SystemPhotos {
         guard let photo=resources.first(where:{$0.type == .photo}) else{throw PhotoStoreError.invalidImage}
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("PhotosOriginals",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        do {
         let url=root.appendingPathComponent(URL(fileURLWithPath:photo.originalFilename).lastPathComponent)
         try await writeResource(photo,to:url)
         var pair:URL?
@@ -85,12 +93,28 @@ enum SystemPhotos {
         let data=try Data(contentsOf:url,options:.mappedIfSafe)
         NativeLabLog.write(["stage":"system_photos_original_read","assetToken":token(asset.localIdentifier),"photoSHA256":hash(data),"photoBytes":data.count,"pairedVideo":pair != nil,"resourceTypes":resources.map{$0.type.rawValue},"source":"PHAssetResourceManager original resources"])
         return Original(data:data,fileURL:url,pairedVideo:pair,identifier:asset.localIdentifier)
+        } catch {
+            try? FileManager.default.removeItem(at:root)
+            throw error
+        }
     }
     static func video(_ asset:PHAsset) async -> AVAsset? {
         let options=PHVideoRequestOptions();options.version = .original;options.isNetworkAccessAllowed=true
-        return await withCheckedContinuation { continuation in
+        let result:AVAsset?=await withCheckedContinuation { continuation in
             PHImageManager.default().requestAVAsset(forVideo:asset,options:options) { value,_,_ in continuation.resume(returning:value) }
         }
+        var report:[String:Any]=["stage":"system_photos_video_read","assetToken":token(asset.localIdentifier),"originalRequested":true,"assetReturned":result != nil]
+        if let result {
+            if let duration=try? await result.load(.duration),duration.seconds.isFinite {report["seconds"]=duration.seconds}
+            if let tracks=try? await result.loadTracks(withMediaType:.video),let track=tracks.first {
+                if let size=try? await track.load(.naturalSize) {report["width"]=size.width;report["height"]=size.height}
+            }
+            if let url=(result as? AVURLAsset)?.url,url.isFileURL {
+                if let fingerprint=try? await Task.detached(priority:.utility,operation:{try Self.fingerprint(url)}).value {report.merge(fingerprint){_,new in new}}
+            }
+        }
+        NativeLabLog.write(report)
+        return result
     }
 }
 
@@ -99,14 +123,19 @@ final class SystemPhotosModel:NSObject,ObservableObject,PHPhotoLibraryChangeObse
     @Published private(set) var assets:[PHAsset]=[]
     @Published private(set) var status=PHPhotoLibrary.authorizationStatus(for:.readWrite)
     @Published private(set) var thumbnail:UIImage?
-    override init() {super.init();PHPhotoLibrary.shared().register(self)}
-    deinit {PHPhotoLibrary.shared().unregisterChangeObserver(self)}
+    private var observing=false
+    override init() {super.init()}
+    deinit {if observing {PHPhotoLibrary.shared().unregisterChangeObserver(self)}}
     nonisolated func photoLibraryDidChange(_ changeInstance:PHChange) {Task { @MainActor [weak self] in await self?.refresh(requestAccess:false)}}
     func refresh(requestAccess:Bool) async {
         var value=PHPhotoLibrary.authorizationStatus(for:.readWrite)
         if requestAccess,value == .notDetermined {value=await PHPhotoLibrary.requestAuthorization(for:.readWrite)}
         status=value
-        guard value == .authorized || value == .limited else{assets=[];thumbnail=nil;return}
+        guard value == .authorized || value == .limited else{
+            if observing {PHPhotoLibrary.shared().unregisterChangeObserver(self);observing=false}
+            assets=[];thumbnail=nil;return
+        }
+        if !observing {PHPhotoLibrary.shared().register(self);observing=true}
         let options=PHFetchOptions();options.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)];options.fetchLimit=200
         let fetched=PHAsset.fetchAssets(with:options)
         var next:[PHAsset]=[];fetched.enumerateObjects {asset,_,_ in next.append(asset)};assets=next
@@ -174,13 +203,38 @@ private struct SystemVideoDetail:View {
     let asset:PHAsset
     @State private var player:AVPlayer?
     @State private var failed=false
+    @State private var playing=false
+    @State private var itemObserver:NSKeyValueObservation?
+    @State private var playbackObserver:NSKeyValueObservation?
     var body:some View {
         Group {
-            if let player {VideoPlayer(player:player)}
+            if let player {
+                VStack {
+                    VideoPlayer(player:player)
+                    Button {
+                        if playing {player.pause()} else{player.play()}
+                        playing.toggle()
+                    } label: {Label(playing ? "暂停" : "播放",systemImage:playing ? "pause.fill" : "play.fill")}
+                        .buttonStyle(.bordered).accessibilityLabel(playing ? "暂停系统视频" : "播放系统视频")
+                }
+            }
             else if failed {ContentUnavailableView("无法读取视频",systemImage:"exclamationmark.triangle",description:Text("请检查照片访问权限及网络连接。"))}
             else {ProgressView("正在读取系统照片中的视频…")}
         }.navigationTitle("视频").task {
-            if let value=await SystemPhotos.video(asset) {player=AVPlayer(playerItem:AVPlayerItem(asset:value))} else{failed=true}
-        }.onDisappear {player?.pause()}
+            if let value=await SystemPhotos.video(asset) {
+                guard !Task.isCancelled else{return}
+                let item=AVPlayerItem(asset:value);let token=SystemPhotos.token(asset.localIdentifier)
+                itemObserver=item.observe(\.status,options:[.initial,.new]) {item,_ in
+                    NativeLabLog.write(["stage":"system_photos_video_ready","assetToken":token,"status":item.status.rawValue,"error":item.error?.localizedDescription ?? "none"])
+                }
+                let next=AVPlayer(playerItem:item)
+                playbackObserver=next.observe(\.timeControlStatus,options:[.new]) {value,_ in
+                    NativeLabLog.write(["stage":"system_photos_video_playback","assetToken":token,"timeControlStatus":value.timeControlStatus.rawValue,"seconds":value.currentTime().seconds.isFinite ? value.currentTime().seconds : 0])
+                }
+                player=next
+            } else{failed=true}
+        }.onReceive(NotificationCenter.default.publisher(for:.AVPlayerItemDidPlayToEndTime)) {event in
+            if let item=event.object as? AVPlayerItem,item === player?.currentItem {playing=false;player?.seek(to:.zero)}
+        }.onDisappear {player?.pause();playing=false;itemObserver=nil;playbackObserver=nil}
     }
 }

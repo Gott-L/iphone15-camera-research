@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import StylePortCore
@@ -9,6 +10,17 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testMovieFingerprintCoversMultipleChunksAndTrailingBytes() throws {
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:url)}
+        var data=Data(repeating:0x61,count:2*1024*1024)
+        data.append(contentsOf:[0x00,0x62,0xFF])
+        try data.write(to:url)
+        let result=try SystemPhotos.fingerprint(url)
+        XCTAssertEqual(result["movieBytes"] as? Int,data.count)
+        XCTAssertEqual(result["movieSHA256"] as? String,SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined())
+    }
+
     func testEXIFOrientationIsAppliedOnce() async throws {
         let data = try fixture(orientation: 6)
         let image = try await StyleRenderer().preview(data: data, recipe: StyleRecipe(), maxDimension: 200)
