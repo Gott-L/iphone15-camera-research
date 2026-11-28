@@ -11,11 +11,16 @@ struct NativeCameraLab: View {
     @State private var showNative = false
     @State private var lastCommandID: String?
     @State private var host: NativeCameraHost?
+    @State private var nativeCaptureStatus = ""
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
     @StateObject private var metadataAudit = NativeMetadataAudit()
     @StateObject private var nativeProcessor = NativeProcessorProbeModel()
     private let automaticOpen: Bool
+
+    private func takeNativeStylePhoto() {
+        host?.takeStylePhoto { message in nativeCaptureStatus = message }
+    }
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false) {
         self.automaticOpen = automaticOpen
@@ -108,17 +113,27 @@ struct NativeCameraLab: View {
                 PaletteNativeBridge.restoreCapabilities()
                 PaletteStyleDiagnostics.stopTracing()
                 host = nil
+                nativeCaptureStatus = ""
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
             }) {
                 NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false })
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: 14) {
+                            Button { takeNativeStylePhoto() } label: { Image(systemName: "camera.aperture") }
+                                .accessibilityLabel("按当前原生风格拍照")
                             Button { host?.showStylePicker() } label: { Image(systemName: "paintpalette.fill") }
                                 .accessibilityLabel("显示原生二维风格盘")
                             Button { showNative = false } label: { Image(systemName: "xmark.circle.fill") }
                                 .accessibilityLabel("关闭原生相机")
                         }.font(.title2).tint(.yellow).padding(12).background(.black.opacity(0.65), in: Capsule())
                             .padding(.top, 54).padding(.trailing, 12)
+                    }
+                    .overlay(alignment: .topLeading) {
+                        if !nativeCaptureStatus.isEmpty {
+                            Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
+                                .padding(6).background(.black.opacity(0.7)).padding(.top, 112)
+                                .allowsHitTesting(false)
+                        }
                     }
                     .task {
                         guard requestStyles else { return }
@@ -195,6 +210,7 @@ struct NativeCameraLab: View {
         case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
+        case "nativeStylePhoto": takeNativeStylePhoto()
         case "hardware": log(PaletteNativeBridge.inspectHardware())
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
@@ -519,6 +535,48 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
     }
 
+    private var pendingPhoto: NativeStylePhoto?
+
+    func takeStylePhoto(status: @escaping (String) -> Void) {
+        guard pendingPhoto == nil else { return }
+        guard let native, let values = PaletteStyleDiagnostics.selectedLook(in: native),
+              let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
+              let color = values["colorBias"] as? Double, let intensity = values["castIntensity"] as? Double,
+              let session = PaletteStyleDiagnostics.preview(for: native)?.session, session.isRunning,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              output.connection(with: .video)?.isActive == true else {
+            status("当前模式未提供风格或照片输出")
+            NativeLabLog.write(["stage":"native_style_shutter_unavailable",
+                                "lookAvailable":native.flatMap { PaletteStyleDiagnostics.selectedLook(in: $0) } != nil,
+                                "outputs":native.flatMap { PaletteStyleDiagnostics.preview(for: $0)?.session }?.outputs.map { String(describing: type(of: $0)) } ?? []])
+            return
+        }
+        let look = CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity)
+        let job = NativeStylePhoto { [weak self] data, error in
+            Task { @MainActor in
+                defer { self?.pendingPhoto = nil }
+                do {
+                    if let error { throw error }
+                    guard let data else { throw StyleRenderError.renderFailed }
+                    let copy = try await Task.detached(priority: .userInitiated) {
+                        try CameraStyleRendering().still(data, selection: look)
+                    }.value
+                    _ = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: copy)
+                    status("已保存 · 原片已归档")
+                    NativeLabLog.write(["stage":"native_style_shutter_saved","cast":cast,"tone":tone,"color":color])
+                } catch {
+                    status(error.localizedDescription)
+                    NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
+                }
+            }
+        }
+        let settings = AVCapturePhotoSettings()
+        settings.maxPhotoDimensions = output.maxPhotoDimensions
+        pendingPhoto = job
+        status("正在拍摄")
+        output.capturePhoto(with: settings, delegate: job)
+    }
+
     func snapshot(stage: String) {
         var event = PaletteNativeBridge.diagnose(controller: native ?? self)
         event["stage"] = stage
@@ -579,4 +637,21 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     @objc private func accessibleExit() -> Bool { close?(); return true }
+}
+
+private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
+    private let finish: (Data?, Error?) -> Void
+    private var photoData: Data?
+    private var processingError: Error?
+
+    init(finish: @escaping (Data?, Error?) -> Void) { self.finish = finish }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        photoData = photo.fileDataRepresentation()
+        processingError = error
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        finish(photoData, error ?? processingError)
+    }
 }

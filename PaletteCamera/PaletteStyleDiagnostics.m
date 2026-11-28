@@ -202,6 +202,36 @@ static NSDictionary *PaletteInputSummary(id value) {
         @"limitation":@"This sample's attachments only; absence here is not absence inside ISP"};
 }
 
++ (AVCaptureVideoPreviewLayer *)previewForController:(UIViewController *)controller {
+    id layer = PaletteRead(PaletteRead(controller, @"captureController"), @"videoPreviewLayer");
+    return [layer isKindOfClass:AVCaptureVideoPreviewLayer.class] ? layer : nil;
+}
+
++ (NSDictionary *)selectedLook:(UIViewController *)controller {
+    id style = PaletteRead(PaletteRead(controller, @"viewfinderViewController"), @"_currentSmartStyle");
+    NSDictionary *values = PaletteStyle(style);
+    NSNumber *cast = values[@"castType"];
+    if (![cast isKindOfClass:NSNumber.class]) return nil;
+    Class cls = NSClassFromString(@"CAMCaptureConversions");
+    SEL selector = NSSelectorFromString(@"AVSmartStyleCastTypeForCEKCastType:");
+    NSMethodSignature *sig = [cls methodSignatureForSelector:selector];
+    if (sig.numberOfArguments != 3 || sig.methodReturnType[0] != '@' ||
+        !strchr("qQ", [sig getArgumentTypeAtIndex:2][0])) return nil;
+    @try {
+        id name = ((id (*)(id,SEL,NSInteger))objc_msgSend)(cls,selector,cast.integerValue);
+        for (NSString *key in @[@"Standard",@"WarmAuthentic",@"GoldWarm",@"Cool",@"Colorful",@"StarkBW",@"LongGray",@"Earthy",@"Neutral",@"BlushWarm",@"BrightPop",@"CloudCover",@"DreamyHues",@"TanWarm",@"UrbanCool"]) {
+            NSString *symbol = [@"AVSmartStyleCastType" stringByAppendingString:key];
+            NSString * __unsafe_unretained *constant = dlsym(RTLD_DEFAULT,symbol.UTF8String);
+            if (constant && [*constant isEqual:name]) {
+                NSMutableDictionary *result = values.mutableCopy;
+                result[@"name"] = key;
+                return result;
+            }
+        }
+    } @catch (__unused NSException *exception) {}
+    return nil;
+}
+
 + (NSDictionary *)inspectController:(UIViewController *)controller {
     id viewfinder = PaletteRead(controller, @"viewfinderViewController");
     id capture = PaletteRead(controller, @"captureController");
