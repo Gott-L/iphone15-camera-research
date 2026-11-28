@@ -63,11 +63,26 @@ enum StyleBatchConversion {
             let swapsAxes = (5...8).contains(p[kCGImagePropertyOrientation] as? Int ?? 1)
             return swapsAxes ? [height, width] : [width, height]
         }
-        guard let sourceSize = dimensions(original), sourceSize == dimensions(converted) else { return false }
+        let targetSize = dimensions(converted)
+        guard let sourceSize = dimensions(original), sourceSize == targetSize else {
+#if DEBUG
+            print("HDR JPEG base dimensions differ: \(String(describing: dimensions(original))) vs \(String(describing: targetSize))")
+#endif
+            return false
+        }
         let a = try comparisonPixels(original), b = try comparisonPixels(converted)
-        guard a.width == b.width, a.height == b.height else { return false }
+        guard a.width == b.width, a.height == b.height else {
+#if DEBUG
+            print("HDR JPEG thumbnail dimensions differ: \(a.width)x\(a.height) vs \(b.width)x\(b.height)")
+#endif
+            return false
+        }
         let difference = zip(a.pixels, b.pixels).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-        return Double(difference) / Double(a.width * a.height * 3) <= 3
+        let average = Double(difference) / Double(a.width * a.height * 3)
+#if DEBUG
+        print("HDR JPEG base mean absolute RGB difference: \(average)")
+#endif
+        return average <= 3
     }
     private static func equivalentGainMap(_ a: [CFString: Any], _ b: [CFString: Any], tolerance: Int) -> Bool {
         guard let source = a[kCGImageAuxiliaryDataInfoData] as? Data,
