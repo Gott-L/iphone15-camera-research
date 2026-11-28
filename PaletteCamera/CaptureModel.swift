@@ -33,7 +33,8 @@ final class CaptureModel: ObservableObject {
         do {
             let recipe = StyleRecipe()
             let record = try await store.create(original: data, recipe: JSONEncoder().encode(recipe))
-            NativeLabLog.write(CaptureEvidence.inspect(data))
+            let evidence=await Task.detached(priority:.utility) {CaptureEvidence.inspect(data)}.value
+            NativeLabLog.write(evidence)
             if let pairedVideoURL { try await store.attachPairedVideo(pairedVideoURL, to: record) }
             if saveToSystemPhotos {
                 do {

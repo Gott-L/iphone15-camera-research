@@ -43,16 +43,19 @@ struct CameraPreview: UIViewRepresentable {
         context.coordinator.zoomFactor = zoomFactor
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+            uiView.setNeedsLayout()
         }
         let key="\(cameraConfiguration):\(deviceStyleEnabled):\(deviceStyleTone):\(deviceStyleWarmth):\(cameraRunning):\(uiView.previewLayer.connection != nil)"
         if key != context.coordinator.styleKey {
             context.coordinator.styleKey=key
             let report=PaletteDeviceStyleBridge.apply(preview:uiView.previewLayer,enabled:deviceStyleEnabled,
                 tone:Float(deviceStyleTone),warmth:Float(deviceStyleWarmth))
-            NativeLabLog.write(report)
+            context.coordinator.reportWork?.cancel()
+            let work=DispatchWorkItem {NativeLabLog.write(report)}
+            context.coordinator.reportWork=work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350),execute:work)
             if let callback=onDeviceStyleReport { DispatchQueue.main.async { callback(report) } }
         }
-        uiView.setNeedsLayout()
     }
 
     final class Coordinator: NSObject {
@@ -62,6 +65,8 @@ struct CameraPreview: UIViewRepresentable {
         var zoomFactor: Double
         var initialZoom: Double = 1
         var styleKey = ""
+        var reportWork:DispatchWorkItem?
+        deinit {reportWork?.cancel()}
 
         init(onFocus: ((CGPoint) -> Void)?, onLock: ((CGPoint) -> Void)?, onZoom: ((Double) -> Void)?, zoomFactor: Double) {
             self.onFocus = onFocus
@@ -139,7 +144,7 @@ struct CameraPreview: UIViewRepresentable {
             case .portraitUpsideDown: angle = 270
             default: angle = 90
             }
-            if connection.isVideoRotationAngleSupported(angle) {
+            if connection.videoRotationAngle != angle,connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
         }

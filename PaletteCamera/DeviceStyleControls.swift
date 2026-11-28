@@ -7,11 +7,11 @@ struct DeviceStyleControls: View {
     var body: some View {
         VStack(spacing:8) {
             HStack {
-                Text("色调与冷暖").font(.caption.bold())
+                Text("旧版色调与冷暖").font(.caption.bold())
                 Spacer()
                 Button("收起",action:close)
             }
-            Text("拖动调整，拍摄后保留当前效果。")
+            Text("旧版原生处理；不是 iPhone 16 新一代摄影风格。")
                 .font(.caption2).foregroundStyle(.white.opacity(0.75))
             GeometryReader { geometry in
                 let size=geometry.size

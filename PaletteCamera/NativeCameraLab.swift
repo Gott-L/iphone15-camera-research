@@ -26,7 +26,7 @@ struct NativeCameraLab: View {
         NavigationStack {
             Form {
                 Section("拍前原生摄影风格适配") {
-                    Text("调用这台 iPhone 系统内的 CameraUI。先验证原生相机能否运行，再测试拍摄前的风格选择与二维调色盘。")
+                    Text("新版调色盘的界面可出现，但这台手机的新风格预览和成片渲染尚未接通。此处为研究入口。")
                     Toggle("请求原生 Smart Styles（进程内实验）", isOn: $requestStyles)
                         .onChange(of: requestStyles) { _, _ in refresh() }
                     Button("打开原生相机实验") {
@@ -498,13 +498,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         ])
         child.didMove(toParent: self)
         view.layoutIfNeeded()
-        PaletteStyleDiagnostics.startTracing(controller: child)
         NativeLabLog.write(PaletteStyleDiagnostics.inventory())
         inspectStyles()
-        styleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard UIApplication.shared.applicationState == .active else { return }
-            self?.inspectStyles(onlyChanges: true)
-        }
         snapshot(stage: "native_embedded")
         for seconds in [1.0, 3.0, 8.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.snapshot(stage: "native_after_\(Int(seconds))s") }
@@ -545,8 +540,14 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func traceStyles(_ enabled: Bool) {
-        if enabled, let native { PaletteStyleDiagnostics.startTracing(controller: native) }
-        else { PaletteStyleDiagnostics.stopTracing() }
+        styleTimer?.invalidate();styleTimer=nil
+        if enabled, let native {
+            PaletteStyleDiagnostics.startTracing(controller: native)
+            styleTimer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
+                guard UIApplication.shared.applicationState == .active else{return}
+                self?.inspectStyles(onlyChanges:true)
+            }
+        } else { PaletteStyleDiagnostics.stopTracing() }
     }
 
     override func viewDidDisappear(_ animated: Bool) {

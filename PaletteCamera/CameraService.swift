@@ -67,6 +67,9 @@ final class CameraService: NSObject, ObservableObject {
     private var selectedDeviceStyle = false
     private var selectedStyleTone: Double = 0
     private var selectedStyleWarmth: Double = 0
+    private let styleRequestLock=NSLock()
+    private var pendingStyleRequest:(enabled:Bool,tone:Double,warmth:Double)?
+    private var styleRequestScheduled=false
     private var validationContinuation: CheckedContinuation<Data, Error>?
     private var validationToken: UUID?
     private var nativeInputProbe: NativeUncompressedInputProbe?
@@ -232,31 +235,47 @@ final class CameraService: NSObject, ObservableObject {
 
     func setDeviceStyle(enabled:Bool,tone:Double,warmth:Double) {
         guard tone.isFinite,warmth.isFinite,(-1...1).contains(tone),(-1...1).contains(warmth) else{return}
-        sessionQueue.async {
-            guard self.captureState == nil, self.nativeInputProbe == nil,self.selectedMode == .photo,let device=self.videoInput?.device else{return}
-            if enabled,self.selectedLivePhoto {self.report("请先关闭 Live Photo，再验证旧版原生风格输入。");return}
-            let previous=(self.selectedDeviceStyle,self.selectedStyleTone,self.selectedStyleWarmth)
-            if enabled {
-                let factory=PaletteDeviceStyleBridge.inspectFactory(tone:Float(tone),warmth:Float(warmth))
-                NativeLabLog.write(factory)
-                guard factory["accepted"] as? Bool == true else {self.report("本机原生风格对象未能创建。");return}
+        styleRequestLock.lock()
+        pendingStyleRequest=(enabled,tone,warmth)
+        let schedule = !styleRequestScheduled
+        styleRequestScheduled=true
+        styleRequestLock.unlock()
+        guard schedule else{return}
+        // Keep only the newest drag position; never queue one configuration per touch event.
+        sessionQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { self.applyPendingDeviceStyle() }
+    }
+
+    // Called on sessionQueue. The shutter flushes the last drag before making settings.
+    private func applyPendingDeviceStyle(clearScheduled:Bool=true) {
+        self.styleRequestLock.lock()
+        let request=self.pendingStyleRequest
+        self.pendingStyleRequest=nil;if clearScheduled {self.styleRequestScheduled=false}
+        self.styleRequestLock.unlock()
+        guard let request else{return}
+        let (enabled,tone,warmth)=(request.enabled,request.tone,request.warmth)
+        guard self.captureState == nil, self.nativeInputProbe == nil,self.selectedMode == .photo,let device=self.videoInput?.device else{return}
+        if enabled,self.selectedLivePhoto {self.report("请先关闭 Live Photo，再验证旧版原生风格输入。");return}
+        let previous=(self.selectedDeviceStyle,self.selectedStyleTone,self.selectedStyleWarmth)
+        if previous.0==enabled,previous.1==tone,previous.2==warmth{return}
+        if enabled,!previous.0 {
+            let factory=PaletteDeviceStyleBridge.inspectFactory(tone:Float(tone),warmth:Float(warmth))
+            NativeLabLog.write(factory)
+            guard factory["accepted"] as? Bool == true else {self.report("本机原生风格对象未能创建。");return}
+        }
+        self.selectedDeviceStyle=enabled;self.selectedStyleTone=tone;self.selectedStyleWarmth=warmth
+        do {
+            if previous.0 != enabled {
+                self.session.beginConfiguration();defer{self.session.commitConfiguration()}
+                try self.configurePhotoOutput(for:device)
             }
-            self.selectedDeviceStyle=enabled;self.selectedStyleTone=tone;self.selectedStyleWarmth=warmth
-            do {
-                if previous.0 != enabled {
-                    self.session.beginConfiguration();defer{self.session.commitConfiguration()}
-                    try self.configurePhotoOutput(for:device)
-                }
-                self.frameQueue.async {self.auditedFrames=0;self.auditPhase="legacy-\(enabled)-\(tone)-\(warmth)"}
-                self.publish {
-                    $0.deviceStyleEnabled=enabled;$0.deviceStyleTone=tone;$0.deviceStyleWarmth=warmth
-                    $0.deviceStyleStatus=enabled ? "照片原生风格已启用，正在核对取景参数" : "旧版原生风格已关闭"
-                }
-            } catch {
-                self.selectedDeviceStyle=previous.0;self.selectedStyleTone=previous.1;self.selectedStyleWarmth=previous.2
-                self.session.beginConfiguration();try? self.configurePhotoOutput(for:device);self.session.commitConfiguration()
-                self.report("当前配置未接受旧版原生摄影风格："+error.localizedDescription)
+            self.publish {
+                $0.deviceStyleEnabled=enabled;$0.deviceStyleTone=tone;$0.deviceStyleWarmth=warmth
+                $0.deviceStyleStatus=enabled ? "照片原生风格已启用，正在核对取景参数" : "旧版原生风格已关闭"
             }
+        } catch {
+            self.selectedDeviceStyle=previous.0;self.selectedStyleTone=previous.1;self.selectedStyleWarmth=previous.2
+            self.session.beginConfiguration();try? self.configurePhotoOutput(for:device);self.session.commitConfiguration()
+            self.report("当前配置未接受旧版原生摄影风格："+error.localizedDescription)
         }
     }
 
@@ -264,8 +283,9 @@ final class CameraService: NSObject, ObservableObject {
         publish {
             guard $0.deviceStyleEnabled else{return}
             let accepted=report["accepted"] as? Bool == true
-            $0.deviceStylePreviewAccepted=accepted
-            $0.deviceStyleStatus=accepted ? "原生取景参数已接收；可拍摄对照组核对实际成片" : "取景原生参数未被接受，不能宣称预览生效"
+            if $0.deviceStylePreviewAccepted != accepted {$0.deviceStylePreviewAccepted=accepted}
+            let status=accepted ? "旧版色调冷暖参数已接收" : "取景原生参数未被接受，不能宣称预览生效"
+            if $0.deviceStyleStatus != status {$0.deviceStyleStatus=status}
         }
     }
 
@@ -279,6 +299,8 @@ final class CameraService: NSObject, ObservableObject {
                 defer { self.session.commitConfiguration() }
                 try self.changeInput(to: self.selectedLens)
                 if let device = self.videoInput?.device { try self.configurePhotoOutput(for:device) }
+                if enabled {self.installFrameOutput()}
+                else if self.session.outputs.contains(self.frameOutput) {self.session.removeOutput(self.frameOutput)}
                 self.publish { $0.semanticInputsEnabled = enabled }
             } catch {
                 self.selectedSemanticInputs = old
@@ -504,6 +526,7 @@ final class CameraService: NSObject, ObservableObject {
             return
         }
         guard self.captureState == nil, self.nativeInputProbe == nil else { return }
+        applyPendingDeviceStyle(clearScheduled:false)
 
         // A fresh settings instance is required for every capture.
         let supportsHEVC = self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
@@ -691,7 +714,6 @@ final class CameraService: NSObject, ObservableObject {
             session.removeInput(input)
             throw error
         }
-        installFrameOutput()
         videoInput = input
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
         do {
@@ -917,7 +939,8 @@ final class CameraService: NSObject, ObservableObject {
                 session.addOutput(photoOutput)
             }
             try configurePhotoOutput(for: device)
-            installFrameOutput()
+            // PreviewLayer needs no CPU video output. Research input capture is explicit.
+            if selectedSemanticInputs {installFrameOutput()}
         } else {
             if session.outputs.contains(frameOutput) { session.removeOutput(frameOutput) }
             if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }

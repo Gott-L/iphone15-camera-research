@@ -26,6 +26,7 @@ struct NativeThumbnailLab:View {
             }.padding().navigationTitle("原生风格实验")
                 .toolbar {ToolbarItem(placement:.confirmationAction) {Button("完成") {probe?.stop();dismiss()}}}
         }.task {
+            UIApplication.shared.isIdleTimerDisabled=true
             try? await Task.sleep(for:.milliseconds(650))
             guard !Task.isCancelled else{return}
             let value=PaletteThumbnailStyleProbe(log:NativeLabLog.write);probe=value;value.start()
@@ -37,7 +38,7 @@ struct NativeThumbnailLab:View {
                 if value.report["finished"] as? Bool == true {break}
                 try? await Task.sleep(for:.milliseconds(200))
             }
-        }.onDisappear {probe?.stop()}
+        }.onDisappear {probe?.stop();UIApplication.shared.isIdleTimerDisabled=false}
     }
 }
 private struct NativeThumbnailSurface:UIViewRepresentable {
