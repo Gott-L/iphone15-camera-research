@@ -12,9 +12,72 @@ struct CameraStyleSelection: Equatable, Sendable {
 
     var isNeutral: Bool { intensity == 0 || (cast == "Standard" && tone == 0 && color == 0) }
     var isMonochrome: Bool { cast == "StarkBW" || cast == "LongGray" }
+    var protectsSkin: Bool { !isNeutral && !isMonochrome }
 
     var rendererOptions: [String: String] {
         ["engine": "proxy", "cast": cast, "tone": String(tone), "color": String(color), "intensity": String(intensity)]
+    }
+}
+
+struct LiveSkinProtection {
+    let mask: CIImage
+    let face: CGRect?
+    let strength: Double
+
+    func withStrength(_ value: Double) -> Self { .init(mask: mask, face: face, strength: value) }
+
+    func aligned(to extent: CGRect) -> CIImage {
+        mask.transformed(by: .init(translationX: -mask.extent.minX, y: -mask.extent.minY))
+            .transformed(by: .init(scaleX: extent.width / mask.extent.width, y: extent.height / mask.extent.height))
+            .transformed(by: .init(translationX: extent.minX, y: extent.minY))
+    }
+
+    func moved(to target: CGRect) -> CIImage? {
+        guard let face, face.width > 0, face.height > 0 else { return nil }
+        let sx = target.width / face.width, sy = target.height / face.height
+        guard (0.67...1.5).contains(sx), (0.67...1.5).contains(sy),
+              abs(target.midX - face.midX) < 0.18, abs(target.midY - face.midY) < 0.18 else { return nil }
+        let extent = mask.extent
+        let tx = (target.midX - face.midX * sx) * extent.width + (1 - sx) * extent.minX
+        let ty = (target.midY - face.midY * sy) * extent.height + (1 - sy) * extent.minY
+        return mask.transformed(by: .init(a: sx, b: 0, c: 0, d: sy, tx: tx, ty: ty)).cropped(to: extent)
+    }
+}
+
+/// One tracker per camera stream. Small masks are aligned to the detected face before
+/// smoothing so recent samples do not leave a trail on the background.
+final class LiveSkinTracker {
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private var latest: LiveSkinProtection?
+    private var lastDetected = 0.0
+    private var lastFrame: Double?
+
+    func reset() { latest = nil; lastFrame = nil }
+
+    func update(_ observation: PortraitSkinMask.VideoObservation?, at time: Double) -> LiveSkinProtection? {
+        let prior = current(at: time)
+        let step = lastFrame.map { max(0, min(time - $0, 0.12)) }
+        lastFrame = time
+        guard let observation else { return prior }
+        let fresh = CIImage(cgImage: observation.mask)
+        var mask = fresh
+        if let prior, let face = observation.face, let aligned = prior.moved(to: face), aligned.extent == fresh.extent {
+            let overlap = aligned.applyingFilter("CIMinimumCompositing", parameters: [kCIInputBackgroundImageKey: fresh])
+            let mixed = overlap.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: fresh,
+                                                                                   kCIInputTimeKey: 0.65])
+            if let raster = context.createCGImage(mixed, from: fresh.extent) { mask = CIImage(cgImage: raster) }
+        }
+        let strength = step.map { min(1, (prior?.strength ?? 0) + $0 / 0.22) } ?? 1
+        let result = LiveSkinProtection(mask: mask, face: observation.face, strength: strength)
+        latest = result
+        lastDetected = time
+        return result
+    }
+
+    private func current(at time: Double) -> LiveSkinProtection? {
+        guard let latest else { return nil }
+        let fade = max(0, 1 - max(0, time - lastDetected - 0.14) / 0.25)
+        return fade > 0 ? latest.withStrength(latest.strength * fade) : nil
     }
 }
 
@@ -86,11 +149,22 @@ final class CameraStyleRendering {
         return output
     }
 
-    func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection, audit: Bool) throws -> CGImage {
+    func skinAnalysisImage(_ image: CIImage) -> CGImage? {
+        let scale = min(1, 384 / max(image.extent.width, image.extent.height))
+        let reduced = image.transformed(by: .init(scaleX: scale, y: scale))
+        return context.createCGImage(reduced, from: reduced.extent.integral, format: .RGBA8, colorSpace: displaySpace)
+    }
+
+    func skinObservation(_ image: CIImage) -> PortraitSkinMask.VideoObservation? {
+        skinAnalysisImage(image).flatMap(PortraitSkinMask.observeVideoFrame)
+    }
+
+    func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection, audit: Bool,
+                 liveSkin: LiveSkinProtection? = nil) throws -> CGImage {
         let source = CIImage(cvPixelBuffer: buffer)
         let scale = min(1, 768 / max(source.extent.width, source.extent.height))
         let small = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let output = try styled(small, with: selection)
+        let output = try grade(small, selection: selection, liveSkin: liveSkin)
         guard let picture = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: displaySpace) else {
             throw StyleRenderError.renderFailed
         }
@@ -102,7 +176,8 @@ final class CameraStyleRendering {
     }
 
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
-               mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false) throws -> Data {
+               mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
+               liveSkin: LiveSkinProtection? = nil) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -115,7 +190,16 @@ final class CameraStyleRendering {
             ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
         var skin: CIImage?
         var skinSource = "none"
-        if nativeCapture, !matchLiveMotion, !selection.isMonochrome, !selection.isNeutral {
+        if matchLiveMotion, let liveSkin, liveSkin.strength > 0, selection.protectsSkin {
+            // Reuse the key frame matte. Register it to the high-resolution face if the
+            // capture and video have different framing near the shutter instant.
+            if let observation = skinObservation(image) {
+                skin = observation.face.flatMap(liveSkin.moved(to:)) ?? CIImage(cgImage: observation.mask)
+            } else {
+                skin = liveSkin.mask
+            }
+            skinSource = "live-key-frame"
+        } else if nativeCapture, !matchLiveMotion, selection.protectsSkin {
             if let skinMatte {
                 skin = skinMatte.oriented(forExifOrientation: orientation)
                 skinSource = "camera"
@@ -127,7 +211,7 @@ final class CameraStyleRendering {
         func adjusted(_ input: CIImage, preserveHighlights: Bool) throws -> CIImage {
             let cleaned = Self.denoise(input, level: noiseLevel)
             let styledImage = try styled(cleaned, with: selection, preserveHighlights: preserveHighlights)
-            return Self.protectSkin(styledImage, baseline: cleaned, mask: skin)
+            return Self.protectSkin(styledImage, baseline: cleaned, mask: skin, strength: liveSkin?.strength ?? 1)
         }
         let output = try adjusted(image, preserveHighlights: false).settingProperties(metadata)
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
@@ -166,12 +250,20 @@ final class CameraStyleRendering {
             }
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
+                                "liveSkinStrength":liveSkin?.strength ?? 0,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
         }
         return final
     }
 
-    func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection) throws {
+    private func grade(_ image: CIImage, selection: CameraStyleSelection, liveSkin: LiveSkinProtection?,
+                       preserveHighlights: Bool = false) throws -> CIImage {
+        let result = try styled(image, with: selection, preserveHighlights: preserveHighlights)
+        return Self.protectSkin(result, baseline: image, mask: liveSkin?.mask, strength: liveSkin?.strength ?? 0)
+    }
+
+    func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection,
+                           displayTransform: CGAffineTransform, liveSkin: LiveSkinProtection?) throws {
         let source = CIImage(cvPixelBuffer: input)
         let attachments = CVBufferCopyAttachments(input, .shouldPropagate)
         let space = attachments.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
@@ -179,11 +271,17 @@ final class CameraStyleRendering {
         let transfer = CVBufferCopyAttachment(input, kCVImageBufferTransferFunctionKey, nil) as? String
         let hdr = transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
             || transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
-        let styled = try styled(source, with: selection, preserveHighlights: hdr)
+        var rawSkin: LiveSkinProtection?
+        if let liveSkin {
+            let rawMask = liveSkin.aligned(to: source.extent.applying(displayTransform)).transformed(by: displayTransform.inverted())
+            rawSkin = LiveSkinProtection(mask: rawMask, face: nil, strength: liveSkin.strength)
+        }
+        let styled = try grade(source, selection: selection, liveSkin: rawSkin, preserveHighlights: hdr)
         context.render(styled, to: output, bounds: source.extent, colorSpace: space)
     }
 
-    func auditSavedMotion(source: URL, result: URL, coverTime: CMTime, selection: CameraStyleSelection) async {
+    func auditSavedMotion(source: URL, result: URL, coverTime: CMTime, selection: CameraStyleSelection,
+                          liveSkin: LiveSkinProtection?) async {
         let original = AVAssetImageGenerator(asset: AVURLAsset(url: source))
         let graded = AVAssetImageGenerator(asset: AVURLAsset(url: result))
         for generator in [original, graded] {
@@ -195,10 +293,11 @@ final class CameraStyleRendering {
         do {
             let reference = CIImage(cgImage: try await original.image(at: coverTime).image)
             let exported = CIImage(cgImage: try await graded.image(at: coverTime).image)
-            let expected = try styled(reference, with: selection)
+            let expected = try grade(reference, selection: selection, liveSkin: liveSkin)
             NativeLabLog.write(["stage":"native_live_motion_pixels","cast":selection.cast,"tone":selection.tone,
                                 "color":selection.color,"intensity":selection.intensity,
                                 "frameTime":coverTime.seconds,
+                                "skinStrength":liveSkin?.strength ?? 0,
                                 "sourceToSavedRGBDifference":Self.distance(sample(reference), sample(exported)),
                                 "styledReferenceToSavedRGBDifference":Self.distance(sample(expected), sample(exported))])
         } catch {
@@ -260,6 +359,57 @@ final class CameraStyleRendering {
         }
     }
 
+    static func auditLivePortraitSample(_ data: Data) -> [String: Any] {
+        let stage = "native_live_portrait_audit"
+        guard let original = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+            return ["stage":stage,"error":"Portrait fixture unavailable"]
+        }
+        let renderer = CameraStyleRendering()
+        let offsets: [CGFloat] = [0, 12, 24, 36, 48, 60]
+        let frames = offsets.map { original.clampedToExtent().transformed(by: .init(translationX: $0, y: 0)).cropped(to: original.extent) }
+        let observations = frames.map(renderer.skinObservation)
+        let looks = [CameraStyleSelection(cast: "Colorful", tone: -0.30, color: 0.33),
+                     CameraStyleSelection(cast: "WarmAuthentic", tone: -0.40, color: 0.60),
+                     CameraStyleSelection(cast: "Cool", tone: 0.35, color: -0.40)]
+        do {
+            let audits = try looks.map { look -> [String: Any] in
+                let tracker = LiveSkinTracker()
+                var strength: [Double] = []
+                var inside = 0, outside = 0, before = 0, after = 0, background = 0
+                for (index, frame) in frames.enumerated() {
+                    let skin = tracker.update(index == 2 ? nil : observations[index], at: Double(index) / 15)
+                    strength.append(skin?.strength ?? 0)
+                    guard let skin else { continue }
+                    let base = renderer.sample(frame)
+                    let styled = renderer.sample(try renderer.styled(frame, with: look))
+                    let protected = renderer.sample(try renderer.grade(frame, selection: look, liveSkin: skin))
+                    let mask = renderer.sample(skin.mask)
+                    for i in stride(from: 0, to: styled.count, by: 4) {
+                        if mask[i] >= 100 {
+                            inside += 1
+                            for c in i..<(i + 3) {
+                                before += abs(Int(base[c]) - Int(styled[c]))
+                                after += abs(Int(base[c]) - Int(protected[c]))
+                            }
+                        } else if mask[i] == 0 {
+                            outside += 1
+                            for c in i..<(i + 3) { background += abs(Int(styled[c]) - Int(protected[c])) }
+                        }
+                    }
+                }
+                return ["cast":look.cast,"strengthByFrame":strength,"skinSamplePixels":inside,
+                        "skinStyleShiftBefore":Double(before) / Double(max(1, inside * 3)),
+                        "skinStyleShiftAfter":Double(after) / Double(max(1, inside * 3)),
+                        "backgroundDifference":Double(background) / Double(max(1, outside * 3))]
+            }
+            let centers = observations.compactMap { $0?.face?.midX }
+            return ["stage":stage,"frameCount":frames.count,"faceDetectionFrames":observations.compactMap { $0 }.count,
+                    "simulatedMissAtFrame":2,"faceHorizontalTravel":(centers.max() ?? 0) - (centers.min() ?? 0),"styles":audits]
+        } catch {
+            return ["stage":stage,"error":error.localizedDescription]
+        }
+    }
+
     static func denoise(_ image: CIImage, level: Float) -> CIImage {
         guard level > 0 else { return image }
         let filter = CIFilter.noiseReduction()
@@ -269,17 +419,18 @@ final class CameraStyleRendering {
         return filter.outputImage?.cropped(to: image.extent) ?? image
     }
 
-    static func protectSkin(_ styled: CIImage, baseline: CIImage, mask: CIImage?) -> CIImage {
-        guard let mask, mask.extent.width > 0, mask.extent.height > 0 else { return styled }
+    static func protectSkin(_ styled: CIImage, baseline: CIImage, mask: CIImage?, strength: Double = 1) -> CIImage {
+        guard let mask, mask.extent.width > 0, mask.extent.height > 0, strength > 0 else { return styled }
         let aligned = mask.transformed(by: .init(translationX: -mask.extent.minX, y: -mask.extent.minY))
             .transformed(by: .init(scaleX: styled.extent.width / mask.extent.width,
                                    y: styled.extent.height / mask.extent.height))
             .transformed(by: .init(translationX: styled.extent.minX, y: styled.extent.minY))
         let weight = CIFilter.colorMatrix()
         weight.inputImage = aligned
-        weight.rVector = CIVector(x: 0.28, y: 0, z: 0, w: 0)
-        weight.gVector = CIVector(x: 0, y: 0.28, z: 0, w: 0)
-        weight.bVector = CIVector(x: 0, y: 0, z: 0.28, w: 0)
+        let amount = CGFloat(0.28 * min(1, strength))
+        weight.rVector = CIVector(x: amount, y: 0, z: 0, w: 0)
+        weight.gVector = CIVector(x: 0, y: amount, z: 0, w: 0)
+        weight.bVector = CIVector(x: 0, y: 0, z: amount, w: 0)
         let blend = CIFilter.blendWithMask()
         blend.inputImage = baseline
         blend.backgroundImage = styled

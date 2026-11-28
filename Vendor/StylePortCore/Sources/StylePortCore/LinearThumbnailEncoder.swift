@@ -6,7 +6,7 @@ import VideoToolbox
 /// video, in stored orientation, at 128x96 as HEVC Main 10 without frame reordering and a key
 /// frame at least every 30 frames, as `mov_style_tracks.py` does with ffmpeg.
 public enum LinearThumbnailEncoder {
-    public typealias FrameTransform = (CVPixelBuffer, CVPixelBuffer) throws -> Void
+    public typealias FrameTransform = (CVPixelBuffer, CVPixelBuffer, CMTime, CGAffineTransform) throws -> Void
     public static let width = 128
     public static let height = 96
 
@@ -49,7 +49,9 @@ public enum LinearThumbnailEncoder {
         }
         reader.add(output)
 
-        let encoder = try Encoder(width: width, height: height, aperture: aperture, transform: transform)
+        let displayTransform = transform != nil ? try await track.load(.preferredTransform) : .identity
+        let encoder = try Encoder(width: width, height: height, aperture: aperture,
+                                  displayTransform: displayTransform, transform: transform)
         defer { encoder.invalidate() }
         guard reader.startReading() else {
             throw reader.error ?? StylePortError.invalidData("The Live Photo video can't be read.")
@@ -75,6 +77,7 @@ public enum LinearThumbnailEncoder {
         private let session: VTCompressionSession
         private let transfer: VTPixelTransferSession
         private let pool: CVPixelBufferPool
+        private let displayTransform: CGAffineTransform
         private let transform: FrameTransform?
         private let lock = NSLock()
         /// Frames handed to the encoder, and what came back for each, by input index.
@@ -83,9 +86,11 @@ public enum LinearThumbnailEncoder {
         private var hvcC: Data?
         private var failure: OSStatus = noErr
 
-        init(width: Int, height: Int, aperture: LivePhotoVideo.CleanAperture?, transform: FrameTransform?) throws {
+        init(width: Int, height: Int, aperture: LivePhotoVideo.CleanAperture?,
+             displayTransform: CGAffineTransform, transform: FrameTransform?) throws {
             self.aperture = aperture
             self.transform = transform
+            self.displayTransform = displayTransform
             self.outputWidth = width
             self.outputHeight = height
             var session: VTCompressionSession?
@@ -181,7 +186,7 @@ public enum LinearThumbnailEncoder {
                         }
                     }
                 }
-                try transform(scaled, other)
+                try transform(scaled, other, presentationTime, displayTransform)
                 input = other
             } else {
                 input = scaled

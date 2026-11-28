@@ -154,7 +154,10 @@ final class PaletteCameraTests: XCTestCase {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let original = try Data(contentsOf: url)
         let look = CameraStyleSelection(tone: -0.3, color: 0.33)
-        let cover = try CameraStyleRendering().still(original, selection: look, nativeCapture: true, matchLiveMotion: true)
+        let region = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+        let protection = LiveSkinProtection(mask: region, face: nil, strength: 0.7)
+        let cover = try CameraStyleRendering().still(original, selection: look, nativeCapture: true,
+                                                      matchLiveMotion: true, liveSkin: protection)
         let styled = try StyleBatchConversion.convert(cover, date: nil, livePhoto: true, preservePhotoGraph: true)
         XCTAssertTrue(styled.hdrPreserved)
         XCTAssertNotNil(StyleBatchConversion.hdrGainMap(styled.data))
@@ -162,6 +165,24 @@ final class PaletteCameraTests: XCTestCase {
             let hdr = try XCTUnwrap(CIImage(data: styled.data, options: [.expandToHDR: true]))
             XCTAssertGreaterThan(hdr.contentHeadroom, 1.01)
         }
+    }
+
+    func testLiveSkinHoldsBriefMissAndFadesBeforeReacquisition() throws {
+        let extent = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let region = CIImage(color: .white).cropped(to: extent)
+        let mask = try XCTUnwrap(CIContext().createCGImage(region, from: extent))
+        let face = CGRect(x: 0.30, y: 0.35, width: 0.22, height: 0.25)
+        let observation = PortraitSkinMask.VideoObservation(mask: mask, face: face)
+        let tracker = LiveSkinTracker()
+        XCTAssertEqual(try XCTUnwrap(tracker.update(observation, at: 0)).strength, 1)
+        XCTAssertEqual(try XCTUnwrap(tracker.update(nil, at: 0.1)).strength, 1)
+        XCTAssertEqual(try XCTUnwrap(tracker.update(nil, at: 0.265)).strength, 0.5, accuracy: 0.0001)
+        XCTAssertNil(tracker.update(nil, at: 0.4))
+        let movedFace = face.offsetBy(dx: 0.07, dy: 0.03)
+        let moved = PortraitSkinMask.VideoObservation(mask: mask, face: movedFace)
+        let reacquired = try XCTUnwrap(tracker.update(moved, at: 0.45))
+        XCTAssertEqual(reacquired.face, movedFace)
+        XCTAssertEqual(reacquired.strength, 0.05 / 0.22, accuracy: 0.0001)
     }
 
     func testPreserveGraphAddsStyleToNonCameraDimensionsWithoutReencoding() throws {

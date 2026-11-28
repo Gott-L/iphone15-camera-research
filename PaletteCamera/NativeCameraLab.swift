@@ -278,15 +278,17 @@ struct NativeCameraLab: View {
         case "softwareProbe": software.probe(command)
         case "cameraStyleCubeAudit":
             Task.detached(priority: .userInitiated) { NativeLabLog.write(CameraStyleRendering.verifyPixels()) }
-        case "portraitSkinAudit":
+        case "portraitSkinAudit", "livePortraitAudit":
             Task.detached(priority: .userInitiated) {
+                let live = action == "livePortraitAudit"
                 let file = URL.documentsDirectory.appending(path: "NativeCameraLab/PortraitAudit.png")
                 guard let bytes = try? Data(contentsOf: file), bytes.count == 791555,
                       SystemPhotos.hash(bytes) == "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5" else {
-                    NativeLabLog.write(["stage":"native_portrait_skin_audit","error":"Portrait fixture unavailable"])
+                    NativeLabLog.write(["stage":live ? "native_live_portrait_audit" : "native_portrait_skin_audit",
+                                        "error":"Portrait fixture unavailable"])
                     return
                 }
-                NativeLabLog.write(CameraStyleRendering.auditPortraitSample(bytes))
+                NativeLabLog.write(live ? CameraStyleRendering.auditLivePortraitSample(bytes) : CameraStyleRendering.auditPortraitSample(bytes))
             }
         case "softwareOpen", "softwareLive":
             guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
@@ -653,7 +655,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 self.styledViewfinder.stop()
                 return
             }
-            self.styledViewfinder.update(layer, selection: look)
+            let live = self.requestedLivePhoto ?? (PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native) > 0)
+            self.styledViewfinder.update(layer, selection: look, live: live)
         }
     }
 
@@ -791,21 +794,50 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     let editable = try await Task.detached(priority: .userInitiated) {
                         NativeLabLog.write(CaptureEvidence.inspect(data))
                         let renderer = CameraStyleRendering()
-                        let rendered = try renderer.still(data, selection: look, nativeCapture: true,
-                                                          mainCamera: mainCamera, skinMatte: skin, matchLiveMotion: live)
                         guard let movie, let root else {
+                            let rendered = try renderer.still(data, selection: look, nativeCapture: true,
+                                                              mainCamera: mainCamera, skinMatte: skin)
                             let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
                         let target = root.appending(path: "styled.mov")
                         let motionSource: URL
+                        var keySkin: LiveSkinProtection?
                         if look.isNeutral {
                             motionSource = movie.url
                         } else {
                             motionSource = root.appending(path: "rendered.mov")
-                            let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) { input, output in
-                                try renderer.renderMotionFrame(input, into: output, selection: look)
+                            let tracker = LiveSkinTracker()
+                            var nearestDistance = Double.infinity
+                            var protectedFrames = 0, detectedFrames = 0
+                            var lastStrength: Double?
+                            var maxStrengthStep = 0.0
+                            let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) {
+                                input, output, pts, transform in
+                                let time = pts.seconds
+                                var liveSkin: LiveSkinProtection?
+                                if look.protectsSkin, time.isFinite {
+                                    let displayed = CIImage(cvPixelBuffer: input).transformed(by: transform)
+                                    let observation = renderer.skinObservation(displayed)
+                                    liveSkin = tracker.update(observation, at: time)
+                                    if observation != nil { detectedFrames += 1 }
+                                    let strength = liveSkin?.strength ?? 0
+                                    if strength > 0 { protectedFrames += 1 }
+                                    if let lastStrength { maxStrengthStep = max(maxStrengthStep, abs(strength - lastStrength)) }
+                                    lastStrength = strength
+                                    let distance = abs(time - movie.coverTime.seconds)
+                                    if distance < nearestDistance {
+                                        nearestDistance = distance
+                                        keySkin = liveSkin
+                                    }
+                                }
+                                try renderer.renderMotionFrame(input, into: output, selection: look,
+                                                               displayTransform: transform, liveSkin: liveSkin)
                             }
+                            NativeLabLog.write(["stage":"native_live_skin_motion","cast":look.cast,
+                                                "faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
+                                                "maxStrengthStep":maxStrengthStep,"coverStrength":keySkin?.strength ?? 0,
+                                                "coverFrameOffsetSeconds":nearestDistance.isFinite ? nearestDistance : -1])
                             try renderedMovie.write(to: motionSource, options: .atomic)
                         }
                         try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target)
@@ -816,12 +848,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         }
                         NativeLabLog.write(["stage":"native_live_tracks_validated","pictureGradesApplied":!look.isNeutral,
                                             "frameCount":try LivePhotoVideo.frameCount(of:finalMovie),"originalTracksPreserved":true])
+                        let rendered = try renderer.still(data, selection: look, nativeCapture: true,
+                                                          mainCamera: mainCamera, matchLiveMotion: true, liveSkin: keySkin)
                         let still = root.appending(path: "styled.heic")
                         if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
                                 if !look.isNeutral, movie.coverTime.isNumeric {
-                                    await renderer.auditSavedMotion(source: movie.url, result: target, coverTime: movie.coverTime, selection: look)
+                                    await renderer.auditSavedMotion(source: movie.url, result: target, coverTime: movie.coverTime,
+                                                                    selection: look, liveSkin: keySkin)
                                 }
                                 return (image.data, target, image.hdrPreserved, true)
                             }
@@ -957,21 +992,38 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
 // Mirrors the native picker's selection onto frames from its own capture session.
 private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private struct SkinGeometry: Equatable {
+        let angle: CGFloat
+        let mirrored: Bool
+        let device: String?
+    }
+
     private let output = AVCaptureVideoDataOutput()
     private let queue = DispatchQueue(label: "Palette.native.viewfinder", qos: .userInitiated)
+    private let skinQueue = DispatchQueue(label: "Palette.native.viewfinder.skin", qos: .userInitiated)
     private let lock = NSLock()
     private let delivery = DispatchSemaphore(value: 1)
+    private let skinDelivery = DispatchSemaphore(value: 1)
     private let renderer = CameraStyleRendering()
+    private let skinTracker = LiveSkinTracker()
     private let overlay = CALayer()
     private weak var session: AVCaptureSession?
     private var style: CameraStyleSelection?
+    private var skinGeometry: SkinGeometry?
+    private var skinGeneration = 0
+    private var skinResult: (time: Double, protection: LiveSkinProtection?)?
+    private var analyzedGeneration = -1
+    private var lastSkinAnalysis = 0.0
+    private var skinAuditCast: String?
+    private var skinAuditGeneration = -1
+    private var skinAuditLevel = 0
     private var audited: CameraStyleSelection?
     private var lastAudit = 0.0
     private(set) var presentedSelection: CameraStyleSelection?
     private var lastFrame = 0.0
     private var lastAttempt = 0.0
 
-    func update(_ layer: AVCaptureVideoPreviewLayer, selection: CameraStyleSelection) {
+    func update(_ layer: AVCaptureVideoPreviewLayer, selection: CameraStyleSelection, live: Bool) {
         guard let active = layer.session, active.isRunning, let parent = layer.superlayer else {
             stop()
             return
@@ -1015,11 +1067,30 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
         overlay.masksToBounds = true
         overlay.contentsGravity = layer.videoGravity == .resizeAspect ? .resizeAspect : .resizeAspectFill
         CATransaction.commit()
-        lock.withLock { style = selection }
+        var geometry: SkinGeometry?
+        if live, selection.protectsSkin, let connection = output.connection(with: .video) {
+            let device = active.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+                .first(where: { $0.hasMediaType(.video) })
+            geometry = SkinGeometry(angle: connection.videoRotationAngle, mirrored: connection.isVideoMirrored,
+                                    device: (device?.activePrimaryConstituent ?? device)?.uniqueID)
+        }
+        lock.withLock {
+            style = selection
+            if skinGeometry != geometry {
+                skinGeometry = geometry
+                skinGeneration += 1
+                skinResult = nil
+            }
+        }
     }
 
     func stop() {
-        lock.withLock { style = nil }
+        lock.withLock {
+            style = nil
+            skinGeometry = nil
+            skinGeneration += 1
+            skinResult = nil
+        }
         overlay.removeFromSuperlayer()
         overlay.contents = nil
         presentedSelection = nil
@@ -1029,26 +1100,44 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = CACurrentMediaTime()
-        guard now - lastFrame > 0.03, let selection = lock.withLock({ style }),
+        let (selection, skinEnabled, generation, result) = lock.withLock { (style, skinGeometry != nil, skinGeneration, skinResult) }
+        guard now - lastFrame > 0.03, let selection,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               delivery.wait(timeout: .now()) == .success else { return }
         lastFrame = now
+        if skinEnabled, now - lastSkinAnalysis >= 0.12 { scheduleSkinAnalysis(buffer, time: now, generation: generation) }
+        let skin = result.flatMap { sample in
+            let fade = max(0, 1 - max(0, now - sample.time - 0.20) / 0.20)
+            return sample.protection?.withStrength((sample.protection?.strength ?? 0) * fade)
+        }
+        let strength = skin?.strength ?? 0
+        let level = strength >= 0.95 ? 2 : (strength > 0 ? 1 : 0)
+        let auditSkin = skinEnabled && (level != skinAuditLevel || generation != skinAuditGeneration || selection.cast != skinAuditCast)
         do {
             let audit = audited?.cast != selection.cast || (audited != selection && now - lastAudit >= 0.6)
-            let image = try renderer.preview(buffer, selection: selection, audit: audit)
+            let image = try renderer.preview(buffer, selection: selection, audit: audit, liveSkin: skin)
+            if auditSkin {
+                skinAuditCast = selection.cast
+                skinAuditGeneration = generation
+                skinAuditLevel = level
+            }
             if audit {
                 audited = selection
                 lastAudit = now
             }
             DispatchQueue.main.async { [weak self, delivery] in
                 defer { delivery.signal() }
-                guard let self, self.lock.withLock({ self.style }) == selection,
+                guard let self, self.lock.withLock({ self.style == selection && self.skinGeneration == generation }),
                       self.overlay.superlayer != nil else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.overlay.contents = image
                 CATransaction.commit()
                 self.presentedSelection = selection
+                if auditSkin {
+                    NativeLabLog.write(["stage":"native_live_skin_preview","cast":selection.cast,
+                                        "strength":strength,"displayed":true])
+                }
                 if audit {
                     NativeLabLog.write(["stage":"native_viewfinder_presented","cast":selection.cast,
                                         "tone":selection.tone,"color":selection.color,"intensity":selection.intensity])
@@ -1059,6 +1148,28 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
             if audited != selection {
                 NativeLabLog.write(["stage":"native_viewfinder_render_failed","cast":selection.cast])
                 audited = selection
+            }
+        }
+    }
+
+    private func scheduleSkinAnalysis(_ buffer: CVPixelBuffer, time: Double, generation: Int) {
+        guard skinDelivery.wait(timeout: .now()) == .success else { return }
+        guard let image = renderer.skinAnalysisImage(CIImage(cvPixelBuffer: buffer)) else {
+            skinDelivery.signal()
+            return
+        }
+        lastSkinAnalysis = time
+        skinQueue.async { [weak self, skinDelivery] in
+            defer { skinDelivery.signal() }
+            guard let self, self.lock.withLock({ self.skinGeneration == generation }) else { return }
+            if self.analyzedGeneration != generation {
+                self.skinTracker.reset()
+                self.analyzedGeneration = generation
+            }
+            let observation = PortraitSkinMask.observeVideoFrame(image)
+            let protection = self.skinTracker.update(observation, at: time)
+            self.lock.withLock {
+                if self.skinGeneration == generation { self.skinResult = (time, protection) }
             }
         }
     }

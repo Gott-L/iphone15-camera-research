@@ -7,6 +7,29 @@ import UniformTypeIdentifiers
 import Vision
 
 public enum PortraitSkinMask {
+    public struct VideoObservation {
+        public let mask: CGImage
+        /// The only face, when there is exactly one, with a bottom-left origin.
+        public let face: CGRect?
+
+        public init(mask: CGImage, face: CGRect?) {
+            self.mask = mask
+            self.face = face
+        }
+    }
+
+    public static func observeVideoFrame(_ image: CGImage) -> VideoObservation? {
+        guard case let .success(matte) = PeopleDetection.estimate(
+            upright: image, irot: 0, width: image.width, height: image.height, faces: [],
+            matteEdge: 224, quality: .fast
+        ), matte.skin.contains(where: { $0 >= 32 }),
+              let mask = PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height) else { return nil }
+        let face = matte.faces.count == 1 ? matte.faces.first : nil
+        return VideoObservation(mask: mask, face: face.map {
+            CGRect(x: $0.x - $0.w / 2, y: 1 - $0.y - $0.h / 2, width: $0.w, height: $0.h)
+        })
+    }
+
     /// Returns an upright, feathered estimate based on the subject's own facial colors.
     public static func estimate(in data: Data) -> CGImage? {
         guard let image = PeopleDetection.uprightImage(data.stylePortBytes),
@@ -100,8 +123,9 @@ enum PeopleDetection {
         let height: Int
     }
 
-    static func estimate(upright: CGImage, irot: Int, width: Int, height: Int,
-                         faces knownFaces: [Texture.Face]) -> Result<Estimate, Failure> {
+    static func estimate(upright: CGImage, irot: Int, width: Int, height: Int, faces knownFaces: [Texture.Face],
+                         matteEdge: Int = matteLongEdge,
+                         quality: VNGeneratePersonSegmentationRequest.QualityLevel = .accurate) -> Result<Estimate, Failure> {
         let handler = VNImageRequestHandler(cgImage: upright, options: [:])
         var faces = knownFaces
         if faces.isEmpty {
@@ -117,12 +141,12 @@ enum PeopleDetection {
         guard !faces.isEmpty else { return .failure(.noFace) }
 
         let segmentation = VNGeneratePersonSegmentationRequest()
-        segmentation.qualityLevel = .accurate
+        segmentation.qualityLevel = quality
         segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
         guard (try? handler.perform([segmentation])) != nil,
               let mask = segmentation.results?.first?.pixelBuffer else { return .failure(.segmentation) }
 
-        let (matteWidth, matteHeight) = matteSize(width: width, height: height)
+        let (matteWidth, matteHeight) = matteSize(width: width, height: height, longEdge: matteEdge)
         let turned = irot % 180 != 0
         let (uprightWidth, uprightHeight) = turned ? (matteHeight, matteWidth) : (matteWidth, matteHeight)
         guard let uprightPerson = grayPixels(of: mask, width: uprightWidth, height: uprightHeight),
@@ -139,8 +163,7 @@ enum PeopleDetection {
     // MARK: Geometry (stored orientation is the photo's pixels before irot)
 
     /// A matte at the photo's aspect with the long edge native mattes have; even sides.
-    static func matteSize(width: Int, height: Int) -> (Int, Int) {
-        let long = matteLongEdge
+    static func matteSize(width: Int, height: Int, longEdge long: Int = matteLongEdge) -> (Int, Int) {
         let minimumSide: Double = Double(min(width, height))
         let maximumSide: Double = Double(max(width, height))
         let halfShort: Double = Double(long) * minimumSide / maximumSide / 2.0
