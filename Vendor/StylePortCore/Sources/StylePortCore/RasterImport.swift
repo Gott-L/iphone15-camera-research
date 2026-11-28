@@ -169,6 +169,25 @@ public enum RasterImport {
         )
     }
 
+    /// Derive only the style thumbnail. Keep the source's coded orientation and image items.
+    static func styleThumbnail(_ data: Data) throws -> Graft.LinearThumbnail {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: thumbnailEdge
+              ] as CFDictionary),
+              let canvas = drawSRGB(image, width: image.width, height: image.height) else {
+            throw StylePortError.invalidData("Cannot derive the style thumbnail.")
+        }
+        let encoded = try encode(canvas)
+        guard let pixi = encoded.pixi else {
+            throw StylePortError.invalidData("Style thumbnail has no pixel format description.")
+        }
+        return Graft.LinearThumbnail(sample: encoded.sample, hvcC: encoded.hvcC,
+            ispe: HEIF.dimensionsBox(width: canvas.width, height: canvas.height), pixi: pixi)
+    }
+
     static let emptyAppleMakerNote: Bytes = Bytes("Apple iOS".utf8) + [0, 0, 1] + Bytes("MM".utf8) + [0, 0, 0, 0, 0, 0]
 
     /// The TIFF block of a JPEG (APP1 Exif), PNG (eXIf), WebP (EXIF) or HEIF (Exif item) file.
@@ -429,3 +448,4 @@ public enum RasterImport {
         return ftyp + meta(offsets: offsets) + bigEndianBytes(8 + body.count, count: 4) + Bytes("mdat".utf8) + body
     }
 }
+

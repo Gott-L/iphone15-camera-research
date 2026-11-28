@@ -10,6 +10,17 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testPreserveGraphAddsStyleToNonCameraDimensionsWithoutReencoding() throws {
+        let source = try fixture(orientation: 6)
+        let heic = try XCTUnwrap(RasterImport.convertedForPort(source, captureDate: nil, allowSDR: true))
+        XCTAssertEqual(StylePorter.eligibility(of: heic, allowSDR: true), .unsupported)
+        XCTAssertEqual(StylePorter.eligibility(of: heic, allowSDR: true, preservePhotoGraph: true), .port)
+        let result = try StylePorter().patch(heic, options: .init(texture: false, sdr: true, preservePhotoGraph: true))
+        XCTAssertEqual(result.report.mode, .photoGraph)
+        XCTAssertEqual(StylePorter.eligibility(of: result.data, allowSDR: true), .addTexture)
+        XCTAssertEqual(try StyleBatchConversion.pixelSignature(result.data), try StyleBatchConversion.pixelSignature(heic))
+    }
+
     func testBatchRasterConversionPreservesOrientationAndRejectsDuplicate() throws {
         let input=try fixture(orientation:6)
         let copy=input

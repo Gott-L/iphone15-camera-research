@@ -12,11 +12,12 @@ struct StyleBatchOutput:Sendable {
 }
 
 enum StyleBatchError:LocalizedError {
-    case alreadyCompatible,unsupportedHDR,invalidOutput,insufficientSpace,missingPhoto,animationPending
+    case alreadyCompatible,unsupportedHDR,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
     var errorDescription:String? {
         switch self {
         case .alreadyCompatible:return "已有苹果摄影风格，已跳过。"
-        case .unsupportedHDR:return "当前HDR结构不能可靠保留，已保留原片并跳过。"
+        case .unsupportedHDR:return "无法在此 HDR 输入的原图结构中添加风格。"
+        case .hdrGainMapChanged:return "添加风格后 HDR 增益图校验不一致。"
         case .invalidOutput:return "副本的风格结构、方向或基础画面校验未通过。"
         case .insufficientSpace:return "可用空间不足，进度已保留。"
         case .missingPhoto:return "照片原始资源不可读取。"
@@ -26,9 +27,9 @@ enum StyleBatchError:LocalizedError {
 }
 
 enum StyleBatchConversion {
-    static func hasHDR(_ data:Data)->Bool {
-        guard let s=CGImageSourceCreateWithData(data as CFData,nil) else{return false}
-        return CGImageSourceCopyAuxiliaryDataInfoAtIndex(s,0,kCGImageAuxiliaryDataTypeHDRGainMap) != nil
+    static func hdrGainMap(_ data: Data) -> [CFString: Any]? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [CFString: Any]
     }
     static func pixelSignature(_ data:Data) throws -> String {
         guard let source=CGImageSourceCreateWithData(data as CFData,nil),
@@ -50,21 +51,34 @@ enum StyleBatchConversion {
             if !RasterImport.isHEIF(original),let source=CGImageSourceCreateWithData(original as CFData,nil),CGImageSourceGetCount(source)>1 {throw StyleBatchError.animationPending}
             let eligibility=StylePorter.eligibility(of:original,allowSDR:true)
             if eligibility == .addTexture || eligibility == .alreadyStyled {throw StyleBatchError.alreadyCompatible}
-            let hdr=hasHDR(original)
+            let gainMap = hdrGainMap(original)
+            let extendedGraph = gainMap != nil
             var input=original;var raster=false
             if eligibility == .unsupported {
-                guard !hdr else{throw StyleBatchError.unsupportedHDR}
-                guard let converted=try RasterImport.convertedForPort(original,captureDate:date,allowSDR:true) else{throw StyleBatchError.invalidOutput}
-                input=converted;raster=true
+                if extendedGraph {
+                    guard StylePorter.eligibility(of: original, allowSDR: true, preservePhotoGraph: true) == .port else {
+                        throw StyleBatchError.unsupportedHDR
+                    }
+                } else {
+                    guard let converted=try RasterImport.convertedForPort(original,captureDate:date,allowSDR:true) else{throw StyleBatchError.invalidOutput}
+                    input=converted;raster=true
+                }
             }
             let baseline=try pixelSignature(input)
             let result=try StylePorter().patch(input,options:StylePortOptions(analyzePhoto:true,texture:false,
-                livePhoto:livePhoto,sdr:true,converted:raster,detectPeople:false,livePhotoSchema:schema))
+                livePhoto:livePhoto,sdr:true,converted:raster,detectPeople:false,livePhotoSchema:schema,
+                preservePhotoGraph:extendedGraph))
             let check=StylePorter.eligibility(of:result.data,allowSDR:true)
             guard check == .addTexture || check == .alreadyStyled,
                   try pixelSignature(result.data)==baseline else{throw StyleBatchError.invalidOutput}
-            guard !hdr || hasHDR(result.data) else{throw StyleBatchError.unsupportedHDR}
-            return StyleBatchOutput(data:result.data,rasterConverted:raster,hdrPreserved:hdr,
+            if let gainMap {
+                guard let after = hdrGainMap(result.data),
+                      let beforePixels = gainMap[kCGImageAuxiliaryDataInfoData] as? Data,
+                      beforePixels == after[kCGImageAuxiliaryDataInfoData] as? Data else {
+                    throw StyleBatchError.hdrGainMapChanged
+                }
+            }
+            return StyleBatchOutput(data:result.data,rasterConverted:raster,hdrPreserved:gainMap != nil,
                 warnings:result.report.warnings)
         }
     }
@@ -104,3 +118,4 @@ struct StyleBatchLedger:Codable,Sendable {
         return value
     }
 }
+
