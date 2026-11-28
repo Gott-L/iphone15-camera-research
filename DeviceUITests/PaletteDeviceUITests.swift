@@ -4,7 +4,8 @@ import XCTest
 /// A device-only test bridge, scoped to the system Photos app. It accepts no code,
 /// URLs, shell commands, library deletion or sharing actions.
 final class PaletteDeviceUITests:XCTestCase {
-    private let photos=XCUIApplication(bundleIdentifier:"com.apple.mobileslideshow")
+    private var photos=XCUIApplication(bundleIdentifier:"com.apple.mobileslideshow")
+    private var targetName = "com.apple.mobileslideshow"
     private let blocked=["删除","共享","分享","发送","购买","订阅","移除","Delete","Share","Send","Purchase"]
     func testNativeCameraStyleShutter() throws {
         continueAfterFailure = false
@@ -30,10 +31,19 @@ final class PaletteDeviceUITests:XCTestCase {
         XCTAssertTrue(app.staticTexts["已保存 · 原片已归档"].waitForExistence(timeout: 18))
     }
     func testPhotosControlBridge() throws {
+        try runEditorBridge()
+    }
+    func testPaletteControlBridge() throws {
+        photos = XCUIApplication()
+        targetName = "PaletteCamera"
+        photos.activate()
+        try runEditorBridge()
+    }
+    private func runEditorBridge() throws {
         continueAfterFailure=false;executionTimeAllowance=1800
         let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("PhotosControl",isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
-        let ready:[String:Any]=["stage":"photos_control_ready","bundle":"com.apple.mobileslideshow","version":1]
+        let ready:[String:Any]=["stage":"photos_control_ready","bundle":targetName,"version":2]
         try write(ready,to:root.appendingPathComponent("ready.json"))
         var last="";let deadline=Date().addingTimeInterval(1500)
         while Date()<deadline {
@@ -106,7 +116,7 @@ final class PaletteDeviceUITests:XCTestCase {
                 "type":element.elementType.rawValue,"hittable":element.isHittable,"enabled":element.isEnabled,
                 "value":String(describing:element.value ?? ""),"frame":[f.origin.x,f.origin.y,f.width,f.height]])
         }
-        return ["bundle":"com.apple.mobileslideshow","applicationState":photos.state.rawValue,"elements":rows]
+        return ["bundle":targetName,"applicationState":photos.state.rawValue,"elements":rows]
     }
     private func write(_ value:[String:Any],to url:URL) throws {
         try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys,.prettyPrinted]).write(to:url,options:.atomic)
