@@ -26,7 +26,7 @@ for key, item in objects.items():
 info = plistlib.loads((ROOT / "PaletteCamera/Info.plist").read_bytes())
 assert info["NSCameraUsageDescription"]
 assert info["NSPhotoLibraryAddUsageDescription"]
-assert "NSPhotoLibraryUsageDescription" not in info, "Prototype should not request full library reads"
+assert info["NSPhotoLibraryUsageDescription"], "System Photos browsing requires a declared read-purpose string"
 scheme = ET.parse(ROOT / "PaletteCamera.xcodeproj/xcshareddata/xcschemes/PaletteCamera.xcscheme")
 for reference in scheme.findall(".//BuildableReference"):
     assert reference.attrib["BlueprintIdentifier"] in objects
@@ -41,3 +41,4 @@ for name in ["45-15", "48-12"]:
         assert (directory / "payloads" / (str(item_id) + ".bin")).stat().st_size > 0
 print(f"Validated {len(objects)} project objects, Info.plist, scheme, source paths and donor profiles.")
 print("Swift compilation, simulator execution, signing and Photos behavior remain unverified here.")
+
