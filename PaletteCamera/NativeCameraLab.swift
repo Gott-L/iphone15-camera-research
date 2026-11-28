@@ -7,6 +7,11 @@ import SwiftUI
 import UIKit
 
 struct NativeCameraLab: View {
+    private struct CaptureNotice: Identifiable {
+        let id = UUID()
+        let message: String
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var requestStyles = false
@@ -14,7 +19,7 @@ struct NativeCameraLab: View {
     @State private var showNative = false
     @State private var lastCommandID: String?
     @State private var host: NativeCameraHost?
-    @State private var nativeCaptureStatus = ""
+    @State private var nativeCaptureStatus: CaptureNotice?
     @State private var nativeThumbnail: UIImage?
     @State private var showNativeGallery = false
     @State private var galleryAsset: PHAsset?
@@ -29,7 +34,12 @@ struct NativeCameraLab: View {
     private let onCameraExit: (() -> Void)?
 
     private func takeNativeStylePhoto() {
-        host?.takeStylePhoto { message in nativeCaptureStatus = message }
+        host?.takeStylePhoto(status: showCaptureNotice)
+    }
+
+    private func showCaptureNotice(_ message: String) {
+        guard showNative else { return }
+        nativeCaptureStatus = CaptureNotice(message: message)
     }
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false, expandStylesOnOpen: Bool = true,
@@ -78,7 +88,7 @@ struct NativeCameraLab: View {
                 PaletteNativeBridge.restoreCapabilities()
                 PaletteStyleDiagnostics.stopTracing()
                 host = nil
-                nativeCaptureStatus = ""
+                nativeCaptureStatus = nil
                 nativeLiveEnabled = false
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
                 onCameraExit?()
@@ -165,7 +175,7 @@ struct NativeCameraLab: View {
 
     private var nativeCameraScreen: some View {
         NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
-                            captureStatus: { nativeCaptureStatus = $0 },
+                            captureStatus: showCaptureNotice,
                             captureThumbnail: { nativeThumbnail = $0 })
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 0) {
@@ -197,9 +207,6 @@ struct NativeCameraLab: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 3)
-                .background {
-                    Capsule().fill(Color(white: 0.12)).frame(height: 26)
-                }
                 .padding(.top, 35).padding(.leading, 8)
             }
             .overlay(alignment: .bottomLeading) {
@@ -234,10 +241,17 @@ struct NativeCameraLab: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if !nativeCaptureStatus.isEmpty {
-                    Text(nativeCaptureStatus).font(.caption).foregroundStyle(.white)
-                        .padding(6).background(.black.opacity(0.7)).padding(.top, 116).padding(.leading, 8)
+                if let notice = nativeCaptureStatus {
+                    Text(notice.message)
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8).frame(height: 14)
+                        .padding(.horizontal, 12).padding(.top, 104)
                         .allowsHitTesting(false)
+                        .task(id: notice.id) {
+                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            guard nativeCaptureStatus?.id == notice.id else { return }
+                            nativeCaptureStatus = nil
+                        }
                 }
             }
             .task {
