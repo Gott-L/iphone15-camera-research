@@ -239,8 +239,10 @@ struct NativeCameraLab: View {
               let data = try? Data(contentsOf: file),
               let command = try? JSONSerialization.jsonObject(with: data) as? [String: String],
               let id = command["id"], id.count <= 80, id != lastCommandID,
+              id != UserDefaults.standard.string(forKey: "nativeLabLastCommandID"),
               let action = command["action"] else { return }
         lastCommandID = id
+        UserDefaults.standard.set(id, forKey: "nativeLabLastCommandID")
         switch action {
         case "batchStylesAudit":SystemPhotosStyleBatch.shared.audit()
         case "batchStylesPilot":SystemPhotosStyleBatch.shared.start(limit:3)
@@ -651,6 +653,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 return
             }
             self.connectBottomShutter(native)
+            self.openRequestedStylePicker()
             guard let look = self.selectedLook(native) else {
                 self.styledViewfinder.stop()
                 return
@@ -733,7 +736,10 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         guard !bottomShutterConnected else { return }
         bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
             guard let self, let native = self.native else { return false }
-            let look = self.styledViewfinder.presentedSelection ?? self.selectedLook(native) ?? .init()
+            guard let look = self.captureSelection(native) else {
+                self.captureStatus?("摄影风格尚未就绪")
+                return true
+            }
             self.captureStyledPhoto(look, source: "bottom") { [weak self] message in self?.captureStatus?(message) }
             return true
         }, in: native)
@@ -747,9 +753,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         return CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity)
     }
 
+    private func captureSelection(_ controller: UIViewController) -> CameraStyleSelection? {
+        guard let selection = selectedLook(controller) else { return nil }
+        if !selection.isNeutral, let shown = styledViewfinder.presentedSelection, shown != selection { return nil }
+        return selection
+    }
+
     func takeStylePhoto(status: @escaping (String) -> Void) {
-        guard let native, let look = styledViewfinder.presentedSelection ?? selectedLook(native) else {
-            status("当前模式未提供摄影风格")
+        guard let native, let look = captureSelection(native) else {
+            status("摄影风格尚未就绪")
             return
         }
         captureStyledPhoto(look, source: "styleButton", status: status)
@@ -934,8 +946,17 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         snapshot(stage: "after_automatic_session_request")
     }
 
+    private var stylePickerRequested = false
+
     func showStylePicker() {
-        guard let native else { return }
+        stylePickerRequested = true
+        openRequestedStylePicker()
+    }
+
+    private func openRequestedStylePicker() {
+        guard stylePickerRequested, let native, PaletteStyleDiagnostics.stylePickerReady(for: native),
+              PaletteStyleDiagnostics.preview(for: native)?.session?.isRunning == true else { return }
+        stylePickerRequested = false
         NativeLabLog.write(PaletteNativeBridge.requestStylePicker(controller: native))
         snapshot(stage: "after_style_picker_request")
     }

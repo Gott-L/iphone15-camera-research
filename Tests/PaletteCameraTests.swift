@@ -429,6 +429,22 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(result["result"] as? String,"verified view/selector combination not found")
     }
 
+    @MainActor
+    func testNativeNaturalStyleRetainsBothAxesAndWaitsForConfiguration() throws {
+        let viewfinder = PickerViewfinderStub(chrome: PickerChromeStub())
+        let host = PickerHostStub(viewfinder: viewfinder)
+        viewfinder._currentSmartStyle = NaturalStyleStub()
+        let selection = try XCTUnwrap(PaletteStyleDiagnostics.selectedLook(in: host))
+        XCTAssertEqual(selection["name"] as? String, "Neutral")
+        XCTAssertEqual(selection["toneBias"] as? Double, -0.7)
+        XCTAssertEqual(selection["colorBias"] as? Double, -0.15)
+        XCTAssertFalse(PaletteStyleDiagnostics.stylePickerReady(for: host))
+        viewfinder._completedInitialConfiguration = true
+        XCTAssertTrue(PaletteStyleDiagnostics.stylePickerReady(for: host))
+        viewfinder._hasInFlightConfiguration = true
+        XCTAssertFalse(PaletteStyleDiagnostics.stylePickerReady(for: host))
+    }
+
     func testNativeStyleRejectsNonFiniteAndOutOfRangeParameters() {
         for value:Float in [.nan,.infinity,1.01,-1.01] {
             let result=PaletteDeviceStyleBridge.inspectFactory(tone:value,warmth:0)
@@ -516,7 +532,17 @@ private final class PickerWrongABIStub: NSObject {
 }
 private final class PickerViewfinderStub: NSObject {
     @objc let chromeConfigurator:NSObject
+    @objc var _currentSmartStyle: NSObject?
+    @objc var _completedInitialConfiguration = false
+    @objc var _isReconfiguring = false
+    @objc var _hasInFlightConfiguration = false
     init(chrome:NSObject) { chromeConfigurator=chrome; super.init() }
+}
+private final class NaturalStyleStub: NSObject {
+    @objc let castType = 6
+    @objc let presetType = 7
+    @objc let toneBias = -0.7
+    @objc let colorBias = -0.15
 }
 private final class PickerHostStub: UIViewController {
     @objc let viewfinderViewController:NSObject

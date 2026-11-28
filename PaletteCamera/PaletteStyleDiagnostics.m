@@ -248,22 +248,43 @@ static NSDictionary *PaletteInputSummary(id value) {
     Class cls = NSClassFromString(@"CAMCaptureConversions");
     SEL selector = NSSelectorFromString(@"AVSmartStyleCastTypeForCEKCastType:");
     NSMethodSignature *sig = [cls methodSignatureForSelector:selector];
-    if (sig.numberOfArguments != 3 || sig.methodReturnType[0] != '@' ||
-        !strchr("qQ", [sig getArgumentTypeAtIndex:2][0])) return nil;
-    @try {
-        id name = ((id (*)(id,SEL,NSInteger))objc_msgSend)(cls,selector,cast.integerValue);
-        for (NSString *key in @[@"Standard",@"WarmAuthentic",@"GoldWarm",@"Cool",@"Colorful",@"StarkBW",@"LongGray",@"Earthy",@"Neutral",@"BlushWarm",@"BrightPop",@"CloudCover",@"DreamyHues",@"TanWarm",@"UrbanCool"]) {
-            NSString *symbol = [@"AVSmartStyleCastType" stringByAppendingString:key];
-            void *address = dlsym(RTLD_DEFAULT,symbol.UTF8String);
-            NSString * __unsafe_unretained *constant = (NSString * __unsafe_unretained *)address;
-            if (constant && [*constant isEqual:name]) {
-                NSMutableDictionary *result = values.mutableCopy;
-                result[@"name"] = key;
-                return result;
+    if (sig.numberOfArguments == 3 && sig.methodReturnType[0] == '@' &&
+        strchr("qQ", [sig getArgumentTypeAtIndex:2][0])) {
+        @try {
+            id name = ((id (*)(id,SEL,NSInteger))objc_msgSend)(cls,selector,cast.integerValue);
+            for (NSString *key in @[@"Standard",@"WarmAuthentic",@"GoldWarm",@"Cool",@"Colorful",@"StarkBW",@"LongGray",@"Earthy",@"Neutral",@"BlushWarm",@"BrightPop",@"CloudCover",@"DreamyHues",@"TanWarm",@"UrbanCool"]) {
+                NSString *symbol = [@"AVSmartStyleCastType" stringByAppendingString:key];
+                void *address = dlsym(RTLD_DEFAULT,symbol.UTF8String);
+                NSString * __unsafe_unretained *constant = (NSString * __unsafe_unretained *)address;
+                if ((constant && [*constant isEqual:name]) ||
+                    ([name isKindOfClass:NSString.class] && [name caseInsensitiveCompare:key] == NSOrderedSame)) {
+                    NSMutableDictionary *result = values.mutableCopy;
+                    result[@"name"] = key;
+                    return result;
+                }
             }
-        }
-    } @catch (__unused NSException *exception) {}
+        } @catch (__unused NSException *exception) {}
+    }
+    // Some iOS 26 CameraUI casts do not have matching exported AVFoundation names.
+    // Keep this fallback limited to the observed CEK cast and preset pairs.
+    NSNumber *preset = values[@"presetType"];
+    NSString *fallback = nil;
+    if ([cast isEqual:@0] && [preset isEqual:@1]) fallback = @"Standard";
+    if ([cast isEqual:@6] && [preset isEqual:@7]) fallback = @"Neutral";
+    if (fallback) {
+        NSMutableDictionary *result = values.mutableCopy;
+        result[@"name"] = fallback;
+        return result;
+    }
     return nil;
+}
+
++ (BOOL)stylePickerReadyForController:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id completed = PaletteRead(viewfinder, @"_completedInitialConfiguration");
+    id configuring = PaletteRead(viewfinder, @"_isReconfiguring");
+    id pending = PaletteRead(viewfinder, @"_hasInFlightConfiguration");
+    return [completed isEqual:@YES] && [configuring isEqual:@NO] && [pending isEqual:@NO];
 }
 
 + (NSInteger)resolvedLivePhotoMode:(UIViewController *)controller {
