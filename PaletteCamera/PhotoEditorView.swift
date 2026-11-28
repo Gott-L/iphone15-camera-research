@@ -43,7 +43,7 @@ struct PhotoEditorView: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(model.isWorking)
-                    Text("原片保存在 App 的“文件”目录。删除 App 会一并删除这些本地文件；重要原片请主动导出。")
+                    Text("拍摄结果自动保存到系统照片。导入文件可使用“保存原片”加入图库。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(20)

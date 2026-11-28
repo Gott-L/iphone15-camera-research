@@ -43,9 +43,11 @@
                 id item=((id(*)(id,SEL))objc_msgSend)(styleClass,identity);if(item)[styles addObject:item];
             }
             for(NSString *name in @[@"AVSmartStyleCastTypeWarmAuthentic",@"AVSmartStyleCastTypeCool"]) {
-                NSString *const *symbol=dlsym(RTLD_DEFAULT,name.UTF8String);
-                if(!symbol || ![*symbol isKindOfClass:NSString.class])continue;
-                id item=[self styleWithCast:*symbol];if(item)[styles addObject:item];
+                void *symbol=dlsym(RTLD_DEFAULT,name.UTF8String);
+                if(!symbol)continue;
+                id cast=(__bridge id)*(void *const *)symbol;
+                if(![cast isKindOfClass:NSString.class])continue;
+                id item=[self styleWithCast:cast];if(item)[styles addObject:item];
             }
             [self recordValue:@(styles.count) forKey:@"styleCount"];
             if(styles.count!=3){[self recordValue:@"verified native style constants/factory unavailable" forKey:@"reason"];[self emit];return;}
