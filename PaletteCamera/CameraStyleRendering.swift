@@ -28,6 +28,29 @@ final class CameraStyleRendering {
 
     func styled(_ image: CIImage, with selection: CameraStyleSelection) throws -> CIImage {
         if selection.isNeutral { return image }
+        if selection.cast == "Standard" {
+            // The iPhone 15 proxy returns an almost identity table for this cast,
+            // even at the limits of the native picker's tone and color axes.
+            let strength = min(1, max(0, selection.intensity))
+            let tone = min(1, max(-1, selection.tone)) * strength
+            let color = min(1, max(-1, selection.color)) * strength
+            var adjusted = image
+            if tone != 0 {
+                let gamma = CIFilter.gammaAdjust()
+                gamma.inputImage = adjusted
+                gamma.power = Float(pow(2.0, -tone * 0.75))
+                guard let output = gamma.outputImage else { throw StyleRenderError.renderFailed }
+                adjusted = output
+            }
+            if color != 0 {
+                let saturation = CIFilter.colorControls()
+                saturation.inputImage = adjusted
+                saturation.saturation = Float(1 + color)
+                guard let output = saturation.outputImage else { throw StyleRenderError.renderFailed }
+                adjusted = output
+            }
+            return adjusted
+        }
         if selection != cachedSelection {
             if proxy == nil { proxy = PaletteSoftwareRenderer(configuration: selection.rendererOptions) }
             cachedCube = proxy?.colorCube(options: selection.rendererOptions)

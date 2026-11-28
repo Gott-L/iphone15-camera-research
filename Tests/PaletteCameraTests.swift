@@ -11,6 +11,31 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testStandardPaletteChangesMidtonesAndChromaIndependently() throws {
+        let renderer = CameraStyleRendering()
+        let context = CIContext()
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        func rgb(_ color: CIColor, _ look: CameraStyleSelection) throws -> [Int] {
+            let result = try renderer.styled(CIImage(color: color), with: look)
+            var rgba = [UInt8](repeating: 0, count: 4)
+            rgba.withUnsafeMutableBytes { ptr in
+                context.render(result, toBitmap: ptr.baseAddress!, rowBytes: 4,
+                               bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: space)
+            }
+            return rgba.prefix(3).map(Int.init)
+        }
+        let gray = CIColor(red: 0.5, green: 0.5, blue: 0.5)
+        let mid = try rgb(gray, .init())[0]
+        XCTAssertGreaterThan(try rgb(gray, .init(tone: 0.72))[0], mid + 12)
+        XCTAssertLessThan(try rgb(gray, .init(tone: -0.72))[0], mid - 12)
+        let sample = CIColor(red: 0.68, green: 0.48, blue: 0.33)
+        let neutral = try rgb(sample, .init())
+        let vivid = try rgb(sample, .init(color: 0.65))
+        let mono = try rgb(sample, .init(color: -1))
+        XCTAssertGreaterThan(vivid[0] - vivid[2], neutral[0] - neutral[2] + 8)
+        XCTAssertLessThanOrEqual((mono.max() ?? 0) - (mono.min() ?? 0), 1)
+        XCTAssertEqual(try rgb(sample, .init(tone: 1, color: 1, intensity: 0)), neutral)
+    }
     @MainActor
     func testStyledPreviewLayerCoversCameraAndClearsOnReset() throws {
         let view = CameraPreview.PreviewView(frame: CGRect(x: 0, y: 0, width: 240, height: 320))
