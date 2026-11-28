@@ -10,13 +10,12 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
-    func testBatchConversionPreservesOrientedHEICBaseAndRejectsDuplicate() throws {
+    func testBatchRasterConversionPreservesOrientationAndRejectsDuplicate() throws {
         let input=try fixture(orientation:6)
         let copy=input
-        let base=try XCTUnwrap(RasterImport.convertedForPort(input,captureDate:nil,allowSDR:true))
-        let output=try StyleBatchConversion.convert(base,date:nil)
-        XCTAssertFalse(output.rasterConverted)
-        XCTAssertEqual(try StyleBatchConversion.pixelSignature(base),try StyleBatchConversion.pixelSignature(output.data))
+        let output=try StyleBatchConversion.convert(input,date:nil)
+        XCTAssertTrue(output.rasterConverted)
+        XCTAssertEqual(StylePorter.eligibility(of:output.data,allowSDR:true),.addTexture)
         XCTAssertTrue(try StyleBatchConversion.pixelSignature(output.data).hasPrefix("16x32:"))
         XCTAssertEqual(input,copy)
         XCTAssertThrowsError(try StyleBatchConversion.convert(output.data,date:nil)) { error in
@@ -338,3 +337,4 @@ private final class PickerHostStub: UIViewController {
     init(viewfinder:NSObject) { viewfinderViewController=viewfinder; super.init(nibName:nil,bundle:nil) }
     required init?(coder:NSCoder) { fatalError("Not used") }
 }
+
