@@ -137,7 +137,12 @@ final class CameraStyleRendering {
            let expanded = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
            expanded.contentHeadroom > 1.01 {
             originalHeadroom = expanded.contentHeadroom
-            options[.hdrImage] = try adjusted(expanded, preserveHighlights: true)
+            if let gain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true]) {
+                // The capture's gain still applies at the same pixels after the color-only edit.
+                options[.hdrGainMapImage] = gain
+            } else {
+                options[.hdrImage] = try adjusted(expanded, preserveHighlights: true).settingContentHeadroom(originalHeadroom)
+            }
         }
         guard let heic = context.heifRepresentation(of: output, format: .RGBA8, colorSpace: displaySpace,
                                                      options: options) else {
@@ -153,16 +158,17 @@ final class CameraStyleRendering {
             logComparison(stage: "camera_software_style_still_pixels", source: image,
                           result: written, selection: selection)
         }
+        let final = nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
         if nativeCapture {
             var outputHeadroom: Float = 1
             if #available(iOS 18, *) {
-                outputHeadroom = CIImage(data: heic, options: [.expandToHDR: true])?.contentHeadroom ?? 1
+                outputHeadroom = CIImage(data: final, options: [.expandToHDR: true])?.contentHeadroom ?? 1
             }
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
         }
-        return nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
+        return final
     }
 
     func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection) throws {
