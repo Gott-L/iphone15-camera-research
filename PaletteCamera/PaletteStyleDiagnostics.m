@@ -221,7 +221,8 @@ static NSDictionary *PaletteInputSummary(id value) {
         id name = ((id (*)(id,SEL,NSInteger))objc_msgSend)(cls,selector,cast.integerValue);
         for (NSString *key in @[@"Standard",@"WarmAuthentic",@"GoldWarm",@"Cool",@"Colorful",@"StarkBW",@"LongGray",@"Earthy",@"Neutral",@"BlushWarm",@"BrightPop",@"CloudCover",@"DreamyHues",@"TanWarm",@"UrbanCool"]) {
             NSString *symbol = [@"AVSmartStyleCastType" stringByAppendingString:key];
-            NSString * __unsafe_unretained *constant = dlsym(RTLD_DEFAULT,symbol.UTF8String);
+            void *address = dlsym(RTLD_DEFAULT,symbol.UTF8String);
+            NSString * __unsafe_unretained *constant = (NSString * __unsafe_unretained *)address;
             if (constant && [*constant isEqual:name]) {
                 NSMutableDictionary *result = values.mutableCopy;
                 result[@"name"] = key;
