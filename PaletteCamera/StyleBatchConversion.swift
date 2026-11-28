@@ -1,7 +1,9 @@
 import CryptoKit
+import CoreVideo
 import Foundation
 import ImageIO
 import StylePortCore
+import UniformTypeIdentifiers
 import UIKit
 
 struct StyleBatchOutput:Sendable {
@@ -12,11 +14,13 @@ struct StyleBatchOutput:Sendable {
 }
 
 enum StyleBatchError:LocalizedError {
-    case alreadyCompatible,unsupportedHDR,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
+    case alreadyCompatible,unsupportedHDR,hdrTranscodeChangedBase,hdrTranscodeChangedMap,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
     var errorDescription:String? {
         switch self {
         case .alreadyCompatible:return "已有苹果摄影风格，已跳过。"
         case .unsupportedHDR:return "无法在此 HDR 输入的原图结构中添加风格。"
+        case .hdrTranscodeChangedBase:return "HDR JPEG 转码后基础图像的尺寸、方向或色彩偏差超出范围。"
+        case .hdrTranscodeChangedMap:return "HDR JPEG 转码后增益图缺失或偏差超出范围。"
         case .hdrGainMapChanged:return "添加风格后 HDR 增益图校验不一致。"
         case .invalidOutput:return "副本的风格结构、方向或基础画面校验未通过。"
         case .insufficientSpace:return "可用空间不足，进度已保留。"
@@ -32,6 +36,10 @@ enum StyleBatchConversion {
         return CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [CFString: Any]
     }
     static func pixelSignature(_ data:Data) throws -> String {
+        let image = try comparisonPixels(data)
+        return "\(image.width)x\(image.height):"+SHA256.hash(data:image.pixels).map{String(format:"%02x",$0)}.joined()
+    }
+    private static func comparisonPixels(_ data: Data) throws -> (width: Int, height: Int, pixels: Data) {
         guard let source=CGImageSourceCreateWithData(data as CFData,nil),
               let image=CGImageSourceCreateThumbnailAtIndex(source,0,[
                 kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,
@@ -44,19 +52,74 @@ enum StyleBatchConversion {
             context.draw(image,in:CGRect(x:0,y:0,width:image.width,height:image.height));return true
         }
         guard made else{throw StyleBatchError.invalidOutput}
-        return "\(image.width)x\(image.height):"+SHA256.hash(data:pixels).map{String(format:"%02x",$0)}.joined()
+        return (image.width, image.height, pixels)
+    }
+    private static func comparableBase(_ original: Data, _ converted: Data) throws -> Bool {
+        func dimensions(_ data: Data) -> [Int]? {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = p[kCGImagePropertyPixelWidth] as? Int,
+                  let height = p[kCGImagePropertyPixelHeight] as? Int else { return nil }
+            let swapsAxes = (5...8).contains(p[kCGImagePropertyOrientation] as? Int ?? 1)
+            return swapsAxes ? [height, width] : [width, height]
+        }
+        guard let sourceSize = dimensions(original), sourceSize == dimensions(converted) else { return false }
+        let a = try comparisonPixels(original), b = try comparisonPixels(converted)
+        guard a.width == b.width, a.height == b.height else { return false }
+        let difference = zip(a.pixels, b.pixels).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        return Double(difference) / Double(a.width * a.height * 3) <= 3
+    }
+    private static func equivalentGainMap(_ a: [CFString: Any], _ b: [CFString: Any], tolerance: Int) -> Bool {
+        guard let source = a[kCGImageAuxiliaryDataInfoData] as? Data,
+              let output = b[kCGImageAuxiliaryDataInfoData] as? Data,
+              let inputDescription = a[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any],
+              let outputDescription = b[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any] else { return false }
+        let keys = [kCGImagePropertyWidth, kCGImagePropertyHeight, kCGImagePropertyPixelFormat]
+        guard keys.allSatisfy({ (inputDescription[$0] as? NSNumber) == (outputDescription[$0] as? NSNumber) }) else { return false }
+        if source == output { return true }
+        guard let width = inputDescription[kCGImagePropertyWidth] as? Int,
+              let height = inputDescription[kCGImagePropertyHeight] as? Int,
+              let inputStride = inputDescription[kCGImagePropertyBytesPerRow] as? Int,
+              let outputStride = outputDescription[kCGImagePropertyBytesPerRow] as? Int,
+              inputDescription[kCGImagePropertyPixelFormat] as? UInt32 == kCVPixelFormatType_OneComponent8,
+              width > 0, height > 0, inputStride >= width, outputStride >= width,
+              height <= source.count / inputStride, height <= output.count / outputStride else { return false }
+        return source.withUnsafeBytes { (originalBytes: UnsafeRawBufferPointer) in
+            output.withUnsafeBytes { (outputBytes: UnsafeRawBufferPointer) in
+                var total = 0
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let difference = abs(Int(originalBytes[y * inputStride + x]) - Int(outputBytes[y * outputStride + x]))
+                        if difference > tolerance * 8 { return false }
+                        total += difference
+                    }
+                }
+                return total <= width * height * tolerance
+            }
+        }
     }
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16) throws -> StyleBatchOutput {
         try autoreleasepool {
-            if !RasterImport.isHEIF(original),let source=CGImageSourceCreateWithData(original as CFData,nil),CGImageSourceGetCount(source)>1 {throw StyleBatchError.animationPending}
+            let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
+            let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
+            if !jpeg, !RasterImport.isHEIF(original), let imageSource, CGImageSourceGetCount(imageSource)>1 {throw StyleBatchError.animationPending}
             let eligibility=StylePorter.eligibility(of:original,allowSDR:true)
             if eligibility == .addTexture || eligibility == .alreadyStyled {throw StyleBatchError.alreadyCompatible}
-            let gainMap = hdrGainMap(original)
+            var gainMap = hdrGainMap(original)
             let extendedGraph = gainMap != nil
             var input=original;var raster=false
             if eligibility == .unsupported {
                 if extendedGraph {
-                    guard StylePorter.eligibility(of: original, allowSDR: true, preservePhotoGraph: true) == .port else {
+                    if jpeg, let originalGain = gainMap {
+                        input = try RasterImport.hdrJPEGForPort(original, captureDate: date)
+                        guard try comparableBase(original, input) else { throw StyleBatchError.hdrTranscodeChangedBase }
+                        guard let convertedGain = hdrGainMap(input),
+                              equivalentGainMap(originalGain, convertedGain, tolerance: 2) else {
+                            throw StyleBatchError.hdrTranscodeChangedMap
+                        }
+                        gainMap = convertedGain
+                        raster = true
+                    } else if StylePorter.eligibility(of: original, allowSDR: true, preservePhotoGraph: true) != .port {
                         throw StyleBatchError.unsupportedHDR
                     }
                 } else {
@@ -72,9 +135,7 @@ enum StyleBatchConversion {
             guard check == .addTexture || check == .alreadyStyled,
                   try pixelSignature(result.data)==baseline else{throw StyleBatchError.invalidOutput}
             if let gainMap {
-                guard let after = hdrGainMap(result.data),
-                      let beforePixels = gainMap[kCGImageAuxiliaryDataInfoData] as? Data,
-                      beforePixels == after[kCGImageAuxiliaryDataInfoData] as? Data else {
+                guard let after = hdrGainMap(result.data), equivalentGainMap(gainMap, after, tolerance: 0) else {
                     throw StyleBatchError.hdrGainMapChanged
                 }
             }
@@ -118,4 +179,3 @@ struct StyleBatchLedger:Codable,Sendable {
         return value
     }
 }
-

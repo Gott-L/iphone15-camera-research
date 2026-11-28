@@ -104,6 +104,8 @@ def generate():
         groups.append(add("group:" + name, "PBXGroup", children=refs, name=name, sourceTree="<group>"))
         phases[name] = phase(name + ":sources", "PBXSourcesBuildPhase", builds)
     profiles = file_reference("Vendor/StylePortCore/Resources/Profiles", "folder")
+    test_fixtures = file_reference("Tests/Fixtures", "folder")
+    objects[ident("group:Tests")]["children"].append(test_fixtures)
     objects[ident("group:Core")]["children"].append(profiles)
     license_ref = file_reference("Vendor/StylePortCore/LICENSE", "text")
     objects[ident("group:Core")]["children"].append(license_ref)
@@ -122,7 +124,7 @@ def generate():
     project_configs = configurations("Project", settings,
         {"DEBUG_INFORMATION_FORMAT": "dwarf", "ENABLE_TESTABILITY": "YES", "SWIFT_OPTIMIZATION_LEVEL": "-Onone", "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG"},
         {"DEBUG_INFORMATION_FORMAT": "dwarf-with-dsym", "SWIFT_OPTIMIZATION_LEVEL": "-O", "SWIFT_COMPILATION_MODE": "wholemodule"})
-    app_configs = configurations("App", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.prototype", "PRODUCT_NAME": "PaletteCamera", "INFOPLIST_FILE": "PaletteCamera/Info.plist", "GENERATE_INFOPLIST_FILE": "NO", "SWIFT_OBJC_BRIDGING_HEADER": "PaletteCamera/PaletteNativeBridge.h", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"], "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "26"})
+    app_configs = configurations("App", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.prototype", "PRODUCT_NAME": "PaletteCamera", "INFOPLIST_FILE": "PaletteCamera/Info.plist", "GENERATE_INFOPLIST_FILE": "NO", "SWIFT_OBJC_BRIDGING_HEADER": "PaletteCamera/PaletteNativeBridge.h", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"], "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "27"})
     core_configs = configurations("Core", {"PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.StylePortCore", "PRODUCT_NAME": "StylePortCore", "PRODUCT_MODULE_NAME": "StylePortCore", "GENERATE_INFOPLIST_FILE": "YES", "DEFINES_MODULE": "YES", "SKIP_INSTALL": "YES", "MACH_O_TYPE": "mh_dylib", "INSTALL_PATH": "$(LOCAL_LIBRARY_DIR)/Frameworks", "DYLIB_INSTALL_NAME_BASE": "@rpath", "LD_DYLIB_INSTALL_NAME": "@rpath/$(EXECUTABLE_PATH)"})
     test_configs = configurations("Tests", {"SWIFT_OBJC_BRIDGING_HEADER": "PaletteCamera/PaletteNativeBridge.h", "PRODUCT_BUNDLE_IDENTIFIER": "local.palettecamera.tests", "PRODUCT_NAME": "PaletteCameraTests", "GENERATE_INFOPLIST_FILE": "YES", "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/PaletteCamera.app/PaletteCamera", "BUNDLE_LOADER": "$(TEST_HOST)", "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks"]})
     core_id = add("target:Core", "PBXNativeTarget", buildConfigurationList=core_configs,
@@ -132,7 +134,7 @@ def generate():
         buildPhases=[phases["App"], phase("App:frameworks", "PBXFrameworksBuildPhase", [phase_file("App:core-link", products["Core"])]), phase("App:resources", "PBXResourcesBuildPhase", []), phase("App:embed", "PBXCopyFilesBuildPhase", [phase_file("App:core-embed", products["Core"], ["CodeSignOnCopy", "RemoveHeadersOnCopy"])], dstPath="", dstSubfolderSpec=10, name="Embed Frameworks")],
         buildRules=[], dependencies=[dependency("StylePortCore", core_id)], name="PaletteCamera", productName="PaletteCamera", productReference=products["App"], productType="com.apple.product-type.application")
     tests_id = add("target:Tests", "PBXNativeTarget", buildConfigurationList=test_configs,
-        buildPhases=[phases["Tests"], phase("Tests:frameworks", "PBXFrameworksBuildPhase", [phase_file("Tests:core-link", products["Core"])]), phase("Tests:resources", "PBXResourcesBuildPhase", [])],
+        buildPhases=[phases["Tests"], phase("Tests:frameworks", "PBXFrameworksBuildPhase", [phase_file("Tests:core-link", products["Core"])]), phase("Tests:resources", "PBXResourcesBuildPhase", [phase_file("Tests:fixtures", test_fixtures)])],
         buildRules=[], dependencies=[dependency("PaletteCamera", app_id)], name="PaletteCameraTests", productName="PaletteCameraTests", productReference=products["Tests"], productType="com.apple.product-type.bundle.unit-test")
     project = add("project", "PBXProject", attributes={"LastUpgradeCheck": "1640", "BuildIndependentTargetsInParallel": "YES", "TargetAttributes": {app_id: {"CreatedOnToolsVersion": "16.4"}, core_id: {"CreatedOnToolsVersion": "16.4"}, tests_id: {"CreatedOnToolsVersion": "16.4", "TestTargetID": app_id}}},
         buildConfigurationList=project_configs, compatibilityVersion="Xcode 14.0", developmentRegion="zh_CN", hasScannedForEncodings=0, knownRegions=["zh_CN", "en", "Base"], mainGroup=main, productRefGroup=product_group,
@@ -161,4 +163,3 @@ if __name__ == "__main__":
     if stale:
         sys.exit("Project needs regeneration: " + ", ".join(stale))
     print("Project verified" if args.check else "Generated PaletteCamera.xcodeproj")
-

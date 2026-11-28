@@ -687,6 +687,7 @@
 			"isa" = "PBXGroup";
 			"children" = (
 				"AF9ABDDD088FD569EDD84ADB",
+				"92C27985E8EF37A9F99CFA9E",
 			);
 			"name" = "Tests";
 			"sourceTree" = "<group>";
@@ -703,6 +704,12 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "folder";
 			"path" = "Vendor/StylePortCore/Resources/Profiles";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"92C27985E8EF37A9F99CFA9E" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "folder";
+			"path" = "Tests/Fixtures";
 			"sourceTree" = "SOURCE_ROOT";
 		};
 		"8988DBCC4FCCBD24D2841766" = {
@@ -823,7 +830,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "26";
+				"CURRENT_PROJECT_VERSION" = "27";
 			};
 			"name" = "Debug";
 		};
@@ -840,7 +847,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "26";
+				"CURRENT_PROJECT_VERSION" = "27";
 			};
 			"name" = "Release";
 		};
@@ -1056,10 +1063,15 @@
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};
+		"341AFB83EA418DED134CDA0C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "92C27985E8EF37A9F99CFA9E";
+		};
 		"28D1CC7033944D069711E8F3" = {
 			"isa" = "PBXResourcesBuildPhase";
 			"buildActionMask" = 2147483647;
 			"files" = (
+				"341AFB83EA418DED134CDA0C",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};

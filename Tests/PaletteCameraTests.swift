@@ -10,6 +10,17 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testAppleHDRJPEGCanBecomeAnEditableHEICWithGainMap() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
+        let original = try Data(contentsOf: url)
+        XCTAssertNotNil(StyleBatchConversion.hdrGainMap(original), "Expected a real Apple JPEG gain map fixture")
+        let result = try StyleBatchConversion.convert(original, date: nil)
+        XCTAssertTrue(result.hdrPreserved)
+        XCTAssertTrue(result.rasterConverted)
+        XCTAssertNotNil(StyleBatchConversion.hdrGainMap(result.data))
+        XCTAssertEqual(StylePorter.eligibility(of: result.data, allowSDR: true), .addTexture)
+    }
+
     func testPreserveGraphAddsStyleToNonCameraDimensionsWithoutReencoding() throws {
         let source = try fixture(orientation: 6)
         let heic = try XCTUnwrap(RasterImport.convertedForPort(source, captureDate: nil, allowSDR: true))
@@ -348,4 +359,3 @@ private final class PickerHostStub: UIViewController {
     init(viewfinder:NSObject) { viewfinderViewController=viewfinder; super.init(nibName:nil,bundle:nil) }
     required init?(coder:NSCoder) { fatalError("Not used") }
 }
-

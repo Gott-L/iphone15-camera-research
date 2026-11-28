@@ -124,7 +124,10 @@ final class SystemPhotosStyleBatch:ObservableObject {
                     try Task.checkCancellation()
                     let filename=pilotSchema.map{"PaletteLivePilot-s\($0)-\(key).heic"} ?? StyleBatchLedger.filename(key)
                     let saved=try await save(output.photo,pair:output.pair,source:asset,album:album,filename:filename)
-                    try record(asset,key:key,status:"converted",output:saved,detail:live ? "照片及原始动态/音频保留，已添加风格轨" : (output.raster ? "SDR转码副本" : "保留原图像的兼容副本"),bytes:output.photo.count)
+                    let detail = live ? "照片及原始动态/音频保留，已添加风格轨"
+                        : output.raster ? (output.hdr ? "保留 HDR 增益图的 HEIC 副本" : "SDR 转码副本")
+                        : "保留原图像的兼容副本"
+                    try record(asset,key:key,status:"converted",output:saved,detail:detail,bytes:output.photo.count)
                     if let s=pilotSchema {lastPilotSchema=s;lastPilotValid=output.pairAccepted;lastPilotKey=key
                         NativeLabLog.write(["stage":"live_style_pilot_result","schema":s,"pairAccepted":output.pairAccepted,"mainMediaPreserved":output.mainMediaPreserved,"assetToken":SystemPhotos.token(saved),"sourceToken":SystemPhotos.token(identifier)])}
                     made+=1
@@ -143,7 +146,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
         catch {status="已停止："+error.localizedDescription+" 进度保留。"}
     }
     private struct Converted {
-        let root:URL;let photo:Data;let pair:URL?;let raster:Bool;let pairAccepted:Bool;let mainMediaPreserved:Bool
+        let root:URL;let photo:Data;let pair:URL?;let raster:Bool;let hdr:Bool;let pairAccepted:Bool;let mainMediaPreserved:Bool
     }
     private func convert(_ asset:PHAsset,live:Bool,schema:Int64) async throws -> Converted {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("StyleBatch",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
@@ -191,7 +194,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
                 guard accepted else{throw NSError(domain:"PaletteStyles",code:2,userInfo:[NSLocalizedDescriptionKey:"系统未接受动态照片配对，原片保留。"])}
                 pair=target
             }
-            return Converted(root:root,photo:output.data,pair:pair,raster:output.rasterConverted,pairAccepted:accepted,mainMediaPreserved:preserved)
+            return Converted(root:root,photo:output.data,pair:pair,raster:output.rasterConverted,hdr:output.hdrPreserved,pairAccepted:accepted,mainMediaPreserved:preserved)
         } catch {try? FileManager.default.removeItem(at:root);throw error}
     }
     private func checkPair(still:URL,movie:URL) async -> Bool {
@@ -276,7 +279,7 @@ struct SystemPhotosStyleBatchView:View {
             Form {
                 Section("系统相册摄影风格兼容") {
                     Text("保留原片，把兼容副本集中放进“Palette · 可调摄影风格”相册。已有风格的照片跳过，进度支持续接。")
-                    Text("JPEG、截图等需转为SDR HEIC；不能可靠保留HDR的项目列为待处理。隐藏照片的副本保持隐藏。")
+                    Text("JPEG 和截图会转为 HEIC。HDR 照片通过增益图检查后才保存。隐藏照片的副本保持隐藏。")
                     Text("Live Photo先单独验证照片、动态配对和系统编辑；验证通过后再加入整库处理。")
                 }
                 Section("处理进度") {
