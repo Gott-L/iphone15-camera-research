@@ -219,6 +219,27 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertGreaterThan(sample(result.hdr, x: 12), 0.075)
     }
 
+    func testColorfulHDRHeadroomAcrossFiltersAndAppleGainEncoding() throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
+        let source = try Data(contentsOf: fixture)
+        let logDirectory = URL.documentsDirectory.appending(path: "NativeCameraLab", directoryHint: .isDirectory)
+        let prior = Set((try? FileManager.default.contentsOfDirectory(atPath: logDirectory.path)) ?? [])
+        let rendered = try CameraStyleRendering().still(source, selection: .init(cast: "Colorful", tone: -0.3, color: 0.33),
+                                                        nativeCapture: true, mainCamera: true)
+        let additions = Set(try FileManager.default.contentsOfDirectory(atPath: logDirectory.path)).subtracting(prior)
+        let event = try XCTUnwrap(additions.lazy.compactMap { name -> [String: Any]? in
+            guard let data = try? Data(contentsOf: logDirectory.appending(path: name)),
+                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  value["stage"] as? String == "native_hdr_gain_encoding", value["cast"] as? String == "Colorful" else { return nil }
+            return value
+        }.first)
+        XCTAssertGreaterThan(event["inputHeadroom"] as? Double ?? 0, 1)
+        XCTAssertGreaterThan(event["headroomAtEncoder"] as? Double ?? 0, 1)
+        XCTAssertNotNil(StyleBatchConversion.hdrGainMap(rendered))
+        let json = try JSONSerialization.data(withJSONObject: event, options: [.sortedKeys])
+        print("COLORFUL_HDR_A_B \(String(decoding: json, as: UTF8.self))")
+    }
+
     func testLiveSkinHoldsBriefMissAndFadesBeforeReacquisition() throws {
         let extent = CGRect(x: 0, y: 0, width: 32, height: 32)
         let region = CIImage(color: .white).cropped(to: extent)
