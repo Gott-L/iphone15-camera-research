@@ -108,15 +108,32 @@ enum NativeHDRFusion {
             float strength = 0.95 * (1.0 - smoothstep(0.09, 0.31, shadow)) *
                              (1.0 - smoothstep(0.27, 0.48, peak));
             if (strength <= 0.0) { return center; }
+            vec3 e = sample(src, samplerTransform(src, p + radius * vec2(1.0, 0.0))).rgb;
+            vec3 w = sample(src, samplerTransform(src, p + radius * vec2(-1.0, 0.0))).rgb;
+            vec3 n = sample(src, samplerTransform(src, p + radius * vec2(0.0, 1.0))).rgb;
+            vec3 s = sample(src, samplerTransform(src, p + radius * vec2(0.0, -1.0))).rgb;
+            vec3 ne = sample(src, samplerTransform(src, p + radius * vec2(1.0, 1.0))).rgb;
+            vec3 nw = sample(src, samplerTransform(src, p + radius * vec2(-1.0, 1.0))).rgb;
+            vec3 se = sample(src, samplerTransform(src, p + radius * vec2(1.0, -1.0))).rgb;
+            vec3 sw = sample(src, samplerTransform(src, p + radius * vec2(-1.0, -1.0))).rgb;
+            // Average across three rows/columns before estimating the edge normal.
+            // Flat areas keep the full filter and coherent edges prefer neighbors along the edge.
+            vec2 gradient = vec2(luma(ne + se - nw - sw + 2.0 * (e - w)),
+                                 luma(ne + nw - se - sw + 2.0 * (n - s))) * 0.125;
+            float magnitude = length(gradient);
+            vec2 normal = gradient / max(magnitude, 0.000001);
+            float confidence = smoothstep(0.0025, 0.012, magnitude);
+            float ew = 0.72 * (1.0 - confidence * normal.x * normal.x);
+            float ns = 0.72 * (1.0 - confidence * normal.y * normal.y);
+            float diagonal = normal.x + normal.y;
+            float crossDiagonal = normal.x - normal.y;
+            float nesw = 0.40 * (1.0 - 0.5 * confidence * diagonal * diagonal);
+            float nwse = 0.40 * (1.0 - 0.5 * confidence * crossDiagonal * crossDiagonal);
             vec4 sum = vec4(center.rgb, 1.0);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, 0.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, 0.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(0.0, 1.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(0.0, -1.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, 1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, 1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, -1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, -1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(e, center.rgb, ew) + neighbor(w, center.rgb, ew);
+            sum += neighbor(n, center.rgb, ns) + neighbor(s, center.rgb, ns);
+            sum += neighbor(ne, center.rgb, nesw) + neighbor(sw, center.rgb, nesw);
+            sum += neighbor(nw, center.rgb, nwse) + neighbor(se, center.rgb, nwse);
             return vec4(mix(center.rgb, sum.rgb / sum.a, strength), center.a);
         }
         """)

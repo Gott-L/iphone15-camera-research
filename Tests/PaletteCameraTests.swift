@@ -340,6 +340,37 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertGreaterThan(sample(sdr, x: 25) - sample(sdr, x: 20), 0.01)
     }
 
+    func testShadowDenoiseKeepsLowContrastEdgesInBothDirections() throws {
+        let size = 32
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let context = CIContext(options: [.workingColorSpace: space])
+        for horizontal in [false, true] {
+            var values = [Float]()
+            for y in 0..<size {
+                for x in 0..<size {
+                    let base: Float = (horizontal ? y : x) < size / 2 ? 0.055 : 0.075
+                    let sample = base + ((x + y).isMultiple(of: 2) ? 0.002 : -0.002)
+                    values.append(contentsOf: [sample, sample, sample, 1])
+                }
+            }
+            let image = CIImage(bitmapData: values.withUnsafeBytes { Data($0) }, bytesPerRow: size * 16,
+                                size: CGSize(width: size, height: size), format: .RGBAf, colorSpace: space)
+            let filtered = try XCTUnwrap(NativeHDRFusion.cleanShadows(image))
+            var pixels = [Float](repeating: 0, count: values.count)
+            pixels.withUnsafeMutableBytes {
+                context.render(filtered, toBitmap: $0.baseAddress!, rowBytes: size * 16,
+                               bounds: filtered.extent, format: .RGBAf, colorSpace: space)
+            }
+            func mean(_ axis: Int) -> Float {
+                (8..<24).reduce(Float(0)) { sum, along in
+                    let i = horizontal ? axis * size + along : along * size + axis
+                    return sum + pixels[4 * i] / 16
+                }
+            }
+            XCTAssertGreaterThan(abs(mean(16) - mean(15)), 0.008)
+        }
+    }
+
     func testHDRHeadroomAcrossFiltersAndAppleGainEncoding() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let source = try Data(contentsOf: fixture)
