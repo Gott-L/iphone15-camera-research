@@ -455,6 +455,33 @@ private func sttsBox(_ deltas: [Int]) -> Bytes {
     ))
 }
 
+/// Keep an auxiliary picture aligned when the phone records in landscape, rotates or mirrors.
+/// Track-header translations are in display pixels, so scale them to the auxiliary picture.
+private func alignPictureHeader(_ header: inout Bytes, to main: Bytes, mainMatrix: Int, auxMatrix: Int) throws {
+    func signed(_ offset: Int) throws -> Double {
+        Double(Int32(bitPattern: UInt32(try readUInt(main, mainMatrix + offset, 4))))
+    }
+    func size(_ bytes: Bytes, at matrix: Int) throws -> (Double, Double) {
+        (Double(try readUInt(bytes, matrix + 36, 4)), Double(try readUInt(bytes, matrix + 40, 4)))
+    }
+    let (w,h) = try size(main, at: mainMatrix)
+    let (aw,ah) = try size(header, at: auxMatrix)
+    let a = try abs(signed(0)), b = try abs(signed(4))
+    let c = try abs(signed(12)), d = try abs(signed(16))
+    let displayWidth = a*w + c*h, displayHeight = b*w + d*h
+    guard displayWidth > 0, displayHeight > 0, aw > 0, ah > 0 else {
+        throw StylePortError.invalidData("Invalid Live Photo picture geometry.")
+    }
+    try writeBytes(byteSlice(main, mainMatrix, 36), into: &header, at: auxMatrix)
+    for (offset, scale) in [(24,(a*aw+c*ah)/displayWidth),(28,(b*aw+d*ah)/displayHeight)] {
+        let shifted = try (signed(offset) * scale).rounded()
+        guard let translation = Int32(exactly: shifted) else {
+            throw StylePortError.invalidData("Live Photo track translation is out of range.")
+        }
+        try writeBytes(bigEndianBytes(Int(UInt32(bitPattern: translation)), count: 4), into: &header, at: auxMatrix + offset)
+    }
+}
+
 /// The template track rebuilt around new samples, the target's timing and one chunk at
 /// `chunkOffset`.
 private func cloneTrack(
@@ -495,6 +522,11 @@ private func cloneTrack(
                 try writeBytes(uint32(track.trackID), into: &tkhd, at: idOffset)
                 try writeBytes(bigEndianBytes(duration, count: version == 1 ? 8 : 4),
                                into: &tkhd, at: idOffset + 8)
+                if try template.handler(track.template) == "auxv" {
+                    try alignPictureHeader(&tkhd, to: target.data,
+                        mainMatrix: mainTkhd.offset + mainTkhd.headerSize + (mainVersion == 1 ? 52 : 40),
+                        auxMatrix: box.headerSize + (version == 1 ? 52 : 40))
+                }
                 output.append(tkhd)
                 if let edts = try target.child(mainVideo, "edts") {
                     output.append(try byteSlice(target.data, edts.offset, edts.size))

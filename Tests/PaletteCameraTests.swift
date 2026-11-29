@@ -11,6 +11,25 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testLandscapeLivePhotoKeepsAuxiliaryPicturesInStoredOrientation() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
+            withExtension: "mov", subdirectory: "Fixtures"))
+        let input = try Data(contentsOf: fixture)
+        let thumb = try await LinearThumbnailEncoder.encode(videoURL: fixture)
+        let result = try LivePhotoVideo.add(.style, to: input, linearThumbnail: thumb).0
+        XCTAssertTrue(try LivePhotoVideo.containsLinearThumbnail(thumb, in: result))
+        XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(input, in: result))
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try result.write(to: temp)
+        let tracks = try await AVURLAsset(url: temp).loadTracks(withMediaType: AVMediaType(rawValue: "auxv"))
+        XCTAssertEqual(tracks.count, 4)
+        for track in tracks {
+            let orientation = try await track.load(.preferredTransform)
+            XCTAssertEqual(orientation, .identity)
+        }
+    }
+
     func testSpatialHEICRoundTripsTwoEyesAndGroup() throws {
         guard #available(iOS 18, *) else { throw XCTSkip("Spatial HEIC encoding needs iOS 18") }
         let size = CGRect(x: 0, y: 0, width: 256, height: 192)
