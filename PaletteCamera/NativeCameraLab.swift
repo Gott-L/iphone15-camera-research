@@ -351,6 +351,10 @@ struct NativeCameraLab: View {
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoPairCapture.shared.capture()
             }
+        case "stereoStill":
+            if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
+                StereoStillCapture.shared.capture()
+            }
         case "encodeStereoPair":
             if #available(iOS 18, *), onCameraExit == nil, !showNative,
                let key = command["assetKey"], let id = UUID(uuidString: key) {
