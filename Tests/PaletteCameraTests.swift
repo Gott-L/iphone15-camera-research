@@ -219,6 +219,32 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertGreaterThan(sample(result.hdr, x: 12), 0.075)
     }
 
+    func testHDRBracketKeepsThreeExposuresWhenProcessedFramesCompressHighlights() throws {
+        let width = 96, height = 64
+        let size = CGSize(width: width, height: height)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        func frame(exposure: Float, middle: Bool = false) -> CIImage {
+            var samples: [Float] = []
+            for y in 0..<height {
+                for x in 0..<width {
+                    let scene: Float = x < 24 ? 0.07 : x < 72 ? 0.24 + Float(y) * 0.002 : 0.76
+                    let centerCorrection: Float = middle ? (x < 24 ? 0.025 : (x >= 72 ? -0.05 : 0)) : 0
+                    let value = min(1, (scene + centerCorrection) * exposure)
+                    samples.append(contentsOf: [value, value, value, 1])
+                }
+            }
+            return CIImage(bitmapData: samples.withUnsafeBytes { Data($0) }, bytesPerRow: width * 16,
+                           size: size, format: .RGBAf, colorSpace: space)
+        }
+        let result = try NativeHDRFusion.merge(short: frame(exposure: 0.5), middle: frame(exposure: 1, middle: true),
+                                              long: frame(exposure: 2), shortScale: 2, longScale: 0.5)
+        XCTAssertLessThan(result.mergedHighlight, 1)
+        XCTAssertGreaterThan(result.headroom, 1.1)
+        XCTAssertGreaterThan(result.shortContribution, 0.15)
+        XCTAssertGreaterThan(result.longContribution, 0.15)
+        XCTAssertEqual(result.highlightRendition, "adaptive-highlight-shoulder")
+    }
+
     func testHDRHeadroomAcrossFiltersAndAppleGainEncoding() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let source = try Data(contentsOf: fixture)

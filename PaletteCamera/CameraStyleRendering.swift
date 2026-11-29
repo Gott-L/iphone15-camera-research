@@ -277,7 +277,7 @@ final class CameraStyleRendering {
                     encoded = candidate
                     hdrMethod = fusion == nil ? "recomputed-gain-map" : "bracket-gain-map"
                 } else if fusion != nil {
-                    throw NativeHDRFusion.Failure.insufficientRange
+                    throw NativeHDRFusion.Failure.gainMapEncoding
                 } else if let originalGain {
                     options[.hdrGainMapImage] = originalGain
                     hdrMethod = "capture-gain-map-fallback"

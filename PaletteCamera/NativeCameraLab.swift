@@ -1035,11 +1035,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let fused = try CameraStyleRendering().still(center.data, selection: look, nativeCapture: true,
                                                                     mainCamera: true, fusion: fusion)
                         let styled = try StyleBatchConversion.convert(fused, date: nil, preservePhotoGraph: true)
-                        guard styled.hdrPreserved else { throw NativeHDRFusion.Failure.insufficientRange }
+                        guard styled.hdrPreserved else { throw NativeHDRFusion.Failure.gainMapEncoding }
                         NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
                             "frames": frames.map(\.summary), "result": "fused", "headroom": fusion.headroom,
                             "shortScale": fusion.shortScale, "longScale": fusion.longScale,
-                            "shortInlierRatio": fusion.shortInlierRatio, "longInlierRatio": fusion.longInlierRatio])
+                            "shortInlierRatio": fusion.shortInlierRatio, "longInlierRatio": fusion.longInlierRatio,
+                            "shortContribution": fusion.shortContribution, "longContribution": fusion.longContribution,
+                            "mergedHighlight": fusion.mergedHighlight, "highlightRendition": fusion.highlightRendition])
                         return styled.data
                     }.value
                     editable = captured
