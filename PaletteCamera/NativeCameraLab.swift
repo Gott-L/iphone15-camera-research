@@ -771,7 +771,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func focusCloseOnMainCamera() {
-        guard pendingPhoto == nil, let native, let preview = PaletteStyleDiagnostics.preview(for: native),
+        guard pendingPhoto == nil, pendingBracket == nil, let native, let preview = PaletteStyleDiagnostics.preview(for: native),
               let device = preview.session?.inputs.compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
                 .first(where: { $0.hasMediaType(.video) && $0.position == .back }),
               let main = ([device] + device.constituentDevices).first(where: {
@@ -1041,6 +1041,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             "shortScale": fusion.shortScale, "longScale": fusion.longScale,
                             "shortInlierRatio": fusion.shortInlierRatio, "longInlierRatio": fusion.longInlierRatio,
                             "shortContribution": fusion.shortContribution, "longContribution": fusion.longContribution,
+                            "rejectedLongChromaFraction": fusion.rejectedLongChromaFraction,
                             "mergedHighlight": fusion.mergedHighlight, "highlightRendition": fusion.highlightRendition])
                         return styled.data
                     }.value

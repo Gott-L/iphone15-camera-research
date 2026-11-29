@@ -23,6 +23,7 @@ enum NativeHDRFusion {
         let longInlierRatio: Float
         let shortContribution: Float
         let longContribution: Float
+        let rejectedLongChromaFraction: Float
         let mergedHighlight: Float
         let highlightRendition: String
     }
@@ -46,18 +47,26 @@ enum NativeHDRFusion {
     private static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
     private static let mergeKernel = CIColorKernel(source: """
         float luma(vec3 rgb) { return dot(rgb, vec3(0.2126, 0.7152, 0.0722)); }
+        float peak(vec3 rgb) { return max(rgb.r, max(rgb.g, rgb.b)); }
+        float chromaDelta(vec3 difference) {
+            return peak(abs(difference - vec3(luma(difference))));
+        }
         kernel vec4 merge(__sample s, __sample m, __sample l, float shortScale, float longScale,
-                          float useShort, float useLong) {
+                          float useShort, float useLong, float useLongChroma) {
             vec3 mid = max(m.rgb, vec3(0.0));
             vec3 shortRGB = max(s.rgb, vec3(0.0)) * shortScale;
             vec3 longRGB = max(l.rgb, vec3(0.0)) * longScale;
-            float peak = max(mid.r, max(mid.g, mid.b));
+            float centerPeak = peak(mid);
             float y = luma(mid);
             // Compare against the range the middle exposure could have recorded.
             vec3 shortError = abs(min(shortRGB, vec3(1.0)) - mid);
-            float shortAgreement = 1.0 - smoothstep(0.09, 0.24, max(shortError.r, max(shortError.g, shortError.b)));
-            float longAgreement = 1.0 - smoothstep(0.025, 0.11, abs(luma(longRGB) - y));
-            float bright = useShort * smoothstep(0.46, 0.94, peak) * shortAgreement;
+            float shortAgreement = 1.0 - smoothstep(0.09, 0.24, peak(shortError));
+            vec3 longDifference = longRGB - mid;
+            float longAgreement = 1.0 - smoothstep(0.025, 0.11, abs(luma(longDifference)));
+            // A moving edge can keep its luminance while changing color. Retain the reference
+            // frame there, while continuing to use the longer exposure on stable dark pixels.
+            longAgreement *= 1.0 - useLongChroma * smoothstep(0.018, 0.058, chromaDelta(longDifference));
+            float bright = useShort * smoothstep(0.46, 0.94, centerPeak) * shortAgreement;
             float dark = useLong * 0.75 * (1.0 - smoothstep(0.035, 0.24, y)) * longAgreement;
             dark *= 1.0 - smoothstep(0.72, 0.98, max(l.r, max(l.g, l.b)));
             return vec4(mix(mix(mid, longRGB, dark), shortRGB, bright), 1.0);
@@ -86,6 +95,22 @@ enum NativeHDRFusion {
             return vec4(src.rgb * boost, src.a);
         }
         """)
+
+    static func meteredHighlight(_ peaks: [Float], width: Int, height: Int) -> (high: Float, median: Float) {
+        let distribution = peaks.sorted()
+        let globalHigh = distribution[Int(Float(distribution.count - 1) * 0.999)]
+        var localHigh: Float = 0
+        // Keep small, spatially supported highlights such as distant lamps. An isolated
+        // hot pixel cannot set the tone curve for the entire photograph.
+        for y in 0..<(height - 1) {
+            for x in 0..<(width - 1) {
+                let i = y * width + x
+                let supported = min(min(peaks[i], peaks[i + 1]), min(peaks[i + width], peaks[i + width + 1]))
+                localHigh = max(localHigh, supported)
+            }
+        }
+        return (max(globalHigh, localHigh), distribution[distribution.count / 2])
+    }
 
     static func render(_ frames: [NativeExposureFrame]) throws -> Result {
         guard frames.count == 3, let short = frames.first(where: { $0.bias == -1 }),
@@ -173,13 +198,14 @@ enum NativeHDRFusion {
         let alignedLong = align(long, estimate: longScale)
         guard alignedShort.inliers >= 0.47, alignedLong.inliers >= 0.47 else { throw Failure.motion }
         let inputs: [Any] = [alignedShort.image, middle, alignedLong.image, alignedShort.scale, alignedLong.scale]
-        guard let fused = mergeKernel?.apply(extent: extent, arguments: inputs + [Float(1), Float(1)]),
+        guard let fused = mergeKernel?.apply(extent: extent, arguments: inputs + [Float(1), Float(1), Float(1)]),
               let sdr = shoulderKernel?.apply(extent: extent, arguments: [fused]) else { throw Failure.kernel }
 
         let reduced: [Any] = [thumbnail(alignedShort.image), mid, thumbnail(alignedLong.image), alignedShort.scale, alignedLong.scale]
-        guard let full = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(1)]),
-              let withoutShort = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(0), Float(1)]),
-              let withoutLong = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(0)]) else {
+        guard let full = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(1), Float(1)]),
+              let withoutShort = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(0), Float(1), Float(1)]),
+              let withoutLong = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(0), Float(1)]),
+              let withoutLongChroma = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(1), Float(0)]) else {
             throw Failure.kernel
         }
         let fusedPixels = pixels(full)
@@ -198,20 +224,21 @@ enum NativeHDRFusion {
         let shortContribution = changedFraction(withoutShort)
         let longContribution = changedFraction(withoutLong)
         guard shortContribution >= 0.002, longContribution >= 0.002 else { throw Failure.insufficientContribution }
+        let rejectedLongChromaFraction = changedFraction(withoutLongChroma)
 
-        func peaks(_ values: [Float]) -> [Float] {
-            stride(from: 0, to: values.count, by: 4).map { max(values[$0], values[$0 + 1], values[$0 + 2]) }.sorted()
+        func meter(_ values: [Float]) -> (high: Float, median: Float) {
+            let peaks = stride(from: 0, to: values.count, by: 4).map { i in
+                max(values[i], values[i + 1], values[i + 2])
+            }
+            return meteredHighlight(peaks, width: Int(bounds.width), height: Int(bounds.height))
         }
-        func percentile(_ values: [Float], _ fraction: Float) -> Float {
-            values[Int(Float(values.count - 1) * fraction)]
-        }
-        let distribution = peaks(fusedPixels)
-        let mergedHighlight = percentile(distribution, 0.999)
+        let measured = meter(fusedPixels)
+        let mergedHighlight = measured.high
         var hdr = fused
         var headroom = mergedHighlight
         var rendition = "recovered-exposures"
         if let centerHDR, let inherited = inheritedGainKernel?.apply(extent: extent, arguments: [fused, middle, centerHDR]) {
-            let inheritedHeadroom = percentile(peaks(pixels(thumbnail(inherited))), 0.999)
+            let inheritedHeadroom = meter(pixels(thumbnail(inherited))).high
             if inheritedHeadroom > headroom {
                 hdr = inherited
                 headroom = inheritedHeadroom
@@ -221,19 +248,20 @@ enum NativeHDRFusion {
         if headroom <= 1.025 {
             // Processed brackets may compress an entire highlight shoulder into SDR. Leave the fused
             // SDR rendition in place and anchor the HDR rendition to the scene's diffuse white.
-            let diffuseWhite = max(0.25, percentile(distribution, 0.5) * 1.15, mergedHighlight * 0.74)
+            let diffuseWhite = max(0.25, measured.median * 1.15, mergedHighlight * 0.74)
             guard mergedHighlight > diffuseWhite,
                   let expanded = highlightKernel?.apply(extent: extent, arguments: [fused, diffuseWhite]) else {
                 throw Failure.insufficientRange
             }
             hdr = expanded
-            headroom = percentile(peaks(pixels(thumbnail(expanded))), 0.999)
+            headroom = meter(pixels(thumbnail(expanded))).high
             rendition = "adaptive-highlight-shoulder"
         }
         guard headroom > 1.025 else { throw Failure.insufficientRange }
         return Result(sdr: sdr, hdr: hdr, headroom: min(4, headroom), shortScale: alignedShort.scale,
                       longScale: alignedLong.scale, shortInlierRatio: alignedShort.inliers, longInlierRatio: alignedLong.inliers,
                       shortContribution: shortContribution, longContribution: longContribution,
+                      rejectedLongChromaFraction: rejectedLongChromaFraction,
                       mergedHighlight: mergedHighlight, highlightRendition: rendition)
     }
 }

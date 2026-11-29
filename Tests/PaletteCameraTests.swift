@@ -245,6 +245,60 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(result.highlightRendition, "adaptive-highlight-shoulder")
     }
 
+    func testHDRBracketRejectsEqualLuminanceMotionAndKeepsStaticShadowDetail() throws {
+        let width = 96, height = 64
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        func frame(exposure: Float, kind: Int) -> CIImage {
+            var samples: [Float] = []
+            for y in 0..<height {
+                for x in 0..<width {
+                    let movingPatch = x < 20 && (26..<37).contains(y)
+                    if movingPatch {
+                        let green: Float = 0.28 * 0.2126 / 0.7152
+                        samples.append(contentsOf: kind == 2 ? [0, green * exposure, 0, 1] : [0.28 * exposure, 0, 0, 1])
+                    } else {
+                        let scene: Float = x < 24 ? 0.079 : x < 72 ? 0.25 + Float(y) * 0.003 : 1.42
+                        let noise: Float = x < 24 && kind == 1 ? (x.isMultiple(of: 2) ? 0.02 : -0.02) : 0
+                        let value = min(1, scene * exposure + noise)
+                        samples.append(contentsOf: [value, value, value, 1])
+                    }
+                }
+            }
+            return CIImage(bitmapData: samples.withUnsafeBytes { Data($0) }, bytesPerRow: width * 16,
+                           size: CGSize(width: width, height: height), format: .RGBAf, colorSpace: space)
+        }
+        let result = try NativeHDRFusion.merge(short: frame(exposure: 0.5, kind: 0),
+                                              middle: frame(exposure: 1, kind: 1), long: frame(exposure: 2, kind: 2),
+                                              shortScale: 2, longScale: 0.5)
+        let context = CIContext(options: [.workingColorSpace: space])
+        func sample(x: Int, y: Int) -> [Float] {
+            var pixels = [Float](repeating: 0, count: 4)
+            pixels.withUnsafeMutableBytes {
+                context.render(result.hdr, toBitmap: $0.baseAddress!, rowBytes: 16,
+                               bounds: CGRect(x: x, y: y, width: 1, height: 1), format: .RGBAf, colorSpace: space)
+            }
+            return pixels
+        }
+        let moving = sample(x: 10, y: 31)
+        XCTAssertEqual(moving[0], 0.28, accuracy: 0.005)
+        XCTAssertLessThan(moving[1], 0.005)
+        let staticNoise = abs(sample(x: 10, y: 15)[0] - sample(x: 11, y: 15)[0])
+        XCTAssertLessThan(staticNoise, 0.025)
+        XCTAssertGreaterThan(result.rejectedLongChromaFraction, 0.01)
+        XCTAssertGreaterThan(result.longContribution, 0.1)
+    }
+
+    func testHDRHighlightMeterKeepsSmallLampAndIgnoresIsolatedHotPixel() {
+        let width = 100, height = 100
+        var peaks = [Float](repeating: 0.2, count: width * height)
+        let lamp = 40 * width + 35
+        for i in [lamp, lamp + 1, lamp + width, lamp + width + 1] { peaks[i] = 1.7 }
+        peaks[10 * width + 10] = 3.8
+        let meter = NativeHDRFusion.meteredHighlight(peaks, width: width, height: height)
+        XCTAssertEqual(meter.high, 1.7, accuracy: 0.001)
+        XCTAssertEqual(meter.median, 0.2, accuracy: 0.001)
+    }
+
     func testHDRHeadroomAcrossFiltersAndAppleGainEncoding() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let source = try Data(contentsOf: fixture)
