@@ -40,10 +40,10 @@ final class PaletteDeviceUITests:XCTestCase {
         try runEditorBridge()
     }
     private func runEditorBridge() throws {
-        continueAfterFailure=false;executionTimeAllowance=1800
+        continueAfterFailure=true;executionTimeAllowance=1800
         let root=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("PhotosControl",isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
-        let ready:[String:Any]=["stage":"photos_control_ready","bundle":targetName,"version":2]
+        let ready:[String:Any]=["stage":"photos_control_ready","bundle":targetName,"version":4]
         try write(ready,to:root.appendingPathComponent("ready.json"))
         var last="";let deadline=Date().addingTimeInterval(1500)
         while Date()<deadline {
@@ -83,13 +83,14 @@ final class PaletteDeviceUITests:XCTestCase {
                 guard element.elementType == .slider,let value=c["value"] as? Double,value.isFinite,(0...1).contains(value) else{throw failure("Valid slider/value required")}
                 element.adjust(toNormalizedSliderPosition:value)
             } else {element.tap()}
-        case "tapPoint","drag":
+        case "tapPoint","holdPoint","drag":
             func coordinate(_ x:String,_ y:String) throws -> XCUICoordinate {
                 guard let a=c[x] as? Double,let b=c[y] as? Double,a.isFinite,b.isFinite,(0...1).contains(a),(0...1).contains(b) else{throw failure("Bounded screen coordinates required")}
                 return photos.coordinate(withNormalizedOffset:CGVector(dx:a,dy:b))
             }
             let start=try coordinate("x","y")
             if action=="drag" {start.press(forDuration:0.1,thenDragTo:try coordinate("endX","endY"))}
+            else if action=="holdPoint" { start.press(forDuration: 2.2) }
             else {start.tap()}
         case "swipe":
             switch c["direction"] as? String {
@@ -106,7 +107,7 @@ final class PaletteDeviceUITests:XCTestCase {
             return ["screenshot":name,"scope":"System Photos UI; not exported original media"]
         default:throw failure("Unsupported command")
         }
-        return state()
+        return ["action": action, "dispatched": true]
     }
     private func state()->[String:Any] {
         var rows:[[String:Any]]=[]
