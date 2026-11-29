@@ -3,15 +3,16 @@ import CoreImage
 import simd
 
 /// Captures one synchronized rear pair for rectification. Files stay in the app's lab directory.
-final class StereoPairCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
+final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     static let shared = StereoPairCapture()
     private let queue = DispatchQueue(label: "local.palette.stereopair")
     private var session: AVCaptureMultiCamSession?
-    private var synchronizer: AVCaptureDataOutputSynchronizer?
+    private var buffers = [[CMSampleBuffer](), [CMSampleBuffer]()]
+    private var received = [0, 0]
+    private var closestSkew = Double.infinity
     private var outputs: [AVCaptureVideoDataOutput] = []
     private var devices: [AVCaptureDevice] = []
     private var extrinsic = [Float]()
-    private var validPairs = 0
     private var requestID: UUID?
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
     private struct Failure: LocalizedError {
@@ -81,32 +82,35 @@ final class StereoPairCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate
                 if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
                 if connection.isCameraIntrinsicMatrixDeliverySupported { connection.isCameraIntrinsicMatrixDeliveryEnabled = true }
                 outputs.append(output)
+                output.setSampleBufferDelegate(self, queue: queue)
             }
         } catch { capture.commitConfiguration(); throw error }
         capture.commitConfiguration()
         guard capture.hardwareCost <= 1 else { throw Failure("所选双摄格式超出硬件预算") }
-        let sync = AVCaptureDataOutputSynchronizer(dataOutputs: outputs)
-        synchronizer = sync
-        sync.setDelegate(self, queue: queue)
         capture.startRunning()
+        guard capture.isRunning else { throw Failure("双摄会话未启动") }
     }
 
-    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
-                                didOutput collection: AVCaptureSynchronizedDataCollection) {
-        guard self.synchronizer === synchronizer, let id = requestID else { return }
-        let frames = outputs.compactMap { collection.synchronizedData(for: $0) as? AVCaptureSynchronizedSampleBufferData }
-        guard frames.count == 2, frames.allSatisfy({ !$0.sampleBufferWasDropped }) else { return }
-        validPairs += 1
-        guard validPairs >= 10 else { return }
-        let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0.sampleBuffer).seconds }
-        guard times.allSatisfy({ $0.isFinite }), abs(times[0] - times[1]) <= 1.0 / 60 else { return }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let id = requestID, let index = outputs.firstIndex(where: { $0 === output }),
+              CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        guard time.isFinite else { return }
+        received[index] += 1
+        buffers[index].append(sampleBuffer)
+        if buffers[index].count > 3 { buffers[index].removeFirst() }
+        func skew(_ other: CMSampleBuffer) -> Double { abs(CMSampleBufferGetPresentationTimeStamp(other).seconds - time) }
+        guard let nearest = buffers[1-index].min(by: { skew($0) < skew($1) }) else { return }
+        closestSkew = min(closestSkew, skew(nearest))
+        guard received.min() ?? 0 >= 10, skew(nearest) <= 1.0 / 60 else { return }
+        let frames = index == 0 ? [sampleBuffer, nearest] : [nearest, sampleBuffer]
+        let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0).seconds }
         let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: id.uuidString)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let context = CIContext()
             var records: [[String: Any]] = []
-            for (index, frame) in frames.enumerated() {
-                let sample = frame.sampleBuffer
+            for (index, sample) in frames.enumerated() {
                 guard let buffer = CMSampleBufferGetImageBuffer(sample) else { throw Failure("缺少镜头像素") }
                 let name = index == 0 ? "wide" : "ultra"
                 try context.writeJPEGRepresentation(of: CIImage(cvPixelBuffer: buffer), to: folder.appending(path: name + ".jpg"),
@@ -132,14 +136,16 @@ final class StereoPairCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate
     }
 
     private func fail(_ message: String) {
-        NativeLabLog.write(["stage": "stereo_pair_failed", "reason": message])
+        var diagnostics: [String: Any] = ["stage": "stereo_pair_failed", "reason": message, "framesPerLens": received,
+                                         "running": session?.isRunning == true, "interrupted": session?.isInterrupted == true]
+        if closestSkew.isFinite { diagnostics["closestSkewMS"] = closestSkew * 1000 }
+        NativeLabLog.write(diagnostics)
         stop()
     }
 
     private func stop() {
-        synchronizer?.setDelegate(nil, queue: nil)
+        for output in outputs { output.setSampleBufferDelegate(nil, queue: nil) }
         session?.stopRunning()
-        synchronizer = nil
         session = nil
         for (device, format, minDuration, maxDuration) in previous {
             if (try? device.lockForConfiguration()) != nil {
@@ -151,6 +157,7 @@ final class StereoPairCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate
                 device.unlockForConfiguration()
             }
         }
-        outputs = []; devices = []; extrinsic = []; previous = []; validPairs = 0; requestID = nil
+        outputs = []; devices = []; extrinsic = []; previous = []; requestID = nil
+        buffers = [[], []]; received = [0, 0]; closestSkew = .infinity
     }
 }
