@@ -351,6 +351,18 @@ struct NativeCameraLab: View {
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoPairCapture.shared.capture()
             }
+        case "encodeStereoPair":
+            if #available(iOS 18, *), onCameraExit == nil, !showNative,
+               let key = command["assetKey"], let id = UUID(uuidString: key) {
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let file = try SpatialPhotoEncoder.encodeLabCapture(id)
+                        NativeLabLog.write(["stage": "spatial_heic_encoded", "pair": id.uuidString, "file": file.lastPathComponent])
+                    } catch {
+                        NativeLabLog.write(["stage": "spatial_heic_failed", "pair": id.uuidString, "reason": String(describing: error)])
+                    }
+                }
+            }
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
         case "syncStyles": host?.syncStyles()

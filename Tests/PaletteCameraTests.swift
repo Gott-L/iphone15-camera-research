@@ -11,6 +11,38 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testSpatialHEICRoundTripsTwoEyesAndGroup() throws {
+        guard #available(iOS 18, *) else { throw XCTSkip("Spatial HEIC encoding needs iOS 18") }
+        let size = CGRect(x: 0, y: 0, width: 256, height: 192)
+        let context = CIContext()
+        func eye(_ offset: Int) throws -> CGImage {
+            let stripe = CIImage(color: .white).cropped(to: CGRect(x: offset, y: 0, width: 36, height: 192))
+            let field = stripe.composited(over: CIImage(color: .black)).cropped(to: size)
+            return try XCTUnwrap(context.createCGImage(field, from: size))
+        }
+        let left = try eye(108), right = try eye(96)
+        let matrix: [Double] = [210,0,128,0,210,96,0,0,1]
+        XCTAssertThrowsError(try SpatialPhotoEncoder.encode(left: left, right: right, baselineMM: 0, intrinsics: matrix))
+        let data = try SpatialPhotoEncoder.encode(left: left, right: right, baselineMM: 12, intrinsics: matrix)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetCount(source), 2)
+        var centers: [Double] = []
+        for i in 0..<2 {
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, i, nil))
+            XCTAssertEqual(image.width, 256)
+            var rgb = [UInt8](repeating: 0, count: 256 * 4)
+            rgb.withUnsafeMutableBytes {
+                context.render(CIImage(cgImage: image), toBitmap: $0.baseAddress!, rowBytes: 256 * 4,
+                               bounds: CGRect(x: 0, y: 92, width: 256, height: 1), format: .RGBA8,
+                               colorSpace: CGColorSpaceCreateDeviceRGB())
+            }
+            let bright = (0..<256).filter { rgb[$0 * 4] > 200 }
+            XCTAssertGreaterThan(bright.count, 25)
+            centers.append(Double(bright.reduce(0,+)) / Double(max(1, bright.count)))
+        }
+        XCTAssertEqual(centers[0] - centers[1], 12, accuracy: 1.0)
+    }
+
     func testNativeStyledCaptureIsEditableAndKeepsItsRenderedPixels() throws {
         let original = try fixture(orientation: 6)
         let rendered = try CameraStyleRendering().still(original, selection: .init(tone: 0.45),
