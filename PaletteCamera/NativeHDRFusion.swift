@@ -185,10 +185,14 @@ enum NativeHDRFusion {
         let fusedPixels = pixels(full)
         func changedFraction(_ image: CIImage) -> Float {
             let comparison = pixels(image)
-            let changed = stride(from: 0, to: fusedPixels.count, by: 4).filter { i in
-                max(abs(fusedPixels[i] - comparison[i]), abs(fusedPixels[i + 1] - comparison[i + 1]),
-                    abs(fusedPixels[i + 2] - comparison[i + 2])) > 1.0 / 1024.0
-            }.count
+            let minimumDelta: Float = 1 / 1024
+            var changed = 0
+            for i in stride(from: 0, to: fusedPixels.count, by: 4) {
+                let red = abs(fusedPixels[i] - comparison[i])
+                let green = abs(fusedPixels[i + 1] - comparison[i + 1])
+                let blue = abs(fusedPixels[i + 2] - comparison[i + 2])
+                if max(red, green, blue) > minimumDelta { changed += 1 }
+            }
             return Float(changed) / Float(fusedPixels.count / 4)
         }
         let shortContribution = changedFraction(withoutShort)
