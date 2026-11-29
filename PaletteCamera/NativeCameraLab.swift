@@ -20,7 +20,7 @@ struct NativeCameraLab: View {
     @State private var lastCommandID: String?
     @State private var host: NativeCameraHost?
     @State private var nativeCaptureStatus: CaptureNotice?
-    @State private var nativeThumbnail: UIImage?
+    @State private var nativeThumbnail: (image: UIImage, identifier: String)?
     @State private var showNativeGallery = false
     @State private var galleryAsset: PHAsset?
     @State private var nativeLiveEnabled = false
@@ -176,7 +176,7 @@ struct NativeCameraLab: View {
     private var nativeCameraScreen: some View {
         NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
                             captureStatus: showCaptureNotice,
-                            captureThumbnail: { nativeThumbnail = $0 })
+                            captureThumbnail: { nativeThumbnail = ($0, $1) })
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 0) {
                     Button {
@@ -214,7 +214,7 @@ struct NativeCameraLab: View {
                     Task { await openPhotos() }
                 } label: {
                     Group {
-                        if let image = nativeThumbnail ?? nativeLibrary.thumbnail {
+                        if let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail {
                             Image(uiImage: image).resizable().scaledToFill()
                         } else {
                             Image(systemName: "photo.on.rectangle").font(.title3)
@@ -271,6 +271,18 @@ struct NativeCameraLab: View {
 
     private func openPhotos() async {
         let hasThumbnail = nativeThumbnail != nil || nativeLibrary.thumbnail != nil
+        if let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
+           let first = identifier.split(separator: "/").first, let uuid = UUID(uuidString: String(first)) {
+            var route = URLComponents()
+            route.scheme = "photos"
+            route.host = "asset"
+            route.queryItems = [URLQueryItem(name: "uuid", value: uuid.uuidString)]
+            if let url = route.url, await UIApplication.shared.open(url) {
+                log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos",
+                     "requestedAssetToken":SystemPhotos.token(identifier)])
+                return
+            }
+        }
         if let url = URL(string: "photos-redirect://"), await UIApplication.shared.open(url) {
             log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos"])
             return
@@ -651,7 +663,7 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
     let hostReady: (NativeCameraHost) -> Void
     let close: () -> Void
     let captureStatus: (String) -> Void
-    let captureThumbnail: (UIImage) -> Void
+    let captureThumbnail: (UIImage, String) -> Void
     func makeUIViewController(context: Context) -> UIViewController {
         let host = NativeCameraHost()
         host.close = close
@@ -699,7 +711,7 @@ private struct NativeGalleryPhoto: View {
 final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     var close: (() -> Void)?
     var captureStatus: ((String) -> Void)?
-    var captureThumbnail: ((UIImage) -> Void)?
+    var captureThumbnail: ((UIImage, String) -> Void)?
     private var native: UIViewController?
     private var installed = false
     private var styleTimer: Timer?
@@ -1066,7 +1078,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                    look: CameraStyleSelection, source: String, method: String,
                                    status: (String) -> Void) async throws {
         let identifier = try await SystemPhotos.savePhoto(data, filename: "PaletteStyleCapture-\(UUID()).heic", pairedVideo: pair)
-        if let thumbnail = CaptureModel.makeThumbnail(data) { captureThumbnail?(thumbnail) }
+        if let thumbnail = CaptureModel.makeThumbnail(data) { captureThumbnail?(thumbnail, identifier) }
         status(pair != nil ? (bakedLook ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
                            : (method == "exposure-bracket" ? "已保存可调色 HDR 照片" : "已保存可调色照片"))
         NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,

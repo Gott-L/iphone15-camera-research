@@ -167,6 +167,7 @@ final class SystemPhotosModel:NSObject,ObservableObject,PHPhotoLibraryChangeObse
     @Published private(set) var assets:[PHAsset]=[]
     @Published private(set) var status=PHPhotoLibrary.authorizationStatus(for:.readWrite)
     @Published private(set) var thumbnail:UIImage?
+    private(set) var thumbnailIdentifier: String?
     private var observing=false
     private var batchRefreshSuspended=false
     func setBatchRefreshSuspended(_ value:Bool) {
@@ -183,13 +184,21 @@ final class SystemPhotosModel:NSObject,ObservableObject,PHPhotoLibraryChangeObse
         status=value
         guard value == .authorized || value == .limited else{
             if observing {PHPhotoLibrary.shared().unregisterChangeObserver(self);observing=false}
-            assets=[];thumbnail=nil;return
+            assets=[];thumbnailIdentifier=nil;thumbnail=nil;return
         }
         if !observing {PHPhotoLibrary.shared().register(self);observing=true}
         let options=PHFetchOptions();options.sortDescriptors=[NSSortDescriptor(key:"creationDate",ascending:false)];options.fetchLimit=200
         let fetched=PHAsset.fetchAssets(with:options)
         var next:[PHAsset]=[];fetched.enumerateObjects {asset,_,_ in next.append(asset)};assets=next
-        if let first=next.first {thumbnail=await SystemPhotos.thumbnail(first,size:CGSize(width:160,height:160))} else{thumbnail=nil}
+        if let first = next.first {
+            let image = await SystemPhotos.thumbnail(first,size:CGSize(width:160,height:160))
+            guard assets.first?.localIdentifier == first.localIdentifier else {return}
+            thumbnailIdentifier = image == nil ? nil : first.localIdentifier
+            thumbnail = image
+        } else {
+            thumbnailIdentifier = nil
+            thumbnail = nil
+        }
         NativeLabLog.write(["stage":"system_photos_fetch","authorization":value.rawValue,"visibleRecentCount":next.count,"source":"PHAsset.fetchAssets","limit":200])
     }
     func manageLimitedSelection() {
