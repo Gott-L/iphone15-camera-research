@@ -994,7 +994,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                                 "coverFrameOffsetSeconds":nearestDistance.isFinite ? nearestDistance : -1])
                             try renderedMovie.write(to: motionSource, options: .atomic)
                         }
-                        try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target)
+                        try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
+                            ungradedSource: look.isNeutral ? nil : movie.url)
                         let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
                         let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
                         guard try LivePhotoVideo.preservesLivePairTracks(raw, in: finalMovie) else {

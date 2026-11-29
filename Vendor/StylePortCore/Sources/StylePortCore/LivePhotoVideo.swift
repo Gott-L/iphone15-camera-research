@@ -67,6 +67,14 @@ public enum LivePhotoVideo {
         return try movie.sampleDeltas(movie.mainVideo()).count
     }
 
+    /// Check the saved auxiliary track against the encoded pre-style frames, including timing.
+    public static func containsLinearThumbnail(_ expected: LinearThumbnail, in video: Data) throws -> Bool {
+        let movie = try Movie(video.stylePortBytes)
+        guard let track = movie.track(tagged: linearThumbnailTag) else { return false }
+        return try movie.sampleDeltas(track) == movie.sampleDeltas(movie.mainVideo())
+            && movie.samples(track).elementsEqual(expected.samples, by: { $0.elementsEqual($1) })
+    }
+
     /// Expose samples outside a trim to the decoder without moving any chunk offsets.
     /// This copy is only used to generate auxiliary frames. The saved movie keeps its edits.
     static func untrimmedThumbnailInput(_ video: Data) throws -> Data? {
