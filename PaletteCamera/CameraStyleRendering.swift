@@ -236,8 +236,14 @@ final class CameraStyleRendering {
             if let source = fusion?.hdr ?? (originalHeadroom > 1.01 && hdrMethod == "sdr" ? expanded : nil) {
                 let targetHeadroom = fusion?.headroom ?? originalHeadroom
                 let gradedHDR = try adjusted(source, preserveHighlights: true)
-                let taggedHDR = gradedHDR.settingContentHeadroom(targetHeadroom)
-                let taggedSDR = output.settingContentHeadroom(1)
+                let hdrSpace = CGColorSpace(name: destinationSpace == wideDisplaySpace
+                    ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.extendedLinearSRGB)!
+                guard let hdrRaster = context.createCGImage(gradedHDR, from: output.extent, format: .RGBAh, colorSpace: hdrSpace),
+                      let sdrRaster = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: destinationSpace) else {
+                    throw StyleRenderError.renderFailed
+                }
+                let taggedHDR = CIImage(cgImage: hdrRaster, options: [.contentHeadroom: targetHeadroom])
+                let taggedSDR = CIImage(cgImage: sdrRaster, options: [.contentHeadroom: 1, .properties: metadata])
                 var pairOptions = options
                 pairOptions[.hdrImage] = taggedHDR
                 let candidate = context.heifRepresentation(of: taggedSDR, format: .RGBA8, colorSpace: destinationSpace, options: pairOptions)
@@ -257,10 +263,14 @@ final class CameraStyleRendering {
                                           colorSpace: destinationSpace, options: [quality: 0.98, .hdrImage: legacyHDR])
                     let explicit = context.heifRepresentation(of: smallSDR, format: .RGBA8,
                                           colorSpace: destinationSpace, options: [quality: 0.98, .hdrImage: explicitHDR])
+                    let samePixelsUnknown = CIImage(cgImage: hdrRaster, options: [.contentHeadroom: 0]).transformed(by: transform)
+                    let unknown = context.heifRepresentation(of: smallSDR, format: .RGBA8,
+                                          colorSpace: destinationSpace, options: [quality: 0.98, .hdrImage: samePixelsUnknown])
                     diagnostic["legacyProbeHeadroom"] = legacy.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
                     diagnostic["explicitProbeHeadroom"] = explicit.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
                     diagnostic["legacyProbeGainMap"] = legacy.flatMap(StyleBatchConversion.hdrGainMap) != nil
                     diagnostic["explicitProbeGainMap"] = explicit.flatMap(StyleBatchConversion.hdrGainMap) != nil
+                    diagnostic["samePixelsUnknownProbeGainMap"] = unknown.flatMap(StyleBatchConversion.hdrGainMap) != nil
                 }
                 NativeLabLog.write(diagnostic)
                 if savedHeadroom > 1.01, savedGain {
