@@ -842,7 +842,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         captureStyledPhoto(look, source: "styleButton", status: status)
     }
 
-    private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, status: @escaping (String) -> Void) {
+    private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, allowsHDRBracket: Bool = true,
+                                    status: @escaping (String) -> Void) {
         guard pendingPhoto == nil, pendingBracket == nil else { return }
         guard let native, let preview = PaletteStyleDiagnostics.preview(for: native),
               let session = preview.session, session.isRunning,
@@ -861,6 +862,21 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
         if requestedLivePhoto == true && !live {
             status("当前实况拍摄暂不可用")
+            return
+        }
+        if let previewConnection = preview.connection {
+            let rotation = previewConnection.videoRotationAngle
+            if connection.videoRotationAngle != rotation, connection.isVideoRotationAngleSupported(rotation) {
+                connection.videoRotationAngle = rotation
+            }
+            if connection.isVideoMirroringSupported, connection.isVideoMirrored != previewConnection.isVideoMirrored {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = previewConnection.isVideoMirrored
+            }
+        }
+        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !live, device?.isTorchActive != true,
+           output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
+            captureHDRBracket(with: output, look: look, status: status)
             return
         }
         let root = live ? URL.temporaryDirectory.appending(path: "PaletteNativeCapture-\(UUID())", directoryHint: .isDirectory) : nil
@@ -956,15 +972,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         }
                         return (compatible.data, target, compatible.hdrPreserved, false)
                     }.value
-                    let identifier = try await SystemPhotos.savePhoto(editable.0, filename: "PaletteStyleCapture-\(UUID()).heic",
-                                                                      pairedVideo: editable.1)
-                    if let thumbnail = CaptureModel.makeThumbnail(editable.0) { self?.captureThumbnail?(thumbnail) }
-                    status(live ? (editable.3 ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
-                                : "已保存可调色照片")
-                    NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
-                                        "tone":look.tone,"color":look.color,"intensity":look.intensity,
-                                        "live":live,"hdrPreserved":editable.2,"captureLookBakedIntoStill":editable.3,
-                                        "assetToken":SystemPhotos.token(identifier),"assetsWritten":1])
+                    try await self?.saveNativeCapture(editable.0, pair: editable.1, hdr: editable.2, bakedLook: editable.3,
+                                                    look: look, source: source, method: live ? "live" : "single", status: status)
                 } catch {
                     status(error.localizedDescription)
                     NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
@@ -993,19 +1002,67 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
                             "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
                             "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
-        if let previewConnection = preview.connection {
-            let rotation = previewConnection.videoRotationAngle
-            if connection.videoRotationAngle != rotation, connection.isVideoRotationAngleSupported(rotation) {
-                connection.videoRotationAngle = rotation
-            }
-            if connection.isVideoMirroringSupported, connection.isVideoMirrored != previewConnection.isVideoMirrored {
-                connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = previewConnection.isVideoMirrored
-            }
-        }
         pendingPhoto = job
         status("正在拍摄")
         output.capturePhoto(with: settings, delegate: job)
+    }
+
+    private func saveNativeCapture(_ data: Data, pair: URL? = nil, hdr: Bool, bakedLook: Bool,
+                                   look: CameraStyleSelection, source: String, method: String,
+                                   status: (String) -> Void) async throws {
+        let identifier = try await SystemPhotos.savePhoto(data, filename: "PaletteStyleCapture-\(UUID()).heic", pairedVideo: pair)
+        if let thumbnail = CaptureModel.makeThumbnail(data) { captureThumbnail?(thumbnail) }
+        status(pair != nil ? (bakedLook ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
+                           : (method == "exposure-bracket" ? "已保存可调色 HDR 照片" : "已保存可调色照片"))
+        NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
+                            "tone":look.tone,"color":look.color,"intensity":look.intensity,
+                            "live":pair != nil,"hdrPreserved":hdr,"captureLookBakedIntoStill":bakedLook,
+                            "captureMethod":method,"assetToken":SystemPhotos.token(identifier),"assetsWritten":1])
+    }
+
+    private func captureHDRBracket(with output: AVCapturePhotoOutput, look: CameraStyleSelection,
+                                   status: @escaping (String) -> Void) {
+        let job = NativeBracketAudit { [weak self] frames, failure in
+            Task { @MainActor in
+                guard let self else { return }
+                let editable: Data
+                do {
+                    let captured = try await Task.detached(priority: .userInitiated) {
+                        guard failure == nil, let center = frames.first(where: { $0.bias == 0 }) else {
+                            throw NativeHDRFusion.Failure.incomplete
+                        }
+                        let fusion = try NativeHDRFusion.render(frames)
+                        let fused = try CameraStyleRendering().still(center.data, selection: look, nativeCapture: true,
+                                                                    mainCamera: true, fusion: fusion)
+                        let styled = try StyleBatchConversion.convert(fused, date: nil, preservePhotoGraph: true)
+                        guard styled.hdrPreserved else { throw NativeHDRFusion.Failure.insufficientRange }
+                        NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
+                            "frames": frames.map(\.summary), "result": "fused", "headroom": fusion.headroom,
+                            "shortScale": fusion.shortScale, "longScale": fusion.longScale,
+                            "shortInlierRatio": fusion.shortInlierRatio, "longInlierRatio": fusion.longInlierRatio])
+                        return styled.data
+                    }.value
+                    editable = captured
+                } catch {
+                    self.pendingBracket = nil
+                    NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
+                        "frames": frames.map(\.summary), "result": "single-capture-fallback", "reason": failure ?? error.localizedDescription])
+                    self.captureStyledPhoto(look, source: "bottom", allowsHDRBracket: false, status: status)
+                    return
+                }
+                defer { self.pendingBracket = nil }
+                do {
+                    try await self.saveNativeCapture(editable, hdr: true, bakedLook: true, look: look,
+                                                     source: "bottom", method: "exposure-bracket", status: status)
+                } catch {
+                    status(error.localizedDescription)
+                    NativeLabLog.write(["stage": "native_style_shutter_failed", "error": error.localizedDescription])
+                }
+            }
+        }
+        pendingBracket = job
+        status("正在拍摄 HDR 三档曝光")
+        output.capturePhoto(with: NativeBracketAudit.settings(biases: [-1, 0, 1]), delegate: job)
     }
 
     func auditExposureBracket() {
@@ -1026,18 +1083,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             return
         }
         let biases: [Float] = count == 3 ? [-1, 0, 1] : [-1, 1]
-        let frames = biases.map { AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0) }
-        let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
-            processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg], bracketedSettings: frames)
-        settings.flashMode = .off
-        settings.photoQualityPrioritization = .speed
         let job = NativeBracketAudit { [weak self] readings, failure in
             NativeLabLog.write(capabilities.merging(["stage": "native_bracket_audit", "requestedEV": biases,
-                "frames": readings, "result": failure ?? "completed"], uniquingKeysWith: { _, new in new }))
+                "frames": readings.map(\.summary), "result": failure ?? "completed"], uniquingKeysWith: { _, new in new }))
             Task { @MainActor in self?.pendingBracket = nil }
         }
         pendingBracket = job
-        output.capturePhoto(with: settings, delegate: job)
+        output.capturePhoto(with: NativeBracketAudit.settings(biases: biases), delegate: job)
     }
 
     func snapshot(stage: String) {
@@ -1334,11 +1386,20 @@ private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
 }
 
 private final class NativeBracketAudit: NSObject, AVCapturePhotoCaptureDelegate {
-    private let finish: ([[String: Any]], String?) -> Void
-    private var frames: [[String: Any]] = []
+    private let finish: ([NativeExposureFrame], String?) -> Void
+    private var frames: [NativeExposureFrame] = []
     private var failure: String?
 
-    init(finish: @escaping ([[String: Any]], String?) -> Void) { self.finish = finish }
+    init(finish: @escaping ([NativeExposureFrame], String?) -> Void) { self.finish = finish }
+
+    static func settings(biases: [Float]) -> AVCapturePhotoBracketSettings {
+        let bracket = biases.map { AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0) }
+        let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
+            processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg], bracketedSettings: bracket)
+        settings.flashMode = .off
+        settings.photoQualityPrioritization = .speed
+        return settings
+    }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error { failure = error.localizedDescription; return }
@@ -1346,11 +1407,11 @@ private final class NativeBracketAudit: NSObject, AVCapturePhotoCaptureDelegate 
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
         let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
         let bias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias
-        var frame: [String: Any] = ["hasPhotoData": photo.fileDataRepresentation() != nil]
-        frame["iso"] = iso
-        frame["exposureSeconds"] = duration
-        frame["requestedEV"] = bias
-        frames.append(frame)
+        guard let iso, let duration, let bias, iso > 0, duration > 0, let data = photo.fileDataRepresentation() else {
+            failure = NativeHDRFusion.Failure.incomplete.localizedDescription
+            return
+        }
+        frames.append(NativeExposureFrame(bias: bias, iso: iso, duration: duration, data: data))
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {

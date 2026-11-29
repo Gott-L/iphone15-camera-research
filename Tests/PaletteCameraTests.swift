@@ -184,6 +184,41 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(decoded.extent.size, CGSize(width: 512, height: 512))
     }
 
+    func testHDRBracketRecoversClippedHighlightsAndUsesLongExposureForShadows() throws {
+        let width = 96, height = 64
+        let extent = CGRect(x: 0, y: 0, width: width, height: height)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        func frame(exposure: Float, noisyMiddle: Bool = false) -> CIImage {
+            var samples: [Float] = []
+            for y in 0..<height {
+                for x in 0..<width {
+                    let scene: Float = x < 24 ? 0.08 : x < 72 ? 0.25 + Float(y) * 0.003 : 1.6
+                    let noise: Float = x < 24 && noisyMiddle ? 0.025 : 0
+                    let value = min(1, scene * exposure + noise)
+                    samples.append(contentsOf: [value, value, value, 1])
+                }
+            }
+            return CIImage(bitmapData: samples.withUnsafeBytes { Data($0) }, bytesPerRow: width * 16,
+                           size: extent.size, format: .RGBAf, colorSpace: space)
+        }
+        let result = try NativeHDRFusion.merge(short: frame(exposure: 0.5), middle: frame(exposure: 1, noisyMiddle: true),
+                                              long: frame(exposure: 2), shortScale: 2, longScale: 0.5)
+        let context = CIContext(options: [.workingColorSpace: space])
+        func sample(_ image: CIImage, x: Int) -> Float {
+            var pixels = [Float](repeating: 0, count: 4)
+            pixels.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: 16,
+                               bounds: CGRect(x: x, y: height / 2, width: 1, height: 1), format: .RGBAf, colorSpace: space)
+            }
+            return pixels[0]
+        }
+        XCTAssertGreaterThan(result.headroom, 1.4)
+        XCTAssertGreaterThan(sample(result.hdr, x: 84), 1.4)
+        XCTAssertLessThan(sample(result.sdr, x: 84), 1)
+        XCTAssertLessThan(sample(result.hdr, x: 12), 0.104)
+        XCTAssertGreaterThan(sample(result.hdr, x: 12), 0.075)
+    }
+
     func testLiveSkinHoldsBriefMissAndFadesBeforeReacquisition() throws {
         let extent = CGRect(x: 0, y: 0, width: 32, height: 32)
         let region = CIImage(color: .white).cropped(to: extent)

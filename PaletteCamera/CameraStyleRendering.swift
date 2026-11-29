@@ -87,7 +87,8 @@ final class CameraStyleRendering {
     private let displaySpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let wideDisplaySpace = CGColorSpace(name: CGColorSpace.displayP3)!
     private let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
-    private lazy var context = CIContext(options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
+    private lazy var context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
+                                                   .cacheIntermediates: false])
     private var proxy: PaletteSoftwareRenderer?
     private var cachedSelection: CameraStyleSelection?
     private var cachedCube: Data?
@@ -178,7 +179,7 @@ final class CameraStyleRendering {
 
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
-               liveSkin: LiveSkinProtection? = nil) throws -> Data {
+               liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -214,38 +215,68 @@ final class CameraStyleRendering {
             let styledImage = try styled(cleaned, with: selection, preserveHighlights: preserveHighlights)
             return Self.protectSkin(styledImage, baseline: cleaned, mask: skin, strength: liveSkin?.strength ?? 1)
         }
-        let output = try adjusted(image, preserveHighlights: false).settingProperties(metadata)
+        let output = try adjusted(fusion?.sdr ?? image, preserveHighlights: false).settingProperties(metadata)
         let destinationSpace = image.colorSpace?.isWideGamutRGB == true ? wideDisplaySpace : displaySpace
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         var options: [CIImageRepresentationOption: Any] = [quality: 0.98]
         var originalHeadroom: Float = 1
         var hdrMethod = "sdr"
         var originalGain: CIImage?
-        if #available(iOS 18, *), nativeCapture,
-           let expanded = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
-           expanded.contentHeadroom > 1.01 {
-            originalHeadroom = expanded.contentHeadroom
-            originalGain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true])
-            if selection.isNeutral, let gain = originalGain {
-                options[.hdrGainMapImage] = gain
-                hdrMethod = "capture-gain-map"
-            } else {
-                options[.hdrImage] = try adjusted(expanded, preserveHighlights: true)
-                hdrMethod = "recomputed-gain-map"
+        var encoded: Data?
+        if #available(iOS 18, *), nativeCapture {
+            let expanded = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true])
+            originalHeadroom = expanded?.contentHeadroom ?? 1
+            if originalHeadroom > 1.01 {
+                originalGain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true])
+                if selection.isNeutral, fusion == nil, let originalGain {
+                    options[.hdrGainMapImage] = originalGain
+                    hdrMethod = "capture-gain-map"
+                }
+            }
+            if let source = fusion?.hdr ?? (originalHeadroom > 1.01 && hdrMethod == "sdr" ? expanded : nil) {
+                let targetHeadroom = fusion?.headroom ?? originalHeadroom
+                let gradedHDR = try adjusted(source, preserveHighlights: true)
+                let taggedHDR = gradedHDR.settingContentHeadroom(targetHeadroom)
+                let taggedSDR = output.settingContentHeadroom(1)
+                var pairOptions = options
+                pairOptions[.hdrImage] = taggedHDR
+                let candidate = context.heifRepresentation(of: taggedSDR, format: .RGBA8, colorSpace: destinationSpace, options: pairOptions)
+                let savedHeadroom = candidate.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
+                let savedGain = candidate.flatMap(StyleBatchConversion.hdrGainMap) != nil
+                var diagnostic: [String: Any] = ["stage": "native_hdr_gain_encoding", "cast": selection.cast,
+                    "fusion": fusion != nil, "inputHeadroom": source.contentHeadroom,
+                    "headroomAfterFilters": gradedHDR.contentHeadroom, "headroomAtEncoder": taggedHDR.contentHeadroom,
+                    "encodedHeadroom": savedHeadroom, "encodedGainMap": savedGain, "encoded": candidate != nil]
+                if fusion == nil, !matchLiveMotion, !selection.isNeutral {
+                    let scale = min(1, 512 / max(output.extent.width, output.extent.height))
+                    let transform = CGAffineTransform(scaleX: scale, y: scale)
+                    let smallSDR = taggedSDR.transformed(by: transform)
+                    let legacyHDR = gradedHDR.transformed(by: transform)
+                    let explicitHDR = taggedHDR.transformed(by: transform)
+                    let legacy = context.heifRepresentation(of: output.transformed(by: transform), format: .RGBA8,
+                                          colorSpace: destinationSpace, options: [quality: 0.98, .hdrImage: legacyHDR])
+                    let explicit = context.heifRepresentation(of: smallSDR, format: .RGBA8,
+                                          colorSpace: destinationSpace, options: [quality: 0.98, .hdrImage: explicitHDR])
+                    diagnostic["legacyProbeHeadroom"] = legacy.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
+                    diagnostic["explicitProbeHeadroom"] = explicit.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
+                    diagnostic["legacyProbeGainMap"] = legacy.flatMap(StyleBatchConversion.hdrGainMap) != nil
+                    diagnostic["explicitProbeGainMap"] = explicit.flatMap(StyleBatchConversion.hdrGainMap) != nil
+                }
+                NativeLabLog.write(diagnostic)
+                if savedHeadroom > 1.01, savedGain {
+                    encoded = candidate
+                    hdrMethod = fusion == nil ? "recomputed-gain-map" : "bracket-gain-map"
+                } else if fusion != nil {
+                    throw NativeHDRFusion.Failure.insufficientRange
+                } else if let originalGain {
+                    options[.hdrGainMapImage] = originalGain
+                    hdrMethod = "capture-gain-map-fallback"
+                } else {
+                    throw StyleBatchError.invalidOutput
+                }
             }
         }
-        func encode() -> Data? {
-            context.heifRepresentation(of: output, format: .RGBA8, colorSpace: destinationSpace, options: options)
-        }
-        var encoded = encode()
-        if #available(iOS 18, *), hdrMethod == "recomputed-gain-map", let originalGain,
-           (encoded.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 1) <= 1.01 {
-            options[.hdrImage] = nil
-            options[.hdrGainMapImage] = originalGain
-            hdrMethod = "capture-gain-map-fallback"
-            encoded = encode()
-        }
-        guard let heic = encoded else {
+        guard let heic = encoded ?? context.heifRepresentation(of: output, format: .RGBA8, colorSpace: destinationSpace, options: options) else {
             throw StyleRenderError.renderFailed
         }
         guard let decoded = CGImageSourceCreateWithData(heic as CFData, nil),
