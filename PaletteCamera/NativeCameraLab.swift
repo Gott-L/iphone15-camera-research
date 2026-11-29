@@ -347,6 +347,10 @@ struct NativeCameraLab: View {
                     : CameraStyleSelection())
             }
         case "hardware": log(PaletteNativeBridge.inspectHardware())
+        case "stereoPair":
+            if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
+                StereoPairCapture.shared.capture()
+            }
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
         case "syncStyles": host?.syncStyles()
