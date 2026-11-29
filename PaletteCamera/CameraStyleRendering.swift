@@ -188,7 +188,8 @@ final class CameraStyleRendering {
         metadata[kCGImagePropertyOrientation as String] = 1
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
-        let noiseLevel = nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
+        // The bracket has a shared shadow filter before the SDR/HDR split.
+        let noiseLevel = fusion == nil && nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
             ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
         var skin: CIImage?
         var skinSource = "none"

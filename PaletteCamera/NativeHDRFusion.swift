@@ -73,13 +73,60 @@ enum NativeHDRFusion {
         }
         """)
     private static let shoulderKernel = CIColorKernel(source: """
-        kernel vec4 shoulder(__sample src) {
-            float peak = max(src.r, max(src.g, src.b));
-            float excess = max(0.0, peak - 0.72);
-            float sdrPeak = min(peak, 0.72) + 0.28 * excess / (0.28 + excess);
-            return vec4(src.rgb * (sdrPeak / max(peak, 0.0001)), src.a);
+        float peak(vec3 rgb) { return max(rgb.r, max(rgb.g, rgb.b)); }
+        kernel vec4 shoulder(__sample src, __sample reference) {
+            float fusedPeak = peak(src.rgb);
+            float centerPeak = clamp(peak(reference.rgb), 0.0, 1.0);
+            // Keep the 0 EV footprint in the SDR layer. Carry the full recovered
+            // intensity in HDR, and retain a monotonic shoulder for SDR texture.
+            float lift = max(0.0, fusedPeak - centerPeak);
+            float anchor = smoothstep(0.42, 0.85, fusedPeak);
+            float peakForSDR = fusedPeak - anchor * 0.78 * lift;
+            float excess = max(0.0, peakForSDR - 0.78);
+            float sdrPeak = min(peakForSDR, 0.78) + 0.18 * excess / (0.18 + excess);
+            return vec4(src.rgb * (sdrPeak / max(fusedPeak, 0.0001)), src.a);
         }
         """)
+    private static let shadowKernel = CIKernel(source: """
+        float luma(vec3 rgb) { return dot(rgb, vec3(0.2126, 0.7152, 0.0722)); }
+        float edgeWeight(vec3 delta) {
+            float y = luma(delta);
+            vec3 chroma = abs(delta - vec3(y));
+            float c = max(chroma.r, max(chroma.g, chroma.b));
+            return (1.0 - smoothstep(0.010, 0.039, abs(y))) *
+                   (1.0 - smoothstep(0.018, 0.070, c));
+        }
+        vec4 neighbor(vec3 rgb, vec3 center, float spatialWeight) {
+            float weight = spatialWeight * edgeWeight(rgb - center);
+            return vec4(rgb * weight, weight);
+        }
+        kernel vec4 cleanShadows(sampler src) {
+            vec2 p = destCoord();
+            vec4 center = sample(src, samplerTransform(src, p));
+            float peak = max(center.r, max(center.g, center.b));
+            float strength = 0.88 * (1.0 - smoothstep(0.075, 0.27, peak));
+            if (strength <= 0.0) { return center; }
+            vec4 sum = vec4(center.rgb, 1.0);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, 0.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, 0.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(0.0, 1.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(0.0, -1.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, 1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, 1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, -1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, -1.0))).rgb, center.rgb, 0.40);
+            return vec4(mix(center.rgb, sum.rgb / sum.a, strength), center.a);
+        }
+        """)
+
+    static func renderSDR(_ fused: CIImage, reference: CIImage) -> CIImage? {
+        shoulderKernel?.apply(extent: fused.extent, arguments: [fused, reference])
+    }
+
+    static func cleanShadows(_ image: CIImage) -> CIImage? {
+        shadowKernel?.apply(extent: image.extent, roiCallback: { _, rect in rect.insetBy(dx: -1, dy: -1) },
+                           arguments: [image.clampedToExtent()])
+    }
     private static let inheritedGainKernel = CIColorKernel(source: """
         float peak(vec3 rgb) { return max(rgb.r, max(rgb.g, rgb.b)); }
         kernel vec4 inheritGain(__sample fused, __sample center, __sample expanded) {
@@ -198,8 +245,9 @@ enum NativeHDRFusion {
         let alignedLong = align(long, estimate: longScale)
         guard alignedShort.inliers >= 0.47, alignedLong.inliers >= 0.47 else { throw Failure.motion }
         let inputs: [Any] = [alignedShort.image, middle, alignedLong.image, alignedShort.scale, alignedLong.scale]
-        guard let fused = mergeKernel?.apply(extent: extent, arguments: inputs + [Float(1), Float(1), Float(1)]),
-              let sdr = shoulderKernel?.apply(extent: extent, arguments: [fused]) else { throw Failure.kernel }
+        guard let merged = mergeKernel?.apply(extent: extent, arguments: inputs + [Float(1), Float(1), Float(1)]),
+              let fused = cleanShadows(merged),
+              let sdr = renderSDR(fused, reference: middle) else { throw Failure.kernel }
 
         let reduced: [Any] = [thumbnail(alignedShort.image), mid, thumbnail(alignedLong.image), alignedShort.scale, alignedLong.scale]
         guard let full = mergeKernel?.apply(extent: bounds, arguments: reduced + [Float(1), Float(1), Float(1)]),

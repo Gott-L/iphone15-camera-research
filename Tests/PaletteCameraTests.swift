@@ -299,6 +299,47 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(meter.median, 0.2, accuracy: 0.001)
     }
 
+    func testHDRShadowCleanupAndSDRLampRolloffKeepEdgesAndHighlightDetail() throws {
+        let width = 32, height = 16
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        func image(reference: Bool) -> CIImage {
+            var values: [Float] = []
+            for y in 0..<height {
+                for x in 0..<width {
+                    let noise: Float = (x + y).isMultiple(of: 2) ? 0.005 : -0.005
+                    let gray: Float
+                    switch x {
+                    case 0..<8: gray = 0.035 + noise
+                    case 8..<16: gray = 0.105
+                    case 16..<24: gray = reference ? 0.78 : 2.1
+                    default: gray = reference ? 0.93 : 2.7
+                    }
+                    values.append(contentsOf: [gray, gray, gray, 1])
+                }
+            }
+            return CIImage(bitmapData: values.withUnsafeBytes { Data($0) }, bytesPerRow: width * 16,
+                           size: CGSize(width: width, height: height), format: .RGBAf, colorSpace: space)
+        }
+        let original = image(reference: false)
+        let cleaned = try XCTUnwrap(NativeHDRFusion.cleanShadows(original))
+        let sdr = try XCTUnwrap(NativeHDRFusion.renderSDR(cleaned, reference: image(reference: true)))
+        let context = CIContext(options: [.workingColorSpace: space])
+        func sample(_ image: CIImage, x: Int) -> Float {
+            var pixels = [Float](repeating: 0, count: 4)
+            pixels.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: 16,
+                               bounds: CGRect(x: x, y: 7, width: 1, height: 1), format: .RGBAf, colorSpace: space)
+            }
+            return pixels[0]
+        }
+        XCTAssertLessThan(abs(sample(cleaned, x: 3) - sample(cleaned, x: 4)), 0.004)
+        XCTAssertGreaterThan(sample(cleaned, x: 8) - sample(cleaned, x: 7), 0.06)
+        XCTAssertEqual(sample(cleaned, x: 20), 2.1, accuracy: 0.002)
+        XCTAssertEqual(sample(cleaned, x: 25), 2.7, accuracy: 0.002)
+        XCTAssertLessThan(sample(sdr, x: 25), 0.95)
+        XCTAssertGreaterThan(sample(sdr, x: 25) - sample(sdr, x: 20), 0.01)
+    }
+
     func testHDRHeadroomAcrossFiltersAndAppleGainEncoding() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "apple_gainmap_v2", withExtension: "jpg", subdirectory: "Fixtures"))
         let source = try Data(contentsOf: fixture)
