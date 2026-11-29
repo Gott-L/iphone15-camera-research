@@ -320,6 +320,8 @@ struct NativeCameraLab: View {
         case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
         case "batchStylesStop":SystemPhotosStyleBatch.shared.stop()
         case "batchStylesStatus":log(SystemPhotosStyleBatch.shared.report)
+        case "batchSampleAudio":
+            if let key = command["assetKey"] { SystemPhotosStyleBatch.shared.auditAudio(copyKey: key) }
         case "batchStylesPlacePilot": SystemPhotosStyleBatch.shared.organize(limit: 3)
         case "batchStylesPlaceAll": SystemPhotosStyleBatch.shared.organize()
         case "batchLivePilot14":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:14)
@@ -337,6 +339,7 @@ struct NativeCameraLab: View {
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
         case "nativeStylePhoto": takeNativeStylePhoto()
+        case "nativeBracketAudit": host?.auditExposureBracket()
         case "hardware": log(PaletteNativeBridge.inspectHardware())
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
@@ -735,9 +738,10 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private var pendingPhoto: NativeStylePhoto?
+    private var pendingBracket: NativeBracketAudit?
 
     func selectLivePhoto(_ enabled: Bool) -> Bool {
-        guard pendingPhoto == nil else { return requestedLivePhoto == true }
+        guard pendingPhoto == nil, pendingBracket == nil else { return requestedLivePhoto == true }
         guard enabled else {
             requestedLivePhoto = false
             captureStatus?("实况照片已关闭")
@@ -839,7 +843,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, status: @escaping (String) -> Void) {
-        guard pendingPhoto == nil else { return }
+        guard pendingPhoto == nil, pendingBracket == nil else { return }
         guard let native, let preview = PaletteStyleDiagnostics.preview(for: native),
               let session = preview.session, session.isRunning,
               let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
@@ -1001,6 +1005,38 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
         pendingPhoto = job
         status("正在拍摄")
+        output.capturePhoto(with: settings, delegate: job)
+    }
+
+    func auditExposureBracket() {
+        guard pendingPhoto == nil, pendingBracket == nil,
+              let native, let session = PaletteStyleDiagnostics.preview(for: native)?.session, session.isRunning,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              output.connection(with: .video)?.isActive == true else {
+            NativeLabLog.write(["stage": "native_bracket_audit", "result": "photo output unavailable"])
+            return
+        }
+        let limit = output.maxBracketedCapturePhotoCount
+        let count = min(limit, 3)
+        let capabilities: [String: Any] = ["maxBracketCount": limit,
+            "availableRawFormats": output.availableRawPhotoPixelFormatTypes.count,
+            "liveEnabled": output.isLivePhotoCaptureEnabled]
+        guard count >= 2, output.availablePhotoCodecTypes.contains(.jpeg) else {
+            NativeLabLog.write(capabilities.merging(["stage": "native_bracket_audit", "result": "bracket unavailable"], uniquingKeysWith: { _, new in new }))
+            return
+        }
+        let biases: [Float] = count == 3 ? [-1, 0, 1] : [-1, 1]
+        let frames = biases.map { AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0) }
+        let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
+            processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg], bracketedSettings: frames)
+        settings.flashMode = .off
+        settings.photoQualityPrioritization = .speed
+        let job = NativeBracketAudit { [weak self] readings, failure in
+            NativeLabLog.write(capabilities.merging(["stage": "native_bracket_audit", "requestedEV": biases,
+                "frames": readings, "result": failure ?? "completed"], uniquingKeysWith: { _, new in new }))
+            Task { @MainActor in self?.pendingBracket = nil }
+        }
+        pendingBracket = job
         output.capturePhoto(with: settings, delegate: job)
     }
 
@@ -1294,5 +1330,30 @@ private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         finish(photoData, skin, movie, error ?? processingError)
+    }
+}
+
+private final class NativeBracketAudit: NSObject, AVCapturePhotoCaptureDelegate {
+    private let finish: ([[String: Any]], String?) -> Void
+    private var frames: [[String: Any]] = []
+    private var failure: String?
+
+    init(finish: @escaping ([[String: Any]], String?) -> Void) { self.finish = finish }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error { failure = error.localizedDescription; return }
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
+        let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
+        let bias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias
+        var frame: [String: Any] = ["hasPhotoData": photo.fileDataRepresentation() != nil]
+        frame["iso"] = iso
+        frame["exposureSeconds"] = duration
+        frame["requestedEV"] = bias
+        frames.append(frame)
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        finish(frames, error?.localizedDescription ?? failure)
     }
 }

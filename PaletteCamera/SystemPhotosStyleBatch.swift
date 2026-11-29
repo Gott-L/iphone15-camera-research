@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Photos
 import PhotosUI
@@ -74,6 +75,42 @@ final class SystemPhotosStyleBatch:ObservableObject {
         work=Task {await run(limit:limit,pilotSchema:livePilotSchema)}
     }
     func stop() {work?.cancel();if running {status="当前步骤结束后停止，进度保留。"}}
+
+    func auditAudio(copyKey: String) {
+        let stage = "system_style_batch_audio_audit"
+        guard !running, copyKey.count == 64, copyKey.allSatisfy({ $0.isHexDigit }),
+              let receipt = ledger.receipts[copyKey], receipt.status == "converted",
+              let identifier = receipt.outputIdentifier,
+              let source = PHAsset.fetchAssets(withLocalIdentifiers: [receipt.sourceIdentifier], options: fetchOptions()).firstObject,
+              let copy = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions()).firstObject,
+              source.mediaSubtypes.contains(.photoLive), copy.mediaSubtypes.contains(.photoLive) else {
+            NativeLabLog.write(["stage": stage, "result": "matching Live Photo receipt unavailable"])
+            return
+        }
+        Task {
+            let root = URL.temporaryDirectory.appending(path: "PaletteAudioCheck-\(UUID())", directoryHint: .isDirectory)
+            defer { try? FileManager.default.removeItem(at: root) }
+            do {
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let originals = PHAssetResource.assetResources(for: source)
+                let originalType: PHAssetResourceType = originals.contains { $0.type == .fullSizePhoto } ? .fullSizePairedVideo : .pairedVideo
+                guard let originalResource = originals.first(where: { $0.type == originalType }),
+                      let copyResource = PHAssetResource.assetResources(for: copy).first(where: { $0.type == .pairedVideo }) else {
+                    throw StyleBatchError.missingPhoto
+                }
+                let original = root.appending(path: "original.mov")
+                let converted = root.appending(path: "copy.mov")
+                try await SystemPhotos.writeResource(originalResource, to: original)
+                try await SystemPhotos.writeResource(copyResource, to: converted)
+                let originalTracks = try await AVURLAsset(url: original).loadTracks(withMediaType: .audio).count
+                let outputTracks = try await AVURLAsset(url: converted).loadTracks(withMediaType: .audio).count
+                let mediaMatches = try LivePhotoVideo.preservesOriginalMedia(
+                    Data(contentsOf: original, options: .mappedIfSafe), in: Data(contentsOf: converted, options: .mappedIfSafe))
+                NativeLabLog.write(["stage": stage, "copyKey": copyKey, "originalAudioTracks": originalTracks,
+                    "copiedAudioTracks": outputTracks, "pictureAndAudioSamplesUnchanged": mediaMatches])
+            } catch { NativeLabLog.write(["stage": stage, "error": error.localizedDescription]) }
+        }
+    }
     func organize(limit: Int? = nil) {
         guard !running, loadError == nil else { return }
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
@@ -389,7 +426,9 @@ final class SystemPhotosStyleBatch:ObservableObject {
         processed=ledger.cursor;total=ledger.queue.count
         converted=Set(ledger.receipts.values.filter{$0.status=="converted"}.compactMap(\.outputIdentifier)).count
         already=ledger.receipts.values.filter{$0.status=="already"}.count
-        pending=ledger.receipts.values.filter{$0.status=="pending"}.count
+        let completeSources = Set(ledger.receipts.values.filter { $0.status == "converted" || $0.status == "already" }.map(\.sourceIdentifier))
+        let pendingSources = Set(ledger.receipts.values.filter { $0.status == "pending" }.map(\.sourceIdentifier))
+        pending = pendingSources.intersection(ledger.queue).subtracting(completeSources).count
         archivedOriginals = Set(ledger.albumPlacements?.values.map(\.sourceIdentifier) ?? []).count
     }
 }

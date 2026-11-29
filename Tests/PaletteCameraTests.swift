@@ -167,6 +167,23 @@ final class PaletteCameraTests: XCTestCase {
         }
     }
 
+    func testNativeStillKeepsWideGamutEncoding() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: 512, height: 512, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        canvas.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [1, 0.16, 0.1, 1])))
+        canvas.fill(CGRect(x: 0, y: 0, width: 512, height: 512))
+        let source = NSMutableData()
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithData(source, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, try XCTUnwrap(canvas.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let result = try CameraStyleRendering().still(source as Data, selection: .init(tone: 0.05))
+        let decoded = try XCTUnwrap(CIImage(data: result))
+        XCTAssertEqual(decoded.colorSpace?.isWideGamutRGB, true)
+        XCTAssertEqual(decoded.extent.size, CGSize(width: 512, height: 512))
+    }
+
     func testLiveSkinHoldsBriefMissAndFadesBeforeReacquisition() throws {
         let extent = CGRect(x: 0, y: 0, width: 32, height: 32)
         let region = CIImage(color: .white).cropped(to: extent)

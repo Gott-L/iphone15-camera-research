@@ -85,6 +85,7 @@ final class LiveSkinTracker {
 /// Sampling is done only when parameters change. Core Image applies the table on the GPU.
 final class CameraStyleRendering {
     private let displaySpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private let wideDisplaySpace = CGColorSpace(name: CGColorSpace.displayP3)!
     private let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
     private lazy var context = CIContext(options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
     private var proxy: PaletteSoftwareRenderer?
@@ -214,22 +215,37 @@ final class CameraStyleRendering {
             return Self.protectSkin(styledImage, baseline: cleaned, mask: skin, strength: liveSkin?.strength ?? 1)
         }
         let output = try adjusted(image, preserveHighlights: false).settingProperties(metadata)
+        let destinationSpace = image.colorSpace?.isWideGamutRGB == true ? wideDisplaySpace : displaySpace
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         var options: [CIImageRepresentationOption: Any] = [quality: 0.98]
         var originalHeadroom: Float = 1
+        var hdrMethod = "sdr"
+        var originalGain: CIImage?
         if #available(iOS 18, *), nativeCapture,
            let expanded = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
            expanded.contentHeadroom > 1.01 {
             originalHeadroom = expanded.contentHeadroom
-            if let gain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true]) {
-                // The capture's gain still applies at the same pixels after the color-only edit.
+            originalGain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true])
+            if selection.isNeutral, let gain = originalGain {
                 options[.hdrGainMapImage] = gain
+                hdrMethod = "capture-gain-map"
             } else {
                 options[.hdrImage] = try adjusted(expanded, preserveHighlights: true)
+                hdrMethod = "recomputed-gain-map"
             }
         }
-        guard let heic = context.heifRepresentation(of: output, format: .RGBA8, colorSpace: displaySpace,
-                                                     options: options) else {
+        func encode() -> Data? {
+            context.heifRepresentation(of: output, format: .RGBA8, colorSpace: destinationSpace, options: options)
+        }
+        var encoded = encode()
+        if #available(iOS 18, *), hdrMethod == "recomputed-gain-map", let originalGain,
+           (encoded.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 1) <= 1.01 {
+            options[.hdrImage] = nil
+            options[.hdrGainMapImage] = originalGain
+            hdrMethod = "capture-gain-map-fallback"
+            encoded = encode()
+        }
+        guard let heic = encoded else {
             throw StyleRenderError.renderFailed
         }
         guard let decoded = CGImageSourceCreateWithData(heic as CFData, nil),
@@ -251,7 +267,8 @@ final class CameraStyleRendering {
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
                                 "liveSkinStrength":liveSkin?.strength ?? 0,
-                                "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom])
+                                "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom,
+                                "hdrMethod":hdrMethod,"wideColorOutput":destinationSpace == wideDisplaySpace])
         }
         return final
     }
@@ -416,7 +433,25 @@ final class CameraStyleRendering {
         filter.inputImage = image.clampedToExtent()
         filter.noiseLevel = level
         filter.sharpness = 0.22
-        return filter.outputImage?.cropped(to: image.extent) ?? image
+        guard let smoothed = filter.outputImage else { return image }
+
+        let shadowMask = CIFilter.colorMatrix()
+        let weights = CIVector(x: -0.55276, y: -1.85952, z: -0.18772, w: 0)
+        shadowMask.inputImage = image
+        shadowMask.rVector = weights
+        shadowMask.gVector = weights
+        shadowMask.bVector = weights
+        shadowMask.biasVector = CIVector(x: 1.05, y: 1.05, z: 1.05, w: 0)
+        guard let mask = shadowMask.outputImage else { return image }
+        let clamp = CIFilter.colorClamp()
+        clamp.inputImage = mask
+        clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+        clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+        let blend = CIFilter.blendWithMask()
+        blend.inputImage = smoothed
+        blend.backgroundImage = image
+        blend.maskImage = clamp.outputImage
+        return blend.outputImage?.cropped(to: image.extent) ?? image
     }
 
     static func protectSkin(_ styled: CIImage, baseline: CIImage, mask: CIImage?, strength: Double = 1) -> CIImage {
