@@ -293,6 +293,20 @@ static NSDictionary *PaletteInputSummary(id value) {
     return [value isKindOfClass:NSNumber.class] ? [value integerValue] : -1;
 }
 
++ (NSInteger)resolvedCaptureFlashMode:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id mode = PaletteRead(viewfinder, @"_resolvedFlashMode");
+    if (![mode isKindOfClass:NSNumber.class]) return -1;
+    Class cls = NSClassFromString(@"CAMCaptureConversions");
+    SEL convert = NSSelectorFromString(@"captureFlashModeForFlashMode:");
+    NSMethodSignature *signature = [cls methodSignatureForSelector:convert];
+    if (!signature || signature.numberOfArguments != 3 ||
+        strcmp(signature.methodReturnType, @encode(NSInteger)) != 0 ||
+        strcmp([signature getArgumentTypeAtIndex:2], @encode(NSInteger)) != 0) return -1;
+    NSInteger value = ((NSInteger (*)(id,SEL,NSInteger))objc_msgSend)(cls, convert, [mode integerValue]);
+    return (value == AVCaptureFlashModeOn || value == AVCaptureFlashModeOff || value == AVCaptureFlashModeAuto) ? value : -1;
+}
+
 + (NSDictionary *)inspectController:(UIViewController *)controller {
     id viewfinder = PaletteRead(controller, @"viewfinderViewController");
     id capture = PaletteRead(controller, @"captureController");

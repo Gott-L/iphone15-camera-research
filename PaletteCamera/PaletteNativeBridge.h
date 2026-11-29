@@ -37,6 +37,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary<NSString *,id> *)selectedLook:(UIViewController *)controller NS_SWIFT_NAME(selectedLook(in:));
 + (BOOL)stylePickerReadyForController:(UIViewController *)controller NS_SWIFT_NAME(stylePickerReady(for:));
 + (NSInteger)resolvedLivePhotoMode:(UIViewController *)controller NS_SWIFT_NAME(resolvedLivePhotoMode(in:));
++ (NSInteger)resolvedCaptureFlashMode:(UIViewController *)controller NS_SWIFT_NAME(resolvedCaptureFlashMode(in:));
 + (BOOL)setStillShutterHandler:(nullable BOOL (^)(void))handler
                     controller:(UIViewController *)controller NS_SWIFT_NAME(setStillShutterHandler(_:in:));
 + (NSDictionary<NSString *, id> *)inventory NS_SWIFT_NAME(inventory());

@@ -576,7 +576,7 @@ final class CameraService: NSObject, ObservableObject {
         if dimensions.width > 0, dimensions.height > 0 {
             settings.maxPhotoDimensions = dimensions
         }
-        settings.flashMode = self.supportsFlash(self.photoOutput.supportedFlashModes, self.selectedFlash.mode) ? self.selectedFlash.mode : .off
+        settings.flashMode = Self.supportsFlash(self.photoOutput.supportedFlashModes, self.selectedFlash.mode) ? self.selectedFlash.mode : .off
 
         // Explicitly request an embedded HEVC thumbnail for HEIF output.
         // A JPEG fallback is used only if the active configuration lacks HEVC.
@@ -863,7 +863,7 @@ final class CameraService: NSObject, ObservableObject {
             "enabledSemanticMattes":photoOutput.enabledSemanticSegmentationMatteTypes.map(\.rawValue),
             "liveSupported":photoOutput.isLivePhotoCaptureSupported,"liveEnabled":live,
             "width":dimensions.width,"height":dimensions.height])
-        let available = supportsFlash(photoOutput.supportedFlashModes, .on)
+        let available = Self.supportsFlash(photoOutput.supportedFlashModes, .on)
         publish { $0.resolutionSummary = "最高请求 \(Self.dimensionDescription(dimensions))"; $0.flashAvailable = available }
     }
 
@@ -966,11 +966,11 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    private func supportsFlash(_ values: [NSNumber], _ mode: AVCaptureDevice.FlashMode) -> Bool {
+    static func supportsFlash(_ values: [NSNumber], _ mode: AVCaptureDevice.FlashMode) -> Bool {
         values.contains(NSNumber(value: mode.rawValue))
     }
 
-    private func supportsFlash(_ values: [AVCaptureDevice.FlashMode], _ mode: AVCaptureDevice.FlashMode) -> Bool {
+    static func supportsFlash(_ values: [AVCaptureDevice.FlashMode], _ mode: AVCaptureDevice.FlashMode) -> Bool {
         values.contains(mode)
     }
 

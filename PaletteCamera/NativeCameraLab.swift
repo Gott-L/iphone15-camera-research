@@ -893,6 +893,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             .first(where: { $0.hasMediaType(.video) })
         let physical = device?.activePrimaryConstituent ?? device
         let mainCamera = physical?.deviceType == .builtInWideAngleCamera && physical?.position == .back
+        let resolvedFlash = PaletteStyleDiagnostics.resolvedCaptureFlashMode(in: native)
+        let requestedFlash = AVCaptureDevice.FlashMode(rawValue: resolvedFlash) ?? .off
+        let flash: AVCaptureDevice.FlashMode = CameraService.supportsFlash(output.supportedFlashModes, requestedFlash) ? requestedFlash : .off
+        let flashScene = output.isFlashScene
+        let sceneMonitoringOff = output.photoSettingsForSceneMonitoring?.flashMode == .off
+        let needsFlash = flash == .on || (flash == .auto && (flashScene || sceneMonitoringOff))
         let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
         let wantsLive = requestedLivePhoto ?? (liveMode > 0)
         let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
@@ -910,7 +916,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 connection.isVideoMirrored = previewConnection.isVideoMirrored
             }
         }
-        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !live, device?.isTorchActive != true,
+        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !live, !needsFlash, device?.isTorchActive != true,
            output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
             captureHDRBracket(with: output, look: look, status: status)
             return
@@ -1020,6 +1026,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
         settings.maxPhotoDimensions = output.maxPhotoDimensions
         let maximumQuality = output.maxPhotoQualityPrioritization
+        settings.flashMode = flash
         settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
         settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
         settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
@@ -1033,6 +1040,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             }
         }
         NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
+                            "resolvedFlashMode":resolvedFlash,"requestedFlashMode":settings.flashMode.rawValue,
+                            "flashScene":flashScene,
                             "deviceType":device?.deviceType.rawValue ?? "",
                             "primaryCamera":physical?.deviceType.rawValue ?? "",
                             "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
@@ -1409,6 +1418,10 @@ private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         photoData = photo.fileDataRepresentation()
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        NativeLabLog.write(["stage":"native_flash_result","captureID":photo.resolvedSettings.uniqueID,
+                            "flashFired":photo.resolvedSettings.isFlashEnabled,
+                            "exifFlash":(exif?[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? -1])
         if let matte = photo.semanticSegmentationMatte(for: .skin) { skin = CIImage(cvPixelBuffer: matte.mattingImage) }
         if let error { processingError = error }
     }
