@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Photos
 import UniformTypeIdentifiers
 
 @available(iOS 18.0, *)
@@ -67,5 +68,37 @@ enum SpatialPhotoEncoder {
               groups.contains(where: { ($0[kCGImagePropertyGroupType] as? String) == (kCGImagePropertyGroupTypeStereoPair as String) })
         else { throw Failure.verification }
         return data
+    }
+}
+
+@available(iOS 18, *)
+actor SpatialPhotoLibrary {
+    static let shared = SpatialPhotoLibrary()
+    private var saving = Set<UUID>()
+
+    func saveAndVerify(_ pair: UUID) async throws -> [String: Any] {
+        guard saving.insert(pair).inserted else { throw PhotoStoreError.invalidRecord }
+        defer { saving.remove(pair) }
+        let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: pair.uuidString)
+        let url = folder.appending(path: "spatial.heic")
+        let encoded = try Data(contentsOf: url)
+        let receipt = folder.appending(path: "photos-identifier.txt")
+        let identifier: String
+        if FileManager.default.fileExists(atPath: receipt.path) {
+            identifier = try String(contentsOf: receipt, encoding: .utf8)
+        } else {
+            identifier = try await SystemPhotos.savePhoto(encoded, filename: "Spatial-" + pair.uuidString + ".heic")
+            try identifier.write(to: receipt, atomically: true, encoding: .utf8)
+        }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+            throw PhotoStoreError.photosAccessDenied
+        }
+        let copy = try await SystemPhotos.original(asset)
+        defer { try? FileManager.default.removeItem(at: copy.fileURL.deletingLastPathComponent()) }
+        guard encoded == copy.data, let source = CGImageSourceCreateWithData(copy.data as CFData, nil),
+              CGImageSourceGetCount(source) == 2 else { throw SpatialPhotoEncoder.Failure.verification }
+        return ["stage":"spatial_library_readback", "pair":pair.uuidString, "sameOriginalBytes":true,
+                "imageCount":CGImageSourceGetCount(source), "spatialSubtype":asset.mediaSubtypes.contains(.spatialMedia),
+                "assetToken":SystemPhotos.token(identifier)]
     }
 }

@@ -159,6 +159,16 @@ static float PaletteDecodeSRGB(uint8_t byte) {
             return result;
         }
         step(@"validate_runtime_ABI");
+        Class utilities = [bundle classNamed:@"CMISmartStyleProcessorUtilitiesV1"];
+        NSMutableDictionary *thumbnailMethods = [NSMutableDictionary dictionary];
+        for (NSString *name in @[@"createIdentityTransformCoefficients:",
+                @"_computeLinearThumbnailValidRegion:",
+                @"createLinearThumbnailFromMetadata:postLTMThumbnailPixelBuffer:cameraInfo:applyGDC:cropToPreLTMBounds:toPixelBuffer:",
+                @"createLinearThumbnailFromMetadata:preLTMThumbnailPixelBuffer:postLTMThumbnailPixelBuffer:cameraInfo:applyGDC:cropToPreLTMBounds:toPixelBuffer:"]) {
+            Method method = class_getInstanceMethod(utilities, NSSelectorFromString(name));
+            thumbnailMethods[name] = method ? @(method_getTypeEncoding(method)) : @"missing";
+        }
+        result[@"linearThumbnailMethods"] = thumbnailMethods;
         Class cls = [bundle classNamed:@"CMISmartStyleProcessorV1"];
         if (!cls || ![[NSBundle bundleForClass:cls].bundlePath isEqualToString:bundle.bundlePath]) {
             result[@"reason"] = @"Expected processor class not resolved from system bundle";

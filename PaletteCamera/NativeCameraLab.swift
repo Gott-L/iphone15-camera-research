@@ -367,6 +367,15 @@ struct NativeCameraLab: View {
                     }
                 }
             }
+        case "saveStereoPair":
+            if #available(iOS 18, *), onCameraExit == nil, !showNative,
+               let key = command["assetKey"], let pair = UUID(uuidString: key) {
+                Task {
+                    do { NativeLabLog.write(try await SpatialPhotoLibrary.shared.saveAndVerify(pair)) }
+                    catch { NativeLabLog.write(["stage":"spatial_library_failed","pair":pair.uuidString,
+                                                "reason":String(describing: error)]) }
+                }
+            }
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
         case "syncStyles": host?.syncStyles()
