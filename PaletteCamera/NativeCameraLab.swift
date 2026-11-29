@@ -340,6 +340,12 @@ struct NativeCameraLab: View {
         case "showStylePicker": host?.showStylePicker()
         case "nativeStylePhoto": takeNativeStylePhoto()
         case "nativeBracketAudit": host?.auditExposureBracket()
+        case "nativeBracketTestLook":
+            if let host, let cast = command["cast"], ["Standard", "Colorful"].contains(cast) {
+                host.setBracketTestLook(cast == "Colorful"
+                    ? CameraStyleSelection(cast: cast, tone: -0.3, color: 0.33, intensity: 1)
+                    : CameraStyleSelection())
+            }
         case "hardware": log(PaletteNativeBridge.inspectHardware())
         case "styleState": host?.inspectStyles()
         case "styleFormats": log(PaletteStyleDiagnostics.inventory())
@@ -739,6 +745,14 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     private var pendingPhoto: NativeStylePhoto?
     private var pendingBracket: NativeBracketAudit?
+    private var bracketTestLook: CameraStyleSelection?
+
+    func setBracketTestLook(_ look: CameraStyleSelection) {
+        guard pendingPhoto == nil, pendingBracket == nil else { return }
+        bracketTestLook = look
+        NativeLabLog.write(["stage": "native_bracket_test_look", "cast": look.cast,
+                            "tone": look.tone, "color": look.color])
+    }
 
     func selectLivePhoto(_ enabled: Bool) -> Bool {
         guard pendingPhoto == nil, pendingBracket == nil else { return requestedLivePhoto == true }
@@ -822,6 +836,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private func selectedLook(_ controller: UIViewController) -> CameraStyleSelection? {
+        if let bracketTestLook { return bracketTestLook }
         guard let values = PaletteStyleDiagnostics.selectedLook(in: controller),
               let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
               let color = values["colorBias"] as? Double, let intensity = values["castIntensity"] as? Double else { return nil }
@@ -830,6 +845,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     private func captureSelection(_ controller: UIViewController) -> CameraStyleSelection? {
         guard let selection = selectedLook(controller) else { return nil }
+        if bracketTestLook != nil, !selection.isNeutral, styledViewfinder.presentedSelection != selection { return nil }
         if !selection.isNeutral, let shown = styledViewfinder.presentedSelection, shown != selection { return nil }
         return selection
     }

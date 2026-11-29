@@ -93,28 +93,30 @@ enum NativeHDRFusion {
             float y = luma(delta);
             vec3 chroma = abs(delta - vec3(y));
             float c = max(chroma.r, max(chroma.g, chroma.b));
-            return (1.0 - smoothstep(0.010, 0.039, abs(y))) *
+            return (1.0 - smoothstep(0.013, 0.050, abs(y))) *
                    (1.0 - smoothstep(0.018, 0.070, c));
         }
         vec4 neighbor(vec3 rgb, vec3 center, float spatialWeight) {
             float weight = spatialWeight * edgeWeight(rgb - center);
             return vec4(rgb * weight, weight);
         }
-        kernel vec4 cleanShadows(sampler src) {
+        kernel vec4 cleanShadows(sampler src, float radius) {
             vec2 p = destCoord();
             vec4 center = sample(src, samplerTransform(src, p));
             float peak = max(center.r, max(center.g, center.b));
-            float strength = 0.88 * (1.0 - smoothstep(0.075, 0.27, peak));
+            float shadow = max(luma(center.rgb), 0.55 * peak);
+            float strength = 0.95 * (1.0 - smoothstep(0.09, 0.31, shadow)) *
+                             (1.0 - smoothstep(0.27, 0.48, peak));
             if (strength <= 0.0) { return center; }
             vec4 sum = vec4(center.rgb, 1.0);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, 0.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, 0.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(0.0, 1.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(0.0, -1.0))).rgb, center.rgb, 0.72);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, 1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, 1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(1.0, -1.0))).rgb, center.rgb, 0.40);
-            sum += neighbor(sample(src, samplerTransform(src, p + vec2(-1.0, -1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, 0.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, 0.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(0.0, 1.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(0.0, -1.0))).rgb, center.rgb, 0.72);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, 1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, 1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(1.0, -1.0))).rgb, center.rgb, 0.40);
+            sum += neighbor(sample(src, samplerTransform(src, p + radius * vec2(-1.0, -1.0))).rgb, center.rgb, 0.40);
             return vec4(mix(center.rgb, sum.rgb / sum.a, strength), center.a);
         }
         """)
@@ -124,8 +126,11 @@ enum NativeHDRFusion {
     }
 
     static func cleanShadows(_ image: CIImage) -> CIImage? {
-        shadowKernel?.apply(extent: image.extent, roiCallback: { _, rect in rect.insetBy(dx: -1, dy: -1) },
-                           arguments: [image.clampedToExtent()])
+        guard let local = shadowKernel?.apply(extent: image.extent,
+                                              roiCallback: { _, rect in rect.insetBy(dx: -1, dy: -1) },
+                                              arguments: [image.clampedToExtent(), 1.0]) else { return nil }
+        return shadowKernel?.apply(extent: image.extent, roiCallback: { _, rect in rect.insetBy(dx: -2, dy: -2) },
+                                   arguments: [local.clampedToExtent(), 2.0])
     }
     private static let inheritedGainKernel = CIColorKernel(source: """
         float peak(vec3 rgb) { return max(rgb.r, max(rgb.g, rgb.b)); }
