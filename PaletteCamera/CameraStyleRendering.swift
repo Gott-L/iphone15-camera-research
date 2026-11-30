@@ -177,6 +177,15 @@ final class CameraStyleRendering {
         return picture
     }
 
+    private static func cameraDepth(in source: CGImageSource, index: Int) throws -> AVDepthData? {
+        for type in [kCGImageAuxiliaryDataTypeDisparity, kCGImageAuxiliaryDataTypeDepth] {
+            if let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, index, type) as? [AnyHashable: Any] {
+                return try AVDepthData(fromDictionaryRepresentation: info)
+            }
+        }
+        return nil
+    }
+
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
                liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil) throws -> Data {
@@ -184,7 +193,18 @@ final class CameraStyleRendering {
             throw StyleRenderError.renderFailed
         }
         var metadata = image.properties
-        let orientation = (metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.int32Value ?? 1
+        var orientation = CGImagePropertyOrientation.up
+        var portraitDepth: AVDepthData?
+        if nativeCapture, let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let index = CGImageSourceGetPrimaryImageIndex(source)
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+            if let number = properties?[kCGImagePropertyOrientation] as? NSNumber {
+                orientation = CGImagePropertyOrientation(rawValue: number.uint32Value) ?? .up
+            }
+            if fusion == nil, let depth = try Self.cameraDepth(in: source, index: index) {
+                portraitDepth = depth.applyingExifOrientation(orientation)
+            }
+        }
         metadata[kCGImagePropertyOrientation as String] = 1
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
@@ -204,7 +224,7 @@ final class CameraStyleRendering {
             skinSource = "live-key-frame"
         } else if nativeCapture, !matchLiveMotion, selection.protectsSkin {
             if let skinMatte {
-                skin = skinMatte.oriented(forExifOrientation: orientation)
+                skin = skinMatte.oriented(orientation)
                 skinSource = "camera"
             } else if let estimated = PortraitSkinMask.estimate(in: data) {
                 skin = CIImage(cgImage: estimated)
@@ -220,6 +240,7 @@ final class CameraStyleRendering {
         let destinationSpace = image.colorSpace?.isWideGamutRGB == true ? wideDisplaySpace : displaySpace
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         var options: [CIImageRepresentationOption: Any] = [quality: 0.98]
+        if let portraitDepth { options[.avDepthData] = portraitDepth }
         var originalHeadroom: Float = 1
         var hdrMethod = "sdr"
         var originalGain: CIImage?
@@ -301,6 +322,13 @@ final class CameraStyleRendering {
                           result: written, selection: selection)
         }
         let final = nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
+        if let portraitDepth {
+            guard let finalSource = CGImageSourceCreateWithData(final as CFData, nil),
+                  let saved = try Self.cameraDepth(in: finalSource, index: CGImageSourceGetPrimaryImageIndex(finalSource)),
+                  CVPixelBufferGetWidth(saved.depthDataMap) == CVPixelBufferGetWidth(portraitDepth.depthDataMap),
+                  CVPixelBufferGetHeight(saved.depthDataMap) == CVPixelBufferGetHeight(portraitDepth.depthDataMap)
+            else { throw StyleBatchError.invalidOutput }
+        }
         if nativeCapture {
             var outputHeadroom: Float = 1
             if #available(iOS 18, *) {
@@ -308,6 +336,7 @@ final class CameraStyleRendering {
             }
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
+                                "retainedCaptureDepth":portraitDepth != nil,
                                 "liveSkinStrength":liveSkin?.strength ?? 0,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom,
                                 "hdrMethod":hdrMethod,"wideColorOutput":destinationSpace == wideDisplaySpace])

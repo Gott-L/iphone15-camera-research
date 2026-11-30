@@ -1064,6 +1064,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         settings.flashMode = flash
         settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
         settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
+        settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
         settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
         if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
             settings.enabledSemanticSegmentationMatteTypes = [.skin]

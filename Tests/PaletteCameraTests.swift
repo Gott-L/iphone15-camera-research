@@ -72,6 +72,60 @@ final class PaletteCameraTests: XCTestCase {
                        try StyleBatchConversion.pixelSignature(rendered))
     }
 
+    func testPortraitDisparityRotatesWithEditableStill() throws {
+        let context = CIContext()
+        let space = CGColorSpaceCreateDeviceRGB()
+        let bounds = CGRect(x: 0, y: 0, width: 320, height: 192)
+        let background = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: bounds)
+        let values: [Float] = (0..<(160 * 96)).map { index in
+            let left = index % 160 < 80, top = index / 160 < 48
+            return (left ? 0.2 : 0.6) + (top ? 0 : 0.15)
+        }
+        let disparity = values.withUnsafeBytes {
+            CIImage(bitmapData: Data($0), bytesPerRow: 160 * MemoryLayout<Float>.size,
+                    size: CGSize(width: 160, height: 96), format: .Rf, colorSpace: nil)
+        }
+        let seed = try XCTUnwrap(context.heifRepresentation(of: background, format: .RGBA8,
+            colorSpace: space, options: [.disparityImage: disparity]))
+        func info(_ data: Data) throws -> CFDictionary {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+            return try XCTUnwrap(CGImageSourceCopyAuxiliaryDataInfoAtIndex(source,
+                CGImageSourceGetPrimaryImageIndex(source), kCGImageAuxiliaryDataTypeDisparity))
+        }
+        let original = NSMutableData()
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithData(original, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, try XCTUnwrap(context.createCGImage(background, from: bounds)),
+                                   [kCGImagePropertyOrientation: 6] as CFDictionary)
+        CGImageDestinationAddAuxiliaryDataInfo(writer, kCGImageAuxiliaryDataTypeDisparity, try info(seed))
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+
+        func depth(_ data: Data) throws -> AVDepthData {
+            let dictionary = try info(data) as NSDictionary
+            return try AVDepthData(fromDictionaryRepresentation: XCTUnwrap(dictionary as? [AnyHashable: Any]))
+        }
+        func probes(_ depth: AVDepthData) throws -> [Float] {
+            let buffer = depth.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32).depthDataMap
+            let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+            XCTAssertEqual(width, 96)
+            XCTAssertEqual(height, 160)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, .readOnly), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: Float.self)
+            let stride = CVPixelBufferGetBytesPerRow(buffer) / MemoryLayout<Float>.size
+            return [height / 4, 3 * height / 4].flatMap { y in
+                [width / 4, 3 * width / 4].map { x in base[y * stride + x] }
+            }
+        }
+        let expected = try probes(depth(original as Data).applyingExifOrientation(.right))
+        XCTAssertGreaterThan(try XCTUnwrap(expected.max()) - XCTUnwrap(expected.min()), 0.1)
+        let rendered = try CameraStyleRendering().still(original as Data, selection: .init(tone: 0.35), nativeCapture: true)
+        let editable = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
+        XCTAssertEqual(StylePorter.eligibility(of: editable.data, allowSDR: true), .addTexture)
+        for (before, after) in zip(expected, try probes(depth(editable.data))) {
+            XCTAssertEqual(after, before, accuracy: 0.03)
+        }
+    }
+
     func testSkinProtectionIsLimitedToTheMatte() throws {
         let extent = CGRect(x: 0, y: 0, width: 8, height: 4)
         let styled = CIImage(color: CIColor(red: 0.7, green: 0.2, blue: 0.1)).cropped(to: extent)
