@@ -81,12 +81,18 @@ final class PaletteCameraTests: XCTestCase {
             let left = index % 160 < 80, top = index / 160 < 48
             return (left ? 0.2 : 0.6) + (top ? 0 : 0.15)
         }
-        let disparity = values.withUnsafeBytes {
-            CIImage(bitmapData: Data($0), bytesPerRow: 160 * MemoryLayout<Float>.size,
-                    size: CGSize(width: 160, height: 96), format: .Rf, colorSpace: nil)
-        }
-        let seed = try XCTUnwrap(context.heifRepresentation(of: background, format: .RGBA8,
-            colorSpace: space, options: [.disparityImage: disparity]))
+        let xmp = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description rdf:about="" xmlns:d="http://ns.apple.com/depthData/1.0/"
+        d:DepthDataVersion="65541" d:Quality="high" d:Accuracy="relative" d:Filtered="True"/>
+        </rdf:RDF></x:xmpmeta>
+        """
+        let description: [CFString: Any] = [kCGImagePropertyWidth: 160, kCGImagePropertyHeight: 96,
+            kCGImagePropertyBytesPerRow: 160 * MemoryLayout<Float>.size,
+            kCGImagePropertyPixelFormat: kCVPixelFormatType_DisparityFloat32]
+        let map: [CFString: Any] = [kCGImageAuxiliaryDataInfoData: values.withUnsafeBytes { Data($0) },
+            kCGImageAuxiliaryDataInfoDataDescription: description,
+            kCGImageAuxiliaryDataInfoMetadata: try XCTUnwrap(CGImageMetadataCreateFromXMPData(Data(xmp.utf8) as CFData))]
         func info(_ data: Data) throws -> CFDictionary {
             let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
             return try XCTUnwrap(CGImageSourceCopyAuxiliaryDataInfoAtIndex(source,
@@ -96,7 +102,7 @@ final class PaletteCameraTests: XCTestCase {
         let writer = try XCTUnwrap(CGImageDestinationCreateWithData(original, UTType.jpeg.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(writer, try XCTUnwrap(context.createCGImage(background, from: bounds)),
                                    [kCGImagePropertyOrientation: 6] as CFDictionary)
-        CGImageDestinationAddAuxiliaryDataInfo(writer, kCGImageAuxiliaryDataTypeDisparity, try info(seed))
+        CGImageDestinationAddAuxiliaryDataInfo(writer, kCGImageAuxiliaryDataTypeDisparity, map as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(writer))
 
         func depth(_ data: Data) throws -> AVDepthData {
