@@ -269,18 +269,29 @@ struct NativeCameraLab: View {
             .frame(width: 44, height: 44).contentShape(Rectangle())
     }
 
-    private func openPhotos() async {
+    private enum GalleryLink { case identifier, path, uuid }
+
+    private func openPhotos(using link: GalleryLink = .identifier) async {
         let hasThumbnail = nativeThumbnail != nil || nativeLibrary.thumbnail != nil
         if let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
            let first = identifier.split(separator: "/").first, let uuid = UUID(uuidString: String(first)) {
             var route = URLComponents()
-            route.scheme = "photos"
+            route.scheme = "photos-redirect"
             route.host = "asset"
-            route.queryItems = [URLQueryItem(name: "uuid", value: uuid.uuidString)]
-            if let url = route.url, await UIApplication.shared.open(url) {
-                log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos",
-                     "requestedAssetToken":SystemPhotos.token(identifier)])
-                return
+            switch link {
+            case .identifier: route.queryItems = [URLQueryItem(name: "identifier", value: identifier)]
+            case .path: route.path = "/" + uuid.uuidString
+            case .uuid: route.queryItems = [URLQueryItem(name: "uuid", value: uuid.uuidString)]
+            }
+            if let url = route.url {
+                let token = SystemPhotos.token(identifier)
+                log(["stage":"native_gallery_asset_requested","requestedAssetToken":token,"route":String(describing: link)])
+                if await UIApplication.shared.open(url) {
+                    log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos",
+                         "requestedAssetToken":token])
+                    return
+                }
+                log(["stage":"native_gallery_asset_rejected","requestedAssetToken":token,"route":String(describing: link)])
             }
         }
         if let url = URL(string: "photos-redirect://"), await UIApplication.shared.open(url) {
@@ -348,6 +359,8 @@ struct NativeCameraLab: View {
             showNative = true
         case "close": showNative = false
         case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
+        case "testGalleryPath", "testGalleryUUID":
+            if onCameraExit == nil, showNative { Task { await openPhotos(using: action == "testGalleryPath" ? .path : .uuid) } }
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
         case "nativeStylePhoto": takeNativeStylePhoto()
@@ -1077,14 +1090,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private func saveNativeCapture(_ data: Data, pair: URL? = nil, hdr: Bool, bakedLook: Bool,
                                    look: CameraStyleSelection, source: String, method: String,
                                    status: (String) -> Void) async throws {
-        let identifier = try await SystemPhotos.savePhoto(data, filename: "PaletteStyleCapture-\(UUID()).heic", pairedVideo: pair)
+        let filename = "PaletteStyleCapture-\(UUID()).heic"
+        let identifier = try await SystemPhotos.savePhoto(data, filename: filename, pairedVideo: pair)
         if let thumbnail = CaptureModel.makeThumbnail(data) { captureThumbnail?(thumbnail, identifier) }
         status(pair != nil ? (bakedLook ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
                            : (method == "exposure-bracket" ? "已保存可调色 HDR 照片" : "已保存可调色照片"))
         NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
                             "tone":look.tone,"color":look.color,"intensity":look.intensity,
                             "live":pair != nil,"hdrPreserved":hdr,"captureLookBakedIntoStill":bakedLook,
-                            "captureMethod":method,"assetToken":SystemPhotos.token(identifier),"assetsWritten":1])
+                            "captureMethod":method,"assetToken":SystemPhotos.token(identifier),"filename":filename,"assetsWritten":1])
     }
 
     private func captureHDRBracket(with output: AVCapturePhotoOutput, look: CameraStyleSelection,
