@@ -293,6 +293,13 @@ static NSDictionary *PaletteInputSummary(id value) {
     return [value isKindOfClass:NSNumber.class] ? [value integerValue] : -1;
 }
 
++ (BOOL)portraitEffectSelected:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    if ([PaletteRead(viewfinder, @"_shouldUsePhotoModePortraitEffect") isEqual:@YES]) return YES;
+    id preview = PaletteRead(viewfinder, @"_previewViewController");
+    return [PaletteRead(preview, @"_isPortraitEffectActive") isEqual:@YES];
+}
+
 + (NSInteger)resolvedCaptureFlashMode:(UIViewController *)controller {
     id viewfinder = PaletteRead(controller, @"viewfinderViewController");
     id mode = PaletteRead(viewfinder, @"_resolvedFlashMode");

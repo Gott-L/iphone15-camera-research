@@ -93,16 +93,32 @@ final class PaletteCameraTests: XCTestCase {
         let map: [CFString: Any] = [kCGImageAuxiliaryDataInfoData: values.withUnsafeBytes { Data($0) },
             kCGImageAuxiliaryDataInfoDataDescription: description,
             kCGImageAuxiliaryDataInfoMetadata: try XCTUnwrap(CGImageMetadataCreateFromXMPData(Data(xmp.utf8) as CFData))]
-        func info(_ data: Data) throws -> CFDictionary {
+        func info(_ data: Data, type: CFString = kCGImageAuxiliaryDataTypeDisparity) throws -> CFDictionary {
             let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
             return try XCTUnwrap(CGImageSourceCopyAuxiliaryDataInfoAtIndex(source,
-                CGImageSourceGetPrimaryImageIndex(source), kCGImageAuxiliaryDataTypeDisparity))
+                CGImageSourceGetPrimaryImageIndex(source), type))
         }
         let original = NSMutableData()
         let writer = try XCTUnwrap(CGImageDestinationCreateWithData(original, UTType.jpeg.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(writer, try XCTUnwrap(context.createCGImage(background, from: bounds)),
                                    [kCGImagePropertyOrientation: 6] as CFDictionary)
         CGImageDestinationAddAuxiliaryDataInfo(writer, kCGImageAuxiliaryDataTypeDisparity, map as CFDictionary)
+        let matteTypes = [(kCGImageAuxiliaryDataTypePortraitEffectsMatte, "portraitEffectsMatte", "PortraitEffectsMatteVersion", 65537),
+                          (kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, "semanticSegmentationMatte", "SemanticSegmentationMatteVersion", 65536)]
+        for (index, spec) in matteTypes.enumerated() {
+            let (type, namespace, tag, version) = spec
+            let xml = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:m="http://ns.apple.com/\(namespace)/1.0/" m:\(tag)="\(version)"/>
+            </rdf:RDF></x:xmpmeta>
+            """
+            let description: [CFString: Any] = [kCGImagePropertyWidth: 160, kCGImagePropertyHeight: 96,
+                kCGImagePropertyBytesPerRow: 160, kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8]
+            let mask: [CFString: Any] = [kCGImageAuxiliaryDataInfoData: Data(values.map { UInt8((index == 0 ? $0 : 1 - $0) * 255) }),
+                kCGImageAuxiliaryDataInfoDataDescription: description,
+                kCGImageAuxiliaryDataInfoMetadata: try XCTUnwrap(CGImageMetadataCreateFromXMPData(Data(xml.utf8) as CFData))]
+            CGImageDestinationAddAuxiliaryDataInfo(writer, type, mask as CFDictionary)
+        }
         XCTAssertTrue(CGImageDestinationFinalize(writer))
 
         func depth(_ data: Data) throws -> AVDepthData {
@@ -129,6 +145,34 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(StylePorter.eligibility(of: editable.data, allowSDR: true), .addTexture)
         for (before, after) in zip(expected, try probes(depth(editable.data))) {
             XCTAssertEqual(after, before, accuracy: 0.03)
+        }
+        let neutral = try CameraStyleRendering().still(rendered, selection: .init(), nativeCapture: true)
+        XCTAssertEqual(neutral, rendered, "A centered standard portrait must keep its entire capture graph")
+        func maskProbes(_ data: Data, type: CFString, orientation: CGImagePropertyOrientation) throws -> [Int] {
+            let dictionary = try XCTUnwrap((try info(data, type: type) as NSDictionary) as? [AnyHashable: Any])
+            let buffer: CVPixelBuffer
+            if type == kCGImageAuxiliaryDataTypePortraitEffectsMatte {
+                buffer = try AVPortraitEffectsMatte(fromDictionaryRepresentation: dictionary).applyingExifOrientation(orientation).mattingImage
+            } else {
+                buffer = try AVSemanticSegmentationMatte(fromImageSourceAuxiliaryDataType: type, dictionaryRepresentation: dictionary)
+                    .applyingExifOrientation(orientation).mattingImage
+            }
+            let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+            XCTAssertEqual(width, 96)
+            XCTAssertEqual(height, 160)
+            XCTAssertEqual(CVPixelBufferGetPixelFormatType(buffer), kCVPixelFormatType_OneComponent8)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, .readOnly), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            return [height / 4, 3 * height / 4].flatMap { y in
+                [width / 4, 3 * width / 4].map { x in Int(base[y * CVPixelBufferGetBytesPerRow(buffer) + x]) }
+            }
+        }
+        for (type, _, _, _) in matteTypes {
+            let expectedMask = try maskProbes(original as Data, type: type, orientation: .right)
+            XCTAssertGreaterThan(try XCTUnwrap(expectedMask.max()) - XCTUnwrap(expectedMask.min()), 80)
+            let finalMask = try maskProbes(editable.data, type: type, orientation: .up)
+            for (a, b) in zip(expectedMask, finalMask) { XCTAssertLessThanOrEqual(abs(a - b), 4) }
         }
     }
 

@@ -195,7 +195,8 @@ final class CameraStyleRendering {
         var metadata = image.properties
         var orientation = CGImagePropertyOrientation.up
         var portraitDepth: AVDepthData?
-        if nativeCapture, let source = CGImageSourceCreateWithData(data as CFData, nil) {
+        let captureSource = nativeCapture ? CGImageSourceCreateWithData(data as CFData, nil) : nil
+        if let source = captureSource {
             let index = CGImageSourceGetPrimaryImageIndex(source)
             let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
             if let number = properties?[kCGImagePropertyOrientation] as? NSNumber {
@@ -211,6 +212,12 @@ final class CameraStyleRendering {
         // The bracket has a shared shadow filter before the SDR/HDR split.
         let noiseLevel = fusion == nil && nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
             ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
+        if portraitDepth != nil, selection.isNeutral, noiseLevel == 0,
+           StylePorter.eligibility(of: data, allowSDR: true, preservePhotoGraph: true) == .port {
+            // Keep the camera's disparity calibration, simulated aperture, and rendering metadata together.
+            NativeLabLog.write(["stage":"native_portrait_graph_preserved","iso":iso,"liveCover":matchLiveMotion])
+            return data
+        }
         var skin: CIImage?
         var skinSource = "none"
         if matchLiveMotion, let liveSkin, liveSkin.strength > 0, selection.protectsSkin {
@@ -241,6 +248,25 @@ final class CameraStyleRendering {
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         var options: [CIImageRepresentationOption: Any] = [quality: 0.98]
         if let portraitDepth { options[.avDepthData] = portraitDepth }
+        if let captureSource, fusion == nil {
+            let index = CGImageSourceGetPrimaryImageIndex(captureSource)
+            func info(_ type: CFString) -> [AnyHashable: Any]? {
+                CGImageSourceCopyAuxiliaryDataInfoAtIndex(captureSource, index, type) as? [AnyHashable: Any]
+            }
+            if let dictionary = info(kCGImageAuxiliaryDataTypePortraitEffectsMatte) {
+                options[.avPortraitEffectsMatte] = try AVPortraitEffectsMatte(fromDictionaryRepresentation: dictionary)
+                    .applyingExifOrientation(orientation)
+            }
+            let types = [kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
+                         kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte, kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
+                         kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte]
+            let mattes = try types.compactMap { type -> AVSemanticSegmentationMatte? in
+                guard let dictionary = info(type) else { return nil }
+                return try AVSemanticSegmentationMatte(fromImageSourceAuxiliaryDataType: type, dictionaryRepresentation: dictionary)
+                    .applyingExifOrientation(orientation)
+            }
+            if !mattes.isEmpty { options[.avSemanticSegmentationMattes] = mattes }
+        }
         var originalHeadroom: Float = 1
         var hdrMethod = "sdr"
         var originalGain: CIImage?

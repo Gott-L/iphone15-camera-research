@@ -950,7 +950,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 connection.isVideoMirrored = previewConnection.isVideoMirrored
             }
         }
-        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !live, !needsFlash, device?.isTorchActive != true,
+        let portrait = PaletteStyleDiagnostics.portraitEffectSelected(in: native)
+        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
            output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
             captureHDRBracket(with: output, look: look, status: status)
             return
@@ -1066,9 +1067,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
         settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
         settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
-        if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
+        settings.embedsPortraitEffectsMatteInPhoto = settings.isPortraitEffectsMatteDeliveryEnabled
+        if portrait {
+            settings.enabledSemanticSegmentationMatteTypes = output.enabledSemanticSegmentationMatteTypes
+        } else if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
             settings.enabledSemanticSegmentationMatteTypes = [.skin]
         }
+        settings.embedsSemanticSegmentationMattesInPhoto = !settings.enabledSemanticSegmentationMatteTypes.isEmpty
         if let root {
             settings.livePhotoMovieFileURL = root.appending(path: "capture.mov")
             if !look.isNeutral, output.availableLivePhotoVideoCodecTypes.contains(.hevc) {
@@ -1077,7 +1082,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
         NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
                             "resolvedFlashMode":resolvedFlash,"requestedFlashMode":settings.flashMode.rawValue,
-                            "flashScene":flashScene,
+                            "flashScene":flashScene,"portraitEffectSelected":portrait,
+                            "depthRequested":settings.isDepthDataDeliveryEnabled,
+                            "portraitMatteRequested":settings.isPortraitEffectsMatteDeliveryEnabled,
                             "deviceType":device?.deviceType.rawValue ?? "",
                             "primaryCamera":physical?.deviceType.rawValue ?? "",
                             "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
