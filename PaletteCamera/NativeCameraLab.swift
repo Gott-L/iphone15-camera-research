@@ -414,6 +414,14 @@ struct NativeCameraLab: View {
         case "softwareProbe": software.probe(command)
         case "cameraStyleCubeAudit":
             Task.detached(priority: .userInitiated) { NativeLabLog.write(CameraStyleRendering.verifyPixels()) }
+        case "liveSkinReplay":
+            if let value = command["coverSeconds"], let key = Double(value), key.isFinite, key >= 0 {
+                let movie = URL.documentsDirectory.appending(path: "NativeCameraLab/LiveSkinReplay.mov")
+                Task.detached(priority: .userInitiated) {
+                    do { NativeLabLog.write(try await CameraStyleRendering.auditLiveMovie(movie, cover: key)) }
+                    catch { NativeLabLog.write(["stage":"native_live_skin_replay","error":String(describing: error)]) }
+                }
+            }
         case "portraitSkinAudit", "livePortraitAudit":
             Task.detached(priority: .userInitiated) {
                 let live = action == "livePortraitAudit"
@@ -1283,6 +1291,7 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
     private let skinDelivery = DispatchSemaphore(value: 1)
     private let renderer = CameraStyleRendering()
     private let skinTracker = LiveSkinTracker()
+    private let previewSkinDetector = LiveSkinDetector()
     private let overlay = CALayer()
     private weak var session: AVCaptureSession?
     private var style: CameraStyleSelection?
@@ -1441,9 +1450,10 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
             guard let self, self.lock.withLock({ self.skinGeneration == generation }) else { return }
             if self.analyzedGeneration != generation {
                 self.skinTracker.reset()
+                self.previewSkinDetector.reset()
                 self.analyzedGeneration = generation
             }
-            let observation = PortraitSkinMask.observeVideoFrame(image)
+            let observation = self.previewSkinDetector.observe(image)
             let protection = self.skinTracker.update(observation, at: time)
             self.lock.withLock {
                 if self.skinGeneration == generation { self.skinResult = (time, protection) }

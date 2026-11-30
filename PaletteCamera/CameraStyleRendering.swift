@@ -81,9 +81,50 @@ final class LiveSkinTracker {
     }
 }
 
+/// Keep the mask in camera coordinates even when the subject is sideways in those coordinates.
+final class LiveSkinDetector {
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private var preferred: CGImagePropertyOrientation = .up
+    private var misses = 0
+
+    func reset() { preferred = .up; misses = 0 }
+
+    func observe(_ image: CGImage) -> PortraitSkinMask.VideoObservation? {
+        var directions = [preferred]
+        if misses.isMultiple(of: 5) {
+            directions += [CGImagePropertyOrientation.up, .left, .right, .down].filter { $0 != preferred }
+        }
+        for direction in directions {
+            if let observation = analyze(image, facing: direction) {
+                preferred = direction
+                misses = 0
+                return observation
+            }
+        }
+        misses += 1
+        return nil
+    }
+
+    private func analyze(_ image: CGImage, facing direction: CGImagePropertyOrientation) -> PortraitSkinMask.VideoObservation? {
+        if direction == .up { return PortraitSkinMask.observeVideoFrame(image) }
+        let upright = CIImage(cgImage: image).oriented(direction)
+        guard let raster = context.createCGImage(upright, from: upright.extent),
+              let detected = PortraitSkinMask.observeVideoFrame(raster) else { return nil }
+        let inverse: CGImagePropertyOrientation = direction == .left ? .right : (direction == .right ? .left : .down)
+        let mask = CIImage(cgImage: detected.mask)
+        let restored = mask.oriented(inverse)
+        guard let result = context.createCGImage(restored, from: restored.extent, format: .L8,
+                                                  colorSpace: CGColorSpaceCreateDeviceGray()) else { return nil }
+        let unit = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let face = detected.face?.applying(unit.orientationTransform(for: inverse)).standardized
+        return .init(mask: result, face: face)
+    }
+}
+
 /// Reuse the same color transform for the live view and full-resolution stills.
 /// Sampling is done only when parameters change. Core Image applies the table on the GPU.
 final class CameraStyleRendering {
+    private let skinDetector = LiveSkinDetector()
     private let displaySpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let wideDisplaySpace = CGColorSpace(name: CGColorSpace.displayP3)!
     private let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
@@ -158,7 +199,7 @@ final class CameraStyleRendering {
     }
 
     func skinObservation(_ image: CIImage) -> PortraitSkinMask.VideoObservation? {
-        skinAnalysisImage(image).flatMap(PortraitSkinMask.observeVideoFrame)
+        skinAnalysisImage(image).flatMap(skinDetector.observe)
     }
 
     func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection, audit: Bool,
@@ -479,6 +520,32 @@ final class CameraStyleRendering {
         } catch {
             return ["stage":stage,"error":error.localizedDescription]
         }
+    }
+
+    static func auditLiveMovie(_ url: URL, cover: Double) async throws -> [String: Any] {
+        let renderer = CameraStyleRendering()
+        let tracker = LiveSkinTracker()
+        let look = CameraStyleSelection(cast: "Colorful", tone: -0.3, color: 0.33)
+        var times: [Double] = [], strengths: [Double] = [], masks: [CGImage?] = []
+        var detections = 0
+        _ = try await LinearThumbnailEncoder.renderMainVideo(videoURL: url) { input, output, pts, transform in
+            let image = CIImage(cvPixelBuffer: input).transformed(by: transform)
+            let observation = renderer.skinObservation(image)
+            if observation != nil { detections += 1 }
+            let skin = tracker.update(observation, at: pts.seconds)
+            let export = times.count.isMultiple(of: 2)
+            let mask = try renderer.renderMotionFrame(input, into: output, selection: look,
+                displayTransform: transform, liveSkin: skin, exportSkin: export)
+            if export { masks.append(mask) }
+            times.append(pts.seconds)
+            strengths.append(skin?.strength ?? 0)
+        }
+        guard let index = times.indices.min(by: { abs(times[$0] - cover) < abs(times[$1] - cover) }),
+              abs(times[index] - cover) < 0.12 else { throw StyleBatchError.invalidOutput }
+        let track = try PortraitSkinMask.encodeLiveTrack(masks)
+        return ["stage":"native_live_skin_replay", "frames":times.count, "detected":detections,
+                "protected":strengths.filter { $0 > 0 }.count, "keyIndex":index, "keyTime":times[index],
+                "strengths":strengths, "matteSamples":track == nil ? 0 : masks.count]
     }
 
     static func auditLivePortraitSample(_ data: Data) -> [String: Any] {
