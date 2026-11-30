@@ -387,7 +387,11 @@ enum PeopleDetection {
     /// writes it as a skin matte next to a tiny primary, and its item is taken from there.
     /// nil when this system writes it any other way (a grid, or no hvcC).
     static func encodeMatte(_ pixels: [UInt8], width: Int, height: Int) -> Texture.MatteSource? {
-        guard let primary = grayImage([UInt8](repeating: 0, count: 64 * 48), width: 64, height: 48),
+        guard width > 0, height > 0, pixels.count / width == height, pixels.count % width == 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let primary = canvas.makeImage(),
               let skinURI = HEIF.matteURIs["semanticskinmatte"] else { return nil }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
@@ -399,8 +403,15 @@ enum PeopleDetection {
             kCGImagePropertyBytesPerRow: width,
             kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
         ]
+        let xmp = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description rdf:about="" xmlns:m="http://ns.apple.com/semanticSegmentationMatte/1.0/" m:SemanticSegmentationMatteVersion="65536"/>
+        </rdf:RDF></x:xmpmeta>
+        """
+        guard let metadata = CGImageMetadataCreateFromXMPData(Data(xmp.utf8) as CFData) else { return nil }
         CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, [
             kCGImageAuxiliaryDataInfoData: Data(pixels),
+            kCGImageAuxiliaryDataInfoMetadata: metadata,
             kCGImageAuxiliaryDataInfoDataDescription: description
         ] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
