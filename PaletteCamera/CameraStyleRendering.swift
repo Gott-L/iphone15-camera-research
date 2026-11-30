@@ -377,7 +377,7 @@ final class CameraStyleRendering {
     }
 
     func renderMotionFrame(_ input: CVPixelBuffer, into output: CVPixelBuffer, selection: CameraStyleSelection,
-                           displayTransform: CGAffineTransform, liveSkin: LiveSkinProtection?) throws {
+                           displayTransform: CGAffineTransform, liveSkin: LiveSkinProtection?, exportSkin: Bool = false) throws -> CGImage? {
         let source = CIImage(cvPixelBuffer: input)
         let attachments = CVBufferCopyAttachments(input, .shouldPropagate)
         let space = attachments.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
@@ -392,6 +392,14 @@ final class CameraStyleRendering {
         }
         let styled = try grade(source, selection: selection, liveSkin: rawSkin, preserveHighlights: hdr)
         context.render(styled, to: output, bounds: source.extent, colorSpace: space)
+        guard exportSkin, let rawSkin, rawSkin.strength > 0 else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: 256, height: 192)
+        let matte = rawSkin.aligned(to: bounds).applyingFilter("CIExposureAdjust",
+            parameters: [kCIInputEVKey: log2(min(1, rawSkin.strength))])
+        guard let mask = context.createCGImage(matte, from: bounds, format: .L8, colorSpace: CGColorSpaceCreateDeviceGray()) else {
+            throw StyleRenderError.renderFailed
+        }
+        return mask
     }
 
     func auditSavedMotion(source: URL, result: URL, coverTime: CMTime, selection: CameraStyleSelection,

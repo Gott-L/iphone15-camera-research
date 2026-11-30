@@ -12,7 +12,7 @@ public enum LivePhotoVideo {
 
         /// `video-map.smart-style-linear-thumbnail`: the video at 128x96, every frame.
         public static let linearThumbnail = Parts(rawValue: 1 << 0)
-        /// `video-map.sky` / `.person` / `.skin`: empty mattes, every second frame.
+        /// `video-map.sky` / `.person` / `.skin`, every second frame.
         public static let mattes = Parts(rawValue: 1 << 1)
         /// `smartstyle-info` timed metadata and the moov `smartstyle.*` keys.
         public static let styleInfo = Parts(rawValue: 1 << 2)
@@ -46,6 +46,12 @@ public enum LivePhotoVideo {
         "com.apple.quicktime.video-map.skin"
     ]
     static let styleInfoTag = "com.apple.quicktime.smartstyle-info"
+    static let skinTag = "com.apple.quicktime.video-map.skin"
+
+    public struct SkinMatteTrack: Sendable {
+        let samples: [Data]
+        let configurationBox: Data
+    }
     static let textureInfoTag = "com.apple.quicktime.texturestyle-info"
     static let styleKeyPrefix = "com.apple.quicktime.smartstyle."
     static let textureKeyPrefix = "com.apple.quicktime.texturestyle."
@@ -65,6 +71,19 @@ public enum LivePhotoVideo {
     public static func frameCount(of video: Data) throws -> Int {
         let movie = try Movie(video.stylePortBytes)
         return try movie.sampleDeltas(movie.mainVideo()).count
+    }
+
+    public static func hasSkinMatte(in video: Data) throws -> Bool {
+        try Movie(video.stylePortBytes).track(tagged: skinTag) != nil
+    }
+
+    public static func containsSkinMatte(_ expected: SkinMatteTrack, in video: Data) throws -> Bool {
+        let movie = try Movie(video.stylePortBytes)
+        guard let track = movie.track(tagged: skinTag) else { return false }
+        let frames = try movie.sampleDeltas(movie.mainVideo())
+        let paired = stride(from: 0, to: frames.count, by: 2).map { frames[$0..<min(frames.count, $0 + 2)].reduce(0, +) }
+        return try movie.sampleDeltas(track) == paired
+            && movie.samples(track).elementsEqual(expected.samples, by: { $0.elementsEqual($1) })
     }
 
     /// Check the saved auxiliary track against the encoded pre-style frames, including timing.
@@ -143,7 +162,8 @@ public enum LivePhotoVideo {
     public static func add(
         _ wanted: Parts,
         to video: Data,
-        linearThumbnail: LinearThumbnail?
+        linearThumbnail: LinearThumbnail?,
+        skinMatte: SkinMatteTrack? = nil
     ) throws -> (Data, Parts) {
         let target = try Movie(video.stylePortBytes)
         let template = try Movie(LivePhotoVideoTemplate.bytes())
@@ -185,6 +205,14 @@ public enum LivePhotoVideo {
             }
             for tag in matteTags where target.track(tagged: tag) == nil {
                 let track = try template.requiredTrack(tagged: tag)
+                if tag == skinTag, let skinMatte {
+                    guard skinMatte.samples.count == pairDeltas.count else {
+                        throw StylePortError.invalidData("The skin matte does not cover the captured frames.")
+                    }
+                    auxTracks.append(PendingTrack(template: track, samples: skinMatte.samples.map(\.stylePortBytes),
+                        deltas: pairDeltas, hvcC: skinMatte.configurationBox.stylePortBytes, syncSamples: nil))
+                    continue
+                }
                 guard let black = try template.samples(track).first else {
                     throw StylePortError.missingResource("live-photo-video template matte sample")
                 }

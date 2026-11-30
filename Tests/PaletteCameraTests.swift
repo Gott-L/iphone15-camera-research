@@ -11,6 +11,34 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testLiveSkinTrackKeepsMovingMasksAndOriginalMedia() throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
+            withExtension: "mov", subdirectory: "Fixtures"))
+        let original = try Data(contentsOf: fixture)
+        XCTAssertEqual(try LivePhotoVideo.frameCount(of: original), 4)
+        func halfMask(right: Bool) throws -> CGImage {
+            let canvas = try XCTUnwrap(CGContext(data: nil, width: 256, height: 192, bitsPerComponent: 8,
+                bytesPerRow: 256, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            canvas.setFillColor(gray: 0, alpha: 1)
+            canvas.fill(CGRect(x: 0, y: 0, width: 256, height: 192))
+            canvas.setFillColor(gray: 1, alpha: 1)
+            canvas.fill(CGRect(x: right ? 128 : 0, y: 0, width: 128, height: 192))
+            return try XCTUnwrap(canvas.makeImage())
+        }
+        XCTAssertNil(try PortraitSkinMask.encodeLiveTrack([nil, nil]))
+        let skin = try XCTUnwrap(PortraitSkinMask.encodeLiveTrack([halfMask(right: false), halfMask(right: true)]))
+        let (saved, _) = try LivePhotoVideo.add(.mattes, to: original, linearThumbnail: nil, skinMatte: skin)
+        XCTAssertTrue(try LivePhotoVideo.containsSkinMatte(skin, in: saved))
+        XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(original, in: saved))
+        let shorter = try XCTUnwrap(PortraitSkinMask.encodeLiveTrack([halfMask(right: true)]))
+        XCTAssertThrowsError(try LivePhotoVideo.add(.mattes, to: original, linearThumbnail: nil, skinMatte: shorter))
+        XCTAssertEqual(try LivePhotoVideo.add(.mattes, to: saved, linearThumbnail: nil, skinMatte: shorter).0, saved)
+        let attachment = XCTAttachment(data: saved, uniformTypeIdentifier: UTType.quickTimeMovie.identifier)
+        attachment.name = "moving-skin-matte.mov"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     func testLandscapeLivePhotoKeepsAuxiliaryPicturesInStoredOrientation() async throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
             withExtension: "mov", subdirectory: "Fixtures"))

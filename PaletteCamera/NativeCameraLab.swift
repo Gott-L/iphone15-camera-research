@@ -983,6 +983,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let target = root.appending(path: "styled.mov")
                         let motionSource: URL
                         var keySkin: LiveSkinProtection?
+                        var skinMasks: [CGImage?] = []
                         if look.isNeutral {
                             motionSource = movie.url
                         } else {
@@ -992,6 +993,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             var protectedFrames = 0, detectedFrames = 0
                             var lastStrength: Double?
                             var maxStrengthStep = 0.0
+                            var frameIndex = 0
                             let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) {
                                 input, output, pts, transform in
                                 let time = pts.seconds
@@ -1011,8 +1013,11 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                         keySkin = liveSkin
                                     }
                                 }
-                                try renderer.renderMotionFrame(input, into: output, selection: look,
-                                                               displayTransform: transform, liveSkin: liveSkin)
+                                let storeMask = look.protectsSkin && frameIndex.isMultiple(of: 2)
+                                let mask = try renderer.renderMotionFrame(input, into: output, selection: look,
+                                    displayTransform: transform, liveSkin: liveSkin, exportSkin: storeMask)
+                                if storeMask { skinMasks.append(mask) }
+                                frameIndex += 1
                             }
                             NativeLabLog.write(["stage":"native_live_skin_motion","cast":look.cast,
                                                 "faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
@@ -1021,7 +1026,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             try renderedMovie.write(to: motionSource, options: .atomic)
                         }
                         try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
-                            ungradedSource: look.isNeutral ? nil : movie.url)
+                            ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks)
                         let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
                         let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
                         guard try LivePhotoVideo.preservesLivePairTracks(raw, in: finalMovie) else {

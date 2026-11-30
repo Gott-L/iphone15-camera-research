@@ -7,6 +7,41 @@ import UniformTypeIdentifiers
 import Vision
 
 public enum PortraitSkinMask {
+    /// One mask per pair of stored video frames. Missing observations stay black.
+    public static func encodeLiveTrack(_ masks: [CGImage?]) throws -> LivePhotoVideo.SkinMatteTrack? {
+        guard masks.contains(where: { $0 != nil }) else { return nil }
+        let width = 256, height = 192
+        var configuration: Data?
+        var black: Data?
+        var samples: [Data] = []
+        for mask in masks {
+            if mask == nil, let black { samples.append(black); continue }
+            let pixels: [UInt8]
+            if let mask {
+                guard mask.width == width, mask.height == height,
+                      let values = PeopleDetection.pixels(of: mask, width: width, height: height, channels: 1) else {
+                    throw StylePortError.invalidData("Unexpected Live Photo skin matte dimensions.")
+                }
+                pixels = values
+            } else {
+                pixels = [UInt8](repeating: 0, count: width * height)
+            }
+            guard let encoded = PeopleDetection.encodeMatte(pixels, width: width, height: height) else {
+                throw StylePortError.invalidData("Could not encode the Live Photo skin matte.")
+            }
+            let box = Data(encoded.hvcC)
+            if let configuration, configuration != box {
+                throw StylePortError.invalidData("Inconsistent HEVC configuration between Live Photo skin masks.")
+            }
+            configuration = box
+            let sample = Data(encoded.payload)
+            if mask == nil { black = sample }
+            samples.append(sample)
+        }
+        guard let configuration else { return nil }
+        return .init(samples: samples, configurationBox: configuration)
+    }
+
     public struct VideoObservation {
         public let mask: CGImage
         /// The only face, when there is exactly one, with a bottom-left origin.
