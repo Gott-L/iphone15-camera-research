@@ -42,12 +42,30 @@ final class SystemPhotosStyleBatch:ObservableObject {
         guard !running else{return}
         let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
         guard auth == .authorized || auth == .limited else{status="需要系统照片读取权限。";return}
-        let assets=PHAsset.fetchAssets(with:fetchOptions());var photos=0,live=0,hidden=0
-        assets.enumerateObjects {asset,_,_ in
-            if !self.isOutput(asset) {photos+=1;if asset.mediaSubtypes.contains(.photoLive) {live+=1};if asset.isHidden {hidden+=1}}
+        let copies = visibleRecordedCopies()
+        let assets = PHAsset.fetchAssets(with: fetchOptions())
+        var photos = 0, live = 0, hidden = 0, originalReady = 0, copyReady = 0, livePairs = 0, unavailable = 0
+        assets.enumerateObjects { asset, _, _ in
+            guard !self.isOutput(asset) else { return }
+            photos += 1
+            let isLive = asset.mediaSubtypes.contains(.photoLive)
+            if isLive { live += 1 }
+            if asset.isHidden { hidden += 1 }
+            let key = StyleBatchLedger.key(identifier: asset.localIdentifier, modified: asset.modificationDate)
+            guard let record = self.ledger.receipts[key] else { return }
+            if record.status == "already" { originalReady += 1; return }
+            guard record.status == "converted", let id = record.outputIdentifier else { return }
+            guard let copy = copies[id] else { unavailable += 1; return }
+            guard self.hasRequiredMedia(copy, for: asset) else { unavailable += 1; return }
+            if isLive { livePairs += 1 }
+            copyReady += 1
         }
-        status="可访问 \(photos) 张照片，其中 \(live) 张 Live Photo。"+(auth == .limited ? "当前为部分照片授权。" : "")
-        NativeLabLog.write(["stage":"system_style_batch_inventory","photoCount":photos,"liveCount":live,"hiddenCount":hidden,"authorization":auth.rawValue])
+        let remaining = photos - originalReady - copyReady
+        status = "可访问 \(photos) 张照片，其中 \(live) 张 Live Photo。已核对 \(copyReady) 个兼容副本，\(originalReady) 张原片已有风格。"
+        NativeLabLog.write(["stage":"system_style_batch_inventory","photoCount":photos,"liveCount":live,
+                            "hiddenCount":hidden,"authorization":auth.rawValue,"currentOriginalsAlreadyStyled":originalReady,
+                            "currentVisibleCopies":copyReady,"currentVisibleLivePairs":livePairs,
+                            "unavailableRecordedCopies":unavailable,"currentUnconfirmed":remaining])
     }
     func start(limit:Int?=nil,livePilotSchema:Int64?=nil) {
         guard !running else{return}
@@ -251,24 +269,33 @@ final class SystemPhotosStyleBatch:ObservableObject {
         defer {running=false;work=nil;UIApplication.shared.isIdleTimerDisabled=false;endBackground();NativeLabLog.write(report)}
         do {
             let album=try await ensureAlbum();let known=existingOutputs(in:album)
+            let visibleCopies = visibleRecordedCopies()
+            let canVerifyMissing = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
             var made=0
             while ledger.cursor<ledger.queue.count {
                 try Task.checkCancellation()
+                if ledger.cursor.isMultiple(of: 32) { await Task.yield() }
                 let identifier=ledger.queue[ledger.cursor]
-                guard let asset=PHAsset.fetchAssets(withLocalIdentifiers:[identifier],options:nil).firstObject else{
+                guard let asset=PHAsset.fetchAssets(withLocalIdentifiers:[identifier],options:fetchOptions()).firstObject else{
                     try advance();continue
                 }
                 let base=StyleBatchLedger.key(identifier:identifier,modified:asset.modificationDate)
                 let key=pilotSchema.map{SystemPhotos.hash(Data((base+"-pilot-\($0)").utf8))} ?? base
-                if pilotSchema == nil,let receipt=ledger.receipts[key],["converted","already"].contains(receipt.status) {
-                    try advance();continue
+                if pilotSchema == nil, let receipt = ledger.receipts[key] {
+                    let copy = receipt.outputIdentifier.flatMap { visibleCopies[$0] }
+                    let usable = copy.map { hasRequiredMedia($0, for: asset) } ?? !canVerifyMissing
+                    if receipt.status == "already" || (receipt.status == "converted" && usable) {
+                        try advance(); continue
+                    }
                 }
                 let live=asset.mediaSubtypes.contains(.photoLive)
                 let schema=pilotSchema ?? ledger.verifiedLiveSchema
                 if live,schema == nil {
                     try record(asset,key:key,status:"pending",output:nil,detail:"Live Photo等待完整配对与系统编辑验证",bytes:0);continue
                 }
-                if let recovered=known[key] {
+                if let recovered = known[key],
+                   let candidate = PHAsset.fetchAssets(withLocalIdentifiers: [recovered], options: fetchOptions()).firstObject,
+                   hasRequiredMedia(candidate, for: asset) {
                     if let schema=pilotSchema {
                         let checked=try await convert(asset,live:true,schema:schema)
                         defer {try? FileManager.default.removeItem(at:checked.root)}
@@ -389,9 +416,23 @@ final class SystemPhotosStyleBatch:ObservableObject {
         guard let id,let album=PHAssetCollection.fetchAssetCollections(withLocalIdentifiers:[id],options:nil).firstObject else{throw PhotoStoreError.photosSaveFailed}
         ledger.albumIdentifier=id;try ledger.save(to:stateURL);return album
     }
+    private func hasRequiredMedia(_ copy: PHAsset, for source: PHAsset) -> Bool {
+        guard source.mediaSubtypes.contains(.photoLive) else { return copy.mediaType == .image }
+        return copy.mediaSubtypes.contains(.photoLive) &&
+            PHAssetResource.assetResources(for: copy).contains { $0.type == .pairedVideo }
+    }
+    private func visibleRecordedCopies() -> [String: PHAsset] {
+        let ids = Set(ledger.receipts.values.compactMap(\.outputIdentifier))
+        guard !ids.isEmpty else { return [:] }
+        var found: [String: PHAsset] = [:]
+        PHAsset.fetchAssets(withLocalIdentifiers: Array(ids), options: fetchOptions()).enumerateObjects { asset, _, _ in
+            found[asset.localIdentifier] = asset
+        }
+        return found
+    }
     private func existingOutputs(in album:PHAssetCollection)->[String:String] {
         var output:[String:String]=[:]
-        PHAsset.fetchAssets(in:album,options:nil).enumerateObjects {asset,_,_ in
+        PHAsset.fetchAssets(in:album,options:fetchOptions()).enumerateObjects {asset,_,_ in
             for r in PHAssetResource.assetResources(for:asset) where r.type == .photo {
                 let name=r.originalFilename
                 if (name.hasPrefix("PaletteStyle-v1-") || name.hasPrefix("PaletteLivePilot-")),name.hasSuffix(".heic") {
@@ -419,8 +460,12 @@ final class SystemPhotosStyleBatch:ObservableObject {
         try next.save(to:stateURL);ledger=next;updateCounts()
     }
     private func advance() throws {
-        var next=ledger;next.cursor+=1
-        try next.save(to:stateURL);ledger=next;updateCounts()
+        var next = ledger
+        next.cursor += 1
+        // Rechecking read-only skips after an interruption is safe. Every write still checkpoints immediately.
+        if next.cursor.isMultiple(of: 64) || next.cursor == next.queue.count { try next.save(to: stateURL) }
+        ledger = next
+        processed = next.cursor
     }
     private func updateCounts() {
         processed=ledger.cursor;total=ledger.queue.count

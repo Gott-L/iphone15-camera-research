@@ -680,6 +680,7 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 }
 
 private struct NativeGalleryPhoto: View {
+    @Environment(\.scenePhase) private var scenePhase
     let identifier: String?
     let thumbnail: UIImage?
     @State private var video: PHAsset?
@@ -705,15 +706,19 @@ private struct NativeGalleryPhoto: View {
         .background(Color.black)
         .navigationTitle(video != nil ? "视频" : (livePhoto == nil ? "照片" : "实况照片"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: identifier) {
-            defer { loaded = true }
-            guard let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
-            if asset.mediaType == .video { video = asset; return }
-            image = await SystemPhotos.thumbnail(asset, size: CGSize(width: 1800, height: 1800), fullPreview: true)
-            if asset.mediaSubtypes.contains(.photoLive) {
-                livePhoto = await SystemPhotos.livePhoto(asset)
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            guard let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+                image = nil; livePhoto = nil; video = nil; loaded = true; return
             }
+            if asset.mediaType == .video { video = asset; loaded = true; return }
+            let current = await SystemPhotos.thumbnail(asset, size: CGSize(width: 1800, height: 1800), fullPreview: true)
             guard !Task.isCancelled else { return }
+            image = current
+            let motion = asset.mediaSubtypes.contains(.photoLive) ? await SystemPhotos.livePhoto(asset) : nil
+            guard !Task.isCancelled else { return }
+            livePhoto = motion
+            loaded = true
             NativeLabLog.write(["stage":"native_review_loaded","assetToken":SystemPhotos.token(identifier),
                                 "imageLoaded":image != nil,"liveLoaded":livePhoto != nil])
         }
