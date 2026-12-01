@@ -401,9 +401,13 @@ struct NativeCameraLab: View {
                let tone = command["tone"].flatMap(Double.init), (-1...1).contains(tone),
                let color = command["color"].flatMap(Double.init), (-1...1).contains(color),
                let intensity = command["intensity"].flatMap(Double.init), (0...1).contains(intensity) {
+                let live = command["live"] == "1"
+                if live, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                    nativeLiveEnabled = host.selectLivePhoto(true)
+                }
                 host.compareA16Capture(id: id, mode: mode,
                     look: CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity),
-                    live: command["live"] == "1", saveStyled: command["save"] == "1")
+                    live: live, saveStyled: command["save"] == "1")
             }
         case "nativeBracketAudit": host?.auditExposureBracket()
         case "nativeBracketTestLook":
@@ -1102,8 +1106,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             captureStatus?("当前相机模式不支持实况照片")
             return false
         }
+        let hasAudio = session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }
+        if hasAudio, output.isLivePhotoCaptureEnabled, !output.isLivePhotoCaptureSuspended {
+            requestedLivePhoto = true
+            return true
+        }
         session.beginConfiguration()
-        if !session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }),
+        if !hasAudio,
            AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
            let microphone = AVCaptureDevice.default(for: .audio),
            let input = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(input) {
@@ -1267,6 +1276,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
         let wantsLive = sample?.live ?? requestedLivePhoto ?? (liveMode > 0)
         let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        let bundle = Bundle.main.bundleIdentifier ?? ""
+        let lab = bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
+        let nativeFirst = sample.map { !$0.useBuild71 } ?? lab
         if (sample?.live ?? requestedLivePhoto) == true && !live {
             status("当前实况拍摄暂不可用")
             if let sample { NativeLabLog.write(["stage":"a16_failed","sample":sample.directory.lastPathComponent,
@@ -1284,7 +1296,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             }
         }
         let portrait = PaletteStyleDiagnostics.portraitEffectSelected(in: native)
-        if #available(iOS 18, *), allowsHDRBracket, sample?.useBuild71 != false, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
+        if #available(iOS 18, *), allowsHDRBracket, !nativeFirst, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
            output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
             captureHDRBracket(with: output, look: look, sample: sample, status: status)
             return
@@ -1306,7 +1318,6 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
                     let editable = try await Task.detached(priority: .userInitiated) {
                         NativeLabLog.write(CaptureEvidence.inspect(data))
-                        let nativeFirst = sample?.useBuild71 == false
                         if let sample, nativeFirst {
                             try sample.store(data, movie: movie?.url, as: "A")
                             if sample.nativeOnly { return (data, movie?.url, false, false) }
@@ -1438,6 +1449,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             }
         }
         NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
+                            "nativeFirst":nativeFirst,"source":source,
                             "resolvedFlashMode":resolvedFlash,"requestedFlashMode":settings.flashMode.rawValue,
                             "flashScene":flashScene,"portraitEffectSelected":portrait,
                             "depthRequested":settings.isDepthDataDeliveryEnabled,
