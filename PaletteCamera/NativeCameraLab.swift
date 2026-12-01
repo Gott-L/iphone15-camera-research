@@ -27,6 +27,7 @@ struct NativeCameraLab: View {
         let thumbnail: UIImage?
     }
     @State private var review: Review?
+    @State private var openingCapture = false
     @State private var libraryOpenFailed = false
     @State private var nativeLiveEnabled = false
     @StateObject private var nativeLibrary = SystemPhotosModel()
@@ -216,8 +217,7 @@ struct NativeCameraLab: View {
             }
             .overlay(alignment: .bottomLeading) {
                 Button {
-                    review = Review(identifier: nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
-                                  thumbnail: nativeThumbnail?.image ?? nativeLibrary.thumbnail)
+                    Task { await openCapturedPhoto() }
                 } label: {
                     Group {
                         if let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail {
@@ -288,6 +288,24 @@ struct NativeCameraLab: View {
         } else { libraryOpenFailed = true }
     }
 
+    @MainActor
+    private func openCapturedPhoto(using link: SystemPhotos.CaptureLink = .libraryOneUp) async {
+        guard !openingCapture else { return }
+        let item = Review(identifier: nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
+                          thumbnail: nativeThumbnail?.image ?? nativeLibrary.thumbnail)
+        guard let identifier = item.identifier, let url = link.url(for: identifier),
+              PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject != nil else {
+            review = item
+            return
+        }
+        openingCapture = true
+        defer { openingCapture = false }
+        let accepted = await UIApplication.shared.open(url)
+        log(["stage":"native_capture_photos_handoff","assetToken":SystemPhotos.token(identifier),
+             "route":link.rawValue,"urlAccepted":accepted])
+        if !accepted { review = item }
+    }
+
     private func refresh() {
         log(["stage": "before_capability_probe", "requestedStyles": requestStyles])
         let value = PaletteNativeBridge.inspect(requestingStyles: requestStyles)
@@ -323,6 +341,10 @@ struct NativeCameraLab: View {
         lastCommandID = id
         UserDefaults.standard.set(id, forKey: "nativeLabLastCommandID")
         switch action {
+        case "testCaptureLink":
+            guard showNative, let variant = command["assetKey"],
+                  let link = SystemPhotos.CaptureLink(rawValue: variant) else { return }
+            Task { await openCapturedPhoto(using: link) }
         case "batchStylesAudit":SystemPhotosStyleBatch.shared.audit()
         case "batchStylesPilot":SystemPhotosStyleBatch.shared.start(limit:3)
         case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
