@@ -21,8 +21,13 @@ struct NativeCameraLab: View {
     @State private var host: NativeCameraHost?
     @State private var nativeCaptureStatus: CaptureNotice?
     @State private var nativeThumbnail: (image: UIImage, identifier: String)?
-    @State private var showNativeGallery = false
-    @State private var galleryAsset: PHAsset?
+    private struct Review: Identifiable {
+        let id = UUID()
+        let identifier: String?
+        let thumbnail: UIImage?
+    }
+    @State private var review: Review?
+    @State private var libraryOpenFailed = false
     @State private var nativeLiveEnabled = false
     @StateObject private var nativeLibrary = SystemPhotosModel()
     @State private var showSoftware = false
@@ -211,7 +216,8 @@ struct NativeCameraLab: View {
             }
             .overlay(alignment: .bottomLeading) {
                 Button {
-                    Task { await openPhotos() }
+                    review = Review(identifier: nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
+                                  thumbnail: nativeThumbnail?.image ?? nativeLibrary.thumbnail)
                 } label: {
                     Group {
                         if let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail {
@@ -230,15 +236,21 @@ struct NativeCameraLab: View {
                 .accessibilityValue(nativeThumbnail != nil || nativeLibrary.thumbnail != nil ? "有最近照片" : "")
                 .padding(.leading, 22).padding(.bottom, 30)
             }
-            .sheet(isPresented: $showNativeGallery) {
+            .fullScreenCover(item: $review, onDismiss: { log(["stage":"native_review_returned"]) }) { item in
                 NavigationStack {
-                    SystemPhotosBrowser(library: nativeLibrary) { galleryAsset = $0 }
-                        .navigationTitle("照片与视频")
-                        .toolbar { ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showNativeGallery = false }
-                        } }
-                        .navigationDestination(item: $galleryAsset) { NativeGalleryPhoto(asset: $0) }
+                    NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button { review = nil } label: { Image(systemName: "chevron.backward") }
+                                    .accessibilityLabel("返回相机")
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("打开相册") { Task { await openSystemLibrary() } }
+                            }
+                        }
                 }
+                .preferredColorScheme(.dark)
+                .alert("无法打开系统相册", isPresented: $libraryOpenFailed) { Button("好") {} }
             }
             .overlay(alignment: .topLeading) {
                 if let notice = nativeCaptureStatus {
@@ -269,38 +281,11 @@ struct NativeCameraLab: View {
             .frame(width: 44, height: 44).contentShape(Rectangle())
     }
 
-    private enum GalleryLink { case identifier, path, uuid }
-
-    private func openPhotos(using link: GalleryLink = .identifier) async {
-        let hasThumbnail = nativeThumbnail != nil || nativeLibrary.thumbnail != nil
-        if let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
-           let first = identifier.split(separator: "/").first, let uuid = UUID(uuidString: String(first)) {
-            var route = URLComponents()
-            route.scheme = "photos-redirect"
-            route.host = "asset"
-            switch link {
-            case .identifier: route.queryItems = [URLQueryItem(name: "identifier", value: identifier)]
-            case .path: route.path = "/" + uuid.uuidString
-            case .uuid: route.queryItems = [URLQueryItem(name: "uuid", value: uuid.uuidString)]
-            }
-            if let url = route.url {
-                let token = SystemPhotos.token(identifier)
-                log(["stage":"native_gallery_asset_requested","requestedAssetToken":token,"route":String(describing: link)])
-                if await UIApplication.shared.open(url) {
-                    log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos",
-                         "requestedAssetToken":token])
-                    return
-                }
-                log(["stage":"native_gallery_asset_rejected","requestedAssetToken":token,"route":String(describing: link)])
-            }
-        }
-        if let url = URL(string: "photos-redirect://"), await UIApplication.shared.open(url) {
-            log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"systemPhotos"])
-            return
-        }
-        galleryAsset = nil
-        showNativeGallery = true
-        log(["stage":"native_gallery_opened","hasThumbnail":hasThumbnail,"destination":"inAppLibrary"])
+    private func openSystemLibrary() async {
+        guard let url = URL(string: "photos-redirect://") else { return }
+        if await UIApplication.shared.open(url) {
+            log(["stage":"native_review_opened_system_library"])
+        } else { libraryOpenFailed = true }
     }
 
     private func refresh() {
@@ -359,8 +344,6 @@ struct NativeCameraLab: View {
             showNative = true
         case "close": showNative = false
         case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
-        case "testGalleryPath", "testGalleryUUID":
-            if onCameraExit == nil, showNative { Task { await openPhotos(using: action == "testGalleryPath" ? .path : .uuid) } }
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
         case "nativeStylePhoto": takeNativeStylePhoto()
@@ -697,32 +680,42 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 }
 
 private struct NativeGalleryPhoto: View {
-    let asset: PHAsset
+    let identifier: String?
+    let thumbnail: UIImage?
+    @State private var video: PHAsset?
     @State private var image: UIImage?
     @State private var livePhoto: PHLivePhoto?
     @State private var loaded = false
 
     var body: some View {
         Group {
-            if let livePhoto {
+            if let video {
+                SystemVideoDetail(asset: video)
+            } else if let livePhoto {
                 LivePhotoSurface(photo: livePhoto).accessibilityLabel("实况照片预览")
-            } else if let image {
+            } else if let image = image ?? thumbnail {
                 Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("系统照片预览")
             } else if loaded {
-                ContentUnavailableView("无法读取照片", systemImage: "photo")
+                ContentUnavailableView(identifier == nil ? "暂无照片" : "无法读取照片", systemImage: "photo")
             } else {
                 ProgressView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle("照片预览")
+        .background(Color.black)
+        .navigationTitle(video != nil ? "视频" : (livePhoto == nil ? "照片" : "实况照片"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: asset.localIdentifier) {
+        .task(id: identifier) {
+            defer { loaded = true }
+            guard let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
+            if asset.mediaType == .video { video = asset; return }
             image = await SystemPhotos.thumbnail(asset, size: CGSize(width: 1800, height: 1800), fullPreview: true)
-            loaded = true
             if asset.mediaSubtypes.contains(.photoLive) {
                 livePhoto = await SystemPhotos.livePhoto(asset)
             }
+            guard !Task.isCancelled else { return }
+            NativeLabLog.write(["stage":"native_review_loaded","assetToken":SystemPhotos.token(identifier),
+                                "imageLoaded":image != nil,"liveLoaded":livePhoto != nil])
         }
     }
 }
@@ -741,6 +734,20 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private var previewTimer: Timer?
     private var bottomShutterConnected = false
     private var requestedLivePhoto: Bool?
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard let root = native?.viewIfLoaded, let well = NSClassFromString("CAMImageWell") else { return }
+        func hideSystemWell(in view: UIView) {
+            if view.isKind(of: well) {
+                view.isHidden = true
+                view.accessibilityElementsHidden = true
+                return
+            }
+            for child in view.subviews { hideSystemWell(in: child) }
+        }
+        hideSystemWell(in: root)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()

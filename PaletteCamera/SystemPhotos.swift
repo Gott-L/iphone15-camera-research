@@ -267,7 +267,7 @@ private struct SystemAssetThumbnail:View {
     }
     private var duration:String {let seconds=Int(asset.duration);return String(format:"%d:%02d",seconds/60,seconds%60)}
 }
-private struct SystemVideoDetail:View {
+struct SystemVideoDetail:View {
     let asset:PHAsset
     @State private var player:AVPlayer?
     @State private var failed=false
