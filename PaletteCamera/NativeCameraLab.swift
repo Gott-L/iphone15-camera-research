@@ -241,7 +241,7 @@ struct NativeCameraLab: View {
             .fullScreenCover(item: $review, onDismiss: { log(["stage":"native_review_returned"]) }) { item in
                 Group {
                     if let viewer = item.systemViewer, let identifier = item.identifier {
-                        ApplePhotoReview(viewer: viewer, returnToCamera: { review = nil },
+                        ApplePhotoReview(viewer: viewer, library: item.library, returnToCamera: { review = nil },
                                          openLibrary: { Task { await openSystemLibrary() } },
                                          appeared: {
                             log(["stage":"native_review_system_viewer_visible","assetToken":SystemPhotos.token(identifier),
@@ -728,22 +728,67 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
 
 private struct ApplePhotoReview: UIViewControllerRepresentable {
     let viewer: UIViewController
+    let library: PHFetchResult<PHAsset>
     let returnToCamera: () -> Void
     let openLibrary: () -> Void
     let appeared: () -> Void
 
-    // One Up configures its own editing and overflow items during appearance.
-    // Retain its native controls and expose the library on the trailing side.
+    // Photos rewrites the navigation items itself as its controls change.
+    // Keep the camera-roll controls in the surrounding navigation view.
     final class Navigation: UINavigationController {
         weak var photo: UIViewController?
-        var libraryItem: UIBarButtonItem?
+        let album = UIButton(type: .system)
+        var roll: CameraRollStrip?
+        private var timer: Timer?
+        func installControls(library: PHFetchResult<PHAsset>, viewer: UIViewController, openLibrary: @escaping () -> Void) {
+            photo = viewer
+            album.setImage(UIImage(systemName: "photo.on.rectangle"), for: .normal)
+            album.accessibilityLabel = "所有照片"
+            album.addAction(UIAction { _ in openLibrary() }, for: .touchUpInside)
+            let strip = CameraRollStrip(library: library, viewer: viewer)
+            roll = strip
+            for control in [album as UIView, strip] {
+                control.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(control)
+            }
+            NSLayoutConstraint.activate([
+                album.trailingAnchor.constraint(equalTo: navigationBar.trailingAnchor, constant: -102),
+                album.centerYAnchor.constraint(equalTo: navigationBar.centerYAnchor),
+                album.widthAnchor.constraint(equalToConstant: 40), album.heightAnchor.constraint(equalToConstant: 44),
+                strip.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+                strip.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -2),
+                strip.heightAnchor.constraint(equalToConstant: 36)
+            ])
+        }
+        private func refreshControls() {
+            guard let photo, let roll else { return }
+            let hidden = topViewController !== photo || presentedViewController != nil ||
+                         photo.presentedViewController != nil || isNavigationBarHidden
+            album.isHidden = hidden
+            roll.isHidden = hidden
+            guard !hidden else { return }
+            if !view.subviews.suffix(2).elementsEqual([album as UIView, roll], by: { $0 === $1 }) {
+                view.bringSubviewToFront(album)
+                view.bringSubviewToFront(roll)
+            }
+            if let current = PaletteNativeBridge.visiblePhotoIdentifier(in: photo) { roll.display(current) }
+        }
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            refreshControls()
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshControls() }
+            }
+        }
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            timer?.invalidate()
+            timer = nil
+        }
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            guard let photo, topViewController === photo, let libraryItem else { return }
-            let item = photo.navigationItem
-            let buttons = item.rightBarButtonItems ?? []
-            guard !buttons.contains(libraryItem) else { return }
-            item.rightBarButtonItems = buttons + [libraryItem]
+            refreshControls()
         }
     }
 
@@ -767,15 +812,78 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
         let navigation = Navigation(rootViewController: coordinator.camera)
         navigation.overrideUserInterfaceStyle = .dark
         navigation.delegate = coordinator
-        let library = UIBarButtonItem(image: UIImage(systemName: "photo.on.rectangle"),
-                                      primaryAction: UIAction { _ in openLibrary() })
-        library.accessibilityLabel = "所有照片"
-        navigation.photo = viewer
-        navigation.libraryItem = library
         navigation.pushViewController(viewer, animated: false)
+        navigation.installControls(library: library, viewer: viewer, openLibrary: openLibrary)
         return navigation
     }
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+}
+
+private final class CameraRollStrip: UIStackView {
+    let library: PHFetchResult<PHAsset>
+    weak var viewer: UIViewController?
+    private var selectedID: String?
+    private var index = 0
+    private var requests: [PHImageRequestID] = []
+
+    init(library: PHFetchResult<PHAsset>, viewer: UIViewController) {
+        self.library = library
+        self.viewer = viewer
+        super.init(frame: .zero)
+        axis = .horizontal
+        alignment = .center
+        spacing = 3
+        isAccessibilityElement = true
+        accessibilityLabel = "照片选取器"
+        accessibilityTraits = .adjustable
+    }
+    required init(coder: NSCoder) { fatalError("Use init(library:viewer:)") }
+
+    func display(_ identifier: String) {
+        guard identifier != selectedID,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
+        let position = library.index(of: asset)
+        guard position != NSNotFound else { return }
+        index = position
+        selectedID = identifier
+        accessibilityValue = "照片\(position + 1) / \(library.count)"
+        NativeLabLog.write(["stage":"native_review_current_photo","assetToken":SystemPhotos.token(identifier),
+                            "index":position,"count":library.count])
+        requests.forEach { PHImageManager.default().cancelImageRequest($0) }
+        requests.removeAll()
+        for child in arrangedSubviews { child.removeFromSuperview() }
+        let start = max(0, min(position - 3, library.count - 7))
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .opportunistic
+        for i in start..<min(start + 7, library.count) {
+            let item = UIButton(type: .custom)
+            item.clipsToBounds = true
+            item.layer.cornerRadius = 4
+            item.backgroundColor = .secondarySystemFill
+            item.imageView?.contentMode = .scaleAspectFill
+            item.contentHorizontalAlignment = .fill
+            item.contentVerticalAlignment = .fill
+            item.layer.borderColor = UIColor.white.cgColor
+            item.layer.borderWidth = i == position ? 2 : 0
+            item.addAction(UIAction { [weak self] _ in self?.select(i) }, for: .touchUpInside)
+            addArrangedSubview(item)
+            let size: CGFloat = i == position ? 35 : 27
+            NSLayoutConstraint.activate([item.widthAnchor.constraint(equalToConstant: size),
+                                         item.heightAnchor.constraint(equalToConstant: size)])
+            requests.append(PHImageManager.default().requestImage(for: library.object(at: i),
+                targetSize: CGSize(width: 110, height: 110), contentMode: .aspectFill, options: options) { [weak item] image, _ in
+                    guard let image else { return }
+                    DispatchQueue.main.async { item?.setImage(image.withRenderingMode(.alwaysOriginal), for: .normal) }
+                })
+        }
+    }
+    private func select(_ position: Int) {
+        guard let viewer, position >= 0, position < library.count else { return }
+        PaletteNativeBridge.showPhoto(at: UInt(position), expected: library.object(at: position), in: viewer)
+    }
+    override func accessibilityIncrement() { select(index + 1) }
+    override func accessibilityDecrement() { select(index - 1) }
 }
 
 // Keep the same paging and return behavior when this system version cannot

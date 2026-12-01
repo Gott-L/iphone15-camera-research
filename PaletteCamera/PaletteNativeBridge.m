@@ -67,6 +67,24 @@ static BOOL PaletteConfigureImageNamespace(void) {
 }
 
 @implementation PaletteNativeBridge
++ (NSString *)visiblePhotoIdentifierInBrowser:(UIViewController *)controller {
+    id session = PaletteUIObject(controller, @"browsingSession");
+    id model = PaletteUIObject(session, @"viewModel");
+    id asset = PaletteUIObject(PaletteUIObject(model, @"currentAssetReference"), @"asset");
+    return PaletteUIObject(asset, @"localIdentifier");
+}
++ (void)showPhotoAtIndex:(NSUInteger)index expected:(PHAsset *)asset browser:(UIViewController *)controller {
+    id session = PaletteUIObject(controller, @"browsingSession");
+    id<PaletteOneUpConstruction> model = PaletteUIObject(session, @"viewModel");
+    id<PaletteOneUpConstruction> source = PaletteUIObject(PaletteUIObject(session, @"dataSourceManager"), @"assetsDataSource");
+    if (!PaletteBrowserMethod(source, @selector(assetReferenceAtIndexPath:), '@', '@') ||
+        !PaletteBrowserMethod(model, @selector(setCurrentAssetReference:), 'v', '@')) return;
+    @try {
+        id reference = [source assetReferenceAtIndexPath:[NSIndexPath indexPathForItem:index inSection:0]];
+        if ([PaletteUIObject(PaletteUIObject(reference, @"asset"), @"localIdentifier") isEqual:asset.localIdentifier])
+            [model setCurrentAssetReference:reference];
+    } @catch (NSException *exception) { /* The native source may have invalidated an asset during a library change. */ }
+}
 + (UIViewController *)photoBrowserForAsset:(PHAsset *)asset library:(PHFetchResult<PHAsset *> *)library
                                     index:(NSUInteger)index status:(void (^)(NSString *))status {
     if (index >= library.count || ![library[index].localIdentifier isEqual:asset.localIdentifier] ||

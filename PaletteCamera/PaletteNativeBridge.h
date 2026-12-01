@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface PaletteNativeBridge : NSObject
++ (nullable NSString *)visiblePhotoIdentifierInBrowser:(UIViewController *)controller NS_SWIFT_NAME(visiblePhotoIdentifier(in:));
++ (void)showPhotoAtIndex:(NSUInteger)index expected:(PHAsset *)asset browser:(UIViewController *)controller
+    NS_SWIFT_NAME(showPhoto(at:expected:in:));
 + (nullable UIViewController *)photoBrowserForAsset:(PHAsset *)asset
                                             library:(PHFetchResult<PHAsset *> *)library
                                               index:(NSUInteger)index
