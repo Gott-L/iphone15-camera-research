@@ -716,6 +716,22 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
     let openLibrary: () -> Void
     let appeared: () -> Void
 
+    // One Up configures its own editing and overflow items during appearance.
+    // Supplement the native Back button when its photo is the top controller.
+    final class Navigation: UINavigationController {
+        weak var photo: UIViewController?
+        var libraryItem: UIBarButtonItem?
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            guard let photo, topViewController === photo, let libraryItem else { return }
+            let item = photo.navigationItem
+            let buttons = item.leftBarButtonItems ?? []
+            guard !buttons.contains(libraryItem) else { return }
+            item.leftItemsSupplementBackButton = true
+            item.leftBarButtonItems = buttons + [libraryItem]
+        }
+    }
+
     final class Coordinator: NSObject, UINavigationControllerDelegate {
         let parent: ApplePhotoReview
         let camera = UIViewController()
@@ -733,15 +749,14 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UINavigationController {
         let coordinator = context.coordinator
         coordinator.camera.navigationItem.backButtonTitle = "相机"
-        let navigation = UINavigationController(rootViewController: coordinator.camera)
+        let navigation = Navigation(rootViewController: coordinator.camera)
         navigation.overrideUserInterfaceStyle = .dark
         navigation.delegate = coordinator
-        let back = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
-                                   primaryAction: UIAction { _ in returnToCamera() })
-        back.accessibilityLabel = "返回相机"
-        viewer.navigationItem.leftBarButtonItem = back
-        let library = UIBarButtonItem(title: "打开相册", primaryAction: UIAction { _ in openLibrary() })
-        viewer.navigationItem.rightBarButtonItems = (viewer.navigationItem.rightBarButtonItems ?? []) + [library]
+        let library = UIBarButtonItem(image: UIImage(systemName: "photo.on.rectangle"),
+                                      primaryAction: UIAction { _ in openLibrary() })
+        library.accessibilityLabel = "打开相册"
+        navigation.photo = viewer
+        navigation.libraryItem = library
         navigation.pushViewController(viewer, animated: false)
         return navigation
     }

@@ -141,6 +141,7 @@ struct LiveFaceReference {
     let box: CGRect
     let direction: CGImagePropertyOrientation
     let seconds: Double
+    var isTracked = false
 
     static func collect(in url: URL) async -> [Self] {
         let asset = AVURLAsset(url: url)
@@ -152,16 +153,52 @@ struct LiveFaceReference {
         generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
         generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
         let detector = LiveSkinDetector()
-        var references: [Self] = []
+        var frames: [(image: CGImage, time: Double)] = []
+        var references: [Int: Self] = [:]
         for time in stride(from: 0.0, to: duration.seconds, by: 0.16) {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled else { return [] }
             guard let frame = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)) else { continue }
+            let seconds = frame.actualTime.seconds
+            guard seconds.isFinite, seconds > (frames.last?.time ?? -.infinity) else { continue }
+            let index = frames.count
+            frames.append((frame.image, seconds))
             // These samples are sparse. Try every orientation on each miss.
             if let observation = detector.observe(frame.image), let face = observation.face {
-                references.append(.init(image: frame.image, box: face, direction: detector.preferred, seconds: frame.actualTime.seconds))
+                references[index] = .init(image: frame.image, box: face, direction: detector.preferred, seconds: seconds)
             } else { detector.reset() }
         }
-        return references
+        // Move one sample at a time from observed faces, in either direction.
+        // A lost track cannot jump a gap or seed a new face after a scene cut.
+        var frontier = references.keys.sorted()
+        for _ in 0..<7 {
+            guard !Task.isCancelled, !frontier.isEmpty else { break }
+            var next: [Int] = []
+            for index in frontier {
+                guard let anchor = references[index] else { continue }
+                for neighbor in [index - 1, index + 1] where frames.indices.contains(neighbor) && references[neighbor] == nil {
+                    let frame = frames[neighbor]
+                    guard abs(frame.time - anchor.seconds) < 0.27,
+                          let box = anchor.follow(into: frame.image) else { continue }
+                    let candidate = Self(image: frame.image, box: box, direction: anchor.direction,
+                                         seconds: frame.time, isTracked: true)
+                    guard let returned = candidate.follow(into: anchor.image),
+                          Self.overlap(anchor.box, returned) >= 0.65,
+                          detector.analyze(frame.image, facing: anchor.direction, trackedFace: box) != nil else { continue }
+                    references[neighbor] = candidate
+                    next.append(neighbor)
+                }
+            }
+            frontier = next
+        }
+        return references.values.sorted { $0.seconds < $1.seconds }
+    }
+
+    static func overlap(_ first: CGRect, _ second: CGRect) -> CGFloat {
+        let intersection = first.intersection(second)
+        guard !intersection.isNull, !intersection.isEmpty else { return 0 }
+        let area = intersection.width * intersection.height
+        let total = first.width * first.height + second.width * second.height - area
+        return total > 0 ? area / total : 0
     }
 
     func follow(into target: CGImage) -> CGRect? {
@@ -272,7 +309,7 @@ final class CameraStyleRendering {
     func movieSkin(_ image: CIImage, time: Double, references: [LiveFaceReference]) -> (PortraitSkinMask.VideoObservation?, Bool) {
         guard let frame = skinAnalysisImage(image) else { return (nil, false) }
         if let detected = skinDetector.observe(frame) { return (detected, false) }
-        let nearby = references.filter { abs($0.seconds - time) <= 0.85 }
+        let nearby = references.filter { abs($0.seconds - time) <= ($0.isTracked ? 0.20 : 0.85) }
             .sorted { abs($0.seconds - time) < abs($1.seconds - time) }
         for reference in nearby.prefix(2) {
             if let face = reference.follow(into: frame),

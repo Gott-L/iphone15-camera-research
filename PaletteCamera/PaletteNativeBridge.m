@@ -38,11 +38,33 @@ static BOOL PaletteUIVoid(id target, NSString *name) {
 - (instancetype)initWithBrowsingSession:(id)session;
 @end
 
+@protocol PaletteImageFactory <NSObject>
++ (BOOL)validateNamespace:(NSString *)value;
+- (void)setDefaultNamespace:(NSString *)value;
+@end
+
 static BOOL PaletteBrowserMethod(id object, SEL action, char result, char argument) {
     NSMethodSignature *signature = [object methodSignatureForSelector:action];
     if (!signature || signature.numberOfArguments != 3 || signature.methodReturnType[0] != result) return NO;
     char type = [signature getArgumentTypeAtIndex:2][0];
     return type == argument || (argument == 'B' && type == 'c');
+}
+
+// The signing tool can append a component that is valid in a bundle ID but
+// invalid in an image-processing identifier. Configure only this app's factory.
+static BOOL PaletteConfigureImageNamespace(void) {
+    Class<PaletteImageFactory> identifiers = NSClassFromString(@"NUIdentifier");
+    id<PaletteImageFactory> factory = PaletteUIObject(NSClassFromString(@"NUFactory"), @"sharedFactory");
+    SEL validate = @selector(validateNamespace:);
+    if (!PaletteBrowserMethod(identifiers, validate, 'B', '@') &&
+        !PaletteBrowserMethod(identifiers, validate, 'c', '@')) return NO;
+    NSString *current = PaletteUIObject(factory, @"defaultNamespace");
+    if (current && [identifiers validateNamespace:current]) return YES;
+    NSString *appNamespace = @"local.palettecamera.prototype";
+    if (![identifiers validateNamespace:appNamespace] ||
+        !PaletteBrowserMethod(factory, @selector(setDefaultNamespace:), 'v', '@')) return NO;
+    [factory setDefaultNamespace:appNamespace];
+    return [PaletteUIObject(identifiers, @"defaultNamespace") isEqual:appNamespace];
 }
 
 @implementation PaletteNativeBridge
@@ -56,6 +78,7 @@ static BOOL PaletteBrowserMethod(id object, SEL action, char result, char argume
         Class factory = NSClassFromString(@"PXPhotoKitAssetsDataSource");
         Class helperClass = NSClassFromString(@"PUOneUpPresentationHelper");
         Class viewerClass = NSClassFromString(@"PUOneUpViewController");
+        if (!PaletteConfigureImageNamespace()) { status(@"editorNamespaceUnavailable"); return nil; }
         if (!PaletteBrowserMethod(factory, @selector(dataSourceWithAsset:), '@', '@') ||
             ![viewerClass isSubclassOfClass:UIViewController.class]) { status(@"frameworkUnavailable"); return nil; }
         id wrapped = [(Class<PaletteOneUpConstruction>)factory dataSourceWithAsset:asset];

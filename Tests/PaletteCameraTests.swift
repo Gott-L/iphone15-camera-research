@@ -11,6 +11,12 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testLiveFaceRoundTripRejectsDriftAndDisjointRegions() {
+        let face = CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.3)
+        XCTAssertEqual(LiveFaceReference.overlap(face, face), 1, accuracy: 0.0001)
+        XCTAssertEqual(LiveFaceReference.overlap(face, face.offsetBy(dx: 0.1, dy: 0)), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(LiveFaceReference.overlap(face, face.offsetBy(dx: 0.5, dy: 0)), 0)
+    }
     func testMovieTrackRotationMapsCoreImagePixelsToDisplayedCoordinates() {
         let size = CGSize(width: 400, height: 300)
         let track = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 300, ty: 0)
