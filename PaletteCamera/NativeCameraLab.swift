@@ -322,7 +322,7 @@ struct NativeCameraLab: View {
             let position = library.index(of: asset)
             if position != NSNotFound {
                 index = position
-                viewer = PaletteNativeBridge.photoBrowser(for: asset, library: library, index: position) { state in
+                viewer = PaletteNativeBridge.photoBrowser(for: asset, library: library, index: UInt(position)) { state in
                     log(["stage":"native_review_system_selection","result":state,"assetToken":SystemPhotos.token(identifier),
                          "index":position, "count":library.count, "isLive":asset.mediaSubtypes.contains(.photoLive)])
                 }
