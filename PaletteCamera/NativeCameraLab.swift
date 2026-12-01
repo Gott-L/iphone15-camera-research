@@ -26,6 +26,8 @@ struct NativeCameraLab: View {
         let identifier: String?
         let thumbnail: UIImage?
         let systemViewer: UIViewController?
+        let library: PHFetchResult<PHAsset>
+        let index: Int?
     }
     @State private var review: Review?
     @State private var libraryOpenFailed = false
@@ -248,14 +250,20 @@ struct NativeCameraLab: View {
                         .ignoresSafeArea()
                     } else {
                         NavigationStack {
-                            NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
+                            Group {
+                                if let index = item.index {
+                                    CameraRollPages(library: item.library, start: index, thumbnail: item.thumbnail)
+                                } else {
+                                    NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
+                                }
+                            }
                                 .toolbar {
                                     ToolbarItem(placement: .topBarLeading) {
                                         Button { review = nil } label: { Image(systemName: "chevron.backward") }
                                             .accessibilityLabel("返回相机")
                                     }
                                     ToolbarItem(placement: .topBarTrailing) {
-                                        Button("打开相册") { Task { await openSystemLibrary() } }
+                                        Button("所有照片") { Task { await openSystemLibrary() } }
                                     }
                                 }
                         }
@@ -306,13 +314,21 @@ struct NativeCameraLab: View {
         let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier
         let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail
         var viewer: UIViewController?
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let library = PHAsset.fetchAssets(with: options)
+        var index: Int?
         if let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
-            viewer = PaletteNativeBridge.photoBrowser(for: asset) { state in
-                log(["stage":"native_review_system_selection","result":state,"assetToken":SystemPhotos.token(identifier),
-                     "isLive":asset.mediaSubtypes.contains(.photoLive)])
+            let position = library.index(of: asset)
+            if position != NSNotFound {
+                index = position
+                viewer = PaletteNativeBridge.photoBrowser(for: asset, library: library, index: position) { state in
+                    log(["stage":"native_review_system_selection","result":state,"assetToken":SystemPhotos.token(identifier),
+                         "index":position, "count":library.count, "isLive":asset.mediaSubtypes.contains(.photoLive)])
+                }
             }
         }
-        review = Review(identifier: identifier, thumbnail: image, systemViewer: viewer)
+        review = Review(identifier: identifier, thumbnail: image, systemViewer: viewer, library: library, index: index)
     }
 
     private func refresh() {
@@ -717,7 +733,7 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
     let appeared: () -> Void
 
     // One Up configures its own editing and overflow items during appearance.
-    // Supplement the native Back button when its photo is the top controller.
+    // Retain its native controls and expose the library on the trailing side.
     final class Navigation: UINavigationController {
         weak var photo: UIViewController?
         var libraryItem: UIBarButtonItem?
@@ -725,10 +741,9 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
             super.viewDidLayoutSubviews()
             guard let photo, topViewController === photo, let libraryItem else { return }
             let item = photo.navigationItem
-            let buttons = item.leftBarButtonItems ?? []
+            let buttons = item.rightBarButtonItems ?? []
             guard !buttons.contains(libraryItem) else { return }
-            item.leftItemsSupplementBackButton = true
-            item.leftBarButtonItems = buttons + [libraryItem]
+            item.rightBarButtonItems = buttons + [libraryItem]
         }
     }
 
@@ -754,13 +769,56 @@ private struct ApplePhotoReview: UIViewControllerRepresentable {
         navigation.delegate = coordinator
         let library = UIBarButtonItem(image: UIImage(systemName: "photo.on.rectangle"),
                                       primaryAction: UIAction { _ in openLibrary() })
-        library.accessibilityLabel = "打开相册"
+        library.accessibilityLabel = "所有照片"
         navigation.photo = viewer
         navigation.libraryItem = library
         navigation.pushViewController(viewer, animated: false)
         return navigation
     }
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+}
+
+// Keep the same paging and return behavior when this system version cannot
+// construct the native viewer. Resolve only visible pages and their neighbors.
+private struct CameraRollPages: UIViewControllerRepresentable {
+    let library: PHFetchResult<PHAsset>
+    let start: Int
+    let thumbnail: UIImage?
+
+    final class Page: UIHostingController<NativeGalleryPhoto> {
+        let index: Int
+        init(index: Int, asset: PHAsset, thumbnail: UIImage?) {
+            self.index = index
+            super.init(rootView: NativeGalleryPhoto(identifier: asset.localIdentifier, thumbnail: thumbnail))
+        }
+        @MainActor required dynamic init?(coder: NSCoder) { return nil }
+    }
+
+    final class Coordinator: NSObject, UIPageViewControllerDataSource {
+        let source: CameraRollPages
+        init(_ source: CameraRollPages) { self.source = source }
+        func page(at index: Int) -> Page? {
+            guard index >= 0, index < source.library.count else { return nil }
+            return Page(index: index, asset: source.library.object(at: index),
+                        thumbnail: index == source.start ? source.thumbnail : nil)
+        }
+        func pageViewController(_ controller: UIPageViewController, viewControllerBefore current: UIViewController) -> UIViewController? {
+            (current as? Page).flatMap { page(at: $0.index - 1) }
+        }
+        func pageViewController(_ controller: UIPageViewController, viewControllerAfter current: UIViewController) -> UIViewController? {
+            (current as? Page).flatMap { page(at: $0.index + 1) }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let controller = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        controller.dataSource = context.coordinator
+        if let first = context.coordinator.page(at: start) {
+            controller.setViewControllers([first], direction: .forward, animated: false)
+        }
+        return controller
+    }
+    func updateUIViewController(_ controller: UIPageViewController, context: Context) {}
 }
 
 private struct NativeGalleryPhoto: View {

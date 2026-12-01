@@ -27,10 +27,9 @@ static BOOL PaletteUIVoid(id target, NSString *name) {
     return YES;
 }
 
-// The camera roll and Photos use the same One Up controller. Give it one
-// PhotoKit asset obtained under the app's ordinary Photos authorization.
+// Supply the authorized library in the same chronological order as Camera's filmstrip.
 @protocol PaletteOneUpConstruction <NSObject>
-+ (id)dataSourceWithAsset:(PHAsset *)asset;
++ (id)dataSourceWithAssets:(NSArray<PHAsset *> *)assets;
 - (instancetype)initWithPhotosDataSource:(id)source;
 - (id)_browsingSessionCreateIfNeeded:(BOOL)create;
 - (id)assetReferenceAtIndexPath:(NSIndexPath *)indexPath;
@@ -68,8 +67,10 @@ static BOOL PaletteConfigureImageNamespace(void) {
 }
 
 @implementation PaletteNativeBridge
-+ (UIViewController *)photoBrowserForAsset:(PHAsset *)asset status:(void (^)(NSString *))status {
-    if (!asset || !NSThread.isMainThread) { status(@"missingAsset"); return nil; }
++ (UIViewController *)photoBrowserForAsset:(PHAsset *)asset library:(PHFetchResult<PHAsset *> *)library
+                                    index:(NSUInteger)index status:(void (^)(NSString *))status {
+    if (index >= library.count || ![library[index].localIdentifier isEqual:asset.localIdentifier] ||
+        !NSThread.isMainThread) { status(@"missingAsset"); return nil; }
     @try {
         if (!NSClassFromString(@"PUOneUpViewController")) {
             NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/PhotosUIPrivate.framework"];
@@ -79,9 +80,10 @@ static BOOL PaletteConfigureImageNamespace(void) {
         Class helperClass = NSClassFromString(@"PUOneUpPresentationHelper");
         Class viewerClass = NSClassFromString(@"PUOneUpViewController");
         if (!PaletteConfigureImageNamespace()) { status(@"editorNamespaceUnavailable"); return nil; }
-        if (!PaletteBrowserMethod(factory, @selector(dataSourceWithAsset:), '@', '@') ||
+        if (!PaletteBrowserMethod(factory, @selector(dataSourceWithAssets:), '@', '@') ||
             ![viewerClass isSubclassOfClass:UIViewController.class]) { status(@"frameworkUnavailable"); return nil; }
-        id wrapped = [(Class<PaletteOneUpConstruction>)factory dataSourceWithAsset:asset];
+        NSArray *items = [library objectsAtIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, library.count)]];
+        id wrapped = [(Class<PaletteOneUpConstruction>)factory dataSourceWithAssets:items];
         id source = PaletteUIObject(wrapped, @"photosDataSource");
         id<PaletteOneUpConstruction> helper = [helperClass alloc];
         if (!source || !PaletteBrowserMethod(helper, @selector(initWithPhotosDataSource:), '@', '@')) {
@@ -98,7 +100,7 @@ static BOOL PaletteConfigureImageNamespace(void) {
             !PaletteBrowserMethod(model, @selector(setCurrentAssetReference:), 'v', '@')) {
             status(@"assetReferencesUnavailable"); return nil;
         }
-        id ref = [assets assetReferenceAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]];
+        id ref = [assets assetReferenceAtIndexPath:[NSIndexPath indexPathForItem:index inSection:0]];
         id selected = PaletteUIObject(ref, @"asset");
         if (![PaletteUIObject(selected, @"localIdentifier") isEqual:asset.localIdentifier]) {
             status(@"selectionMismatch"); return nil;
