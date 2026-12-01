@@ -394,6 +394,17 @@ struct NativeCameraLab: View {
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
         case "nativeStylePhoto": takeNativeStylePhoto()
+        case "compareA16Capture":
+            if let host, let key = command["assetKey"], let id = UUID(uuidString: key),
+               let mode = command["engine"], ["native-first", "build71", "standalone-native"].contains(mode),
+               let cast = command["cast"], ["Standard", "Colorful", "Neutral", "Dreamy"].contains(cast),
+               let tone = command["tone"].flatMap(Double.init), (-1...1).contains(tone),
+               let color = command["color"].flatMap(Double.init), (-1...1).contains(color),
+               let intensity = command["intensity"].flatMap(Double.init), (0...1).contains(intensity) {
+                host.compareA16Capture(id: id, mode: mode,
+                    look: CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity),
+                    live: command["live"] == "1", saveStyled: command["save"] == "1")
+            }
         case "nativeBracketAudit": host?.auditExposureBracket()
         case "nativeBracketTestLook":
             if let host, let cast = command["cast"], ["Standard", "Colorful"].contains(cast) {
@@ -1182,7 +1193,56 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         captureStyledPhoto(look, source: "styleButton", status: status)
     }
 
+    private struct A16Sample: Sendable {
+        let directory: URL
+        let mode: String
+        let live: Bool
+        let saveStyled: Bool
+        var useBuild71: Bool { mode == "build71" }
+        var nativeOnly: Bool { mode == "standalone-native" }
+        func store(_ data: Data, movie: URL?, as variant: String) throws {
+            let photoURL = directory.appending(path: variant + ".image")
+            try data.write(to: photoURL, options: .atomic)
+            if let movie {
+                let movieURL = directory.appending(path: variant + ".mov")
+                try FileManager.default.copyItem(at: movie, to: movieURL)
+            }
+            var audit = CaptureEvidence.inspect(data)
+            audit["stage"] = "a16_sample"
+            audit["sample"] = directory.lastPathComponent
+            audit["variant"] = variant
+            audit["mode"] = mode
+            audit["photoSHA256"] = SystemPhotos.hash(data)
+            if let movie { audit.merge(try SystemPhotos.fingerprint(movie), uniquingKeysWith: { _, new in new }) }
+            if #available(iOS 18, *) {
+                audit["hdrHeadroom"] = CIImage(data: data, options: [.expandToHDR: true])?.contentHeadroom ?? 0
+            }
+            NativeLabLog.write(audit)
+        }
+    }
+
+    func compareA16Capture(id: UUID, mode: String, look: CameraStyleSelection, live: Bool, saveStyled: Bool) {
+        guard pendingPhoto == nil, pendingBracket == nil else { return }
+        do {
+            let folder = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: false)
+                .appending(path: "NativeCameraLab/A16Samples", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let directory = folder.appending(path: id.uuidString, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let sample = A16Sample(directory: directory, mode: mode, live: live, saveStyled: saveStyled)
+            NativeLabLog.write(["stage":"a16_requested","sample":id.uuidString, "mode":mode,
+                                "live":live, "cast":look.cast, "tone":look.tone, "color":look.color])
+            captureStyledPhoto(look, source: "bottom", sample: sample) { [weak self] message in
+                self?.captureStatus?(message)
+            }
+        } catch {
+            NativeLabLog.write(["stage":"a16_failed","sample":id.uuidString,"reason":error.localizedDescription])
+        }
+    }
+
     private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, allowsHDRBracket: Bool = true,
+                                    sample: A16Sample? = nil,
                                     status: @escaping (String) -> Void) {
         guard pendingPhoto == nil, pendingBracket == nil else { return }
         guard let native, let preview = PaletteStyleDiagnostics.preview(for: native),
@@ -1190,7 +1250,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
               let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
               let connection = output.connection(with: .video), connection.isActive else {
             status("当前模式未提供照片输出")
-            NativeLabLog.write(["stage":"native_style_shutter_unavailable","source":source])
+            NativeLabLog.write(["stage":"native_style_shutter_unavailable","source":source,
+                                "sample":sample?.directory.lastPathComponent ?? ""])
             return
         }
         let device = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
@@ -1204,10 +1265,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let sceneMonitoringOff = output.photoSettingsForSceneMonitoring?.flashMode == .off
         let needsFlash = flash == .on || (flash == .auto && (flashScene || sceneMonitoringOff))
         let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
-        let wantsLive = requestedLivePhoto ?? (liveMode > 0)
+        let wantsLive = sample?.live ?? requestedLivePhoto ?? (liveMode > 0)
         let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
-        if requestedLivePhoto == true && !live {
+        if (sample?.live ?? requestedLivePhoto) == true && !live {
             status("当前实况拍摄暂不可用")
+            if let sample { NativeLabLog.write(["stage":"a16_failed","sample":sample.directory.lastPathComponent,
+                                               "reason":"live capture unavailable"]) }
             return
         }
         if let previewConnection = preview.connection {
@@ -1221,9 +1284,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             }
         }
         let portrait = PaletteStyleDiagnostics.portraitEffectSelected(in: native)
-        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
+        if #available(iOS 18, *), allowsHDRBracket, sample?.useBuild71 != false, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
            output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
-            captureHDRBracket(with: output, look: look, status: status)
+            captureHDRBracket(with: output, look: look, sample: sample, status: status)
             return
         }
         let root = live ? URL.temporaryDirectory.appending(path: "PaletteNativeCapture-\(UUID())", directoryHint: .isDirectory) : nil
@@ -1243,10 +1306,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
                     let editable = try await Task.detached(priority: .userInitiated) {
                         NativeLabLog.write(CaptureEvidence.inspect(data))
+                        let nativeFirst = sample?.useBuild71 == false
+                        if let sample, nativeFirst {
+                            try sample.store(data, movie: movie?.url, as: "A")
+                            if sample.nativeOnly { return (data, movie?.url, false, false) }
+                        }
                         let renderer = CameraStyleRendering()
                         guard let movie, let root else {
-                            let rendered = try renderer.still(data, selection: look, nativeCapture: true,
-                                                              mainCamera: mainCamera, skinMatte: skin)
+                            let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
+                                data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
+                                reuseNativeProcessing: nativeFirst)
                             let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
@@ -1307,8 +1376,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         }
                         NativeLabLog.write(["stage":"native_live_tracks_validated","pictureGradesApplied":!look.isNeutral,
                                             "frameCount":try LivePhotoVideo.frameCount(of:finalMovie),"originalTracksPreserved":true])
-                        let rendered = try renderer.still(data, selection: look, nativeCapture: true,
-                                                          mainCamera: mainCamera, matchLiveMotion: true, liveSkin: keySkin)
+                        let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
+                            data, selection: look, nativeCapture: true, mainCamera: mainCamera, matchLiveMotion: true,
+                            liveSkin: keySkin, reuseNativeProcessing: nativeFirst)
                         let still = root.appending(path: "styled.heic")
                         if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
                             try image.data.write(to: still, options: .atomic)
@@ -1328,11 +1398,20 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         }
                         return (compatible.data, target, compatible.hdrPreserved, false)
                     }.value
+                    if let sample {
+                        if !sample.nativeOnly {
+                            try sample.store(editable.0, movie: editable.1, as: sample.useBuild71 ? "B" : "C")
+                            NativeLabLog.write(["stage":"a16_complete","sample":sample.directory.lastPathComponent,
+                                                "method":live ? "live" : "single","mode":sample.mode])
+                        }
+                        if !sample.saveStyled || sample.nativeOnly { return }
+                    }
                     try await self?.saveNativeCapture(editable.0, pair: editable.1, hdr: editable.2, bakedLook: editable.3,
                                                     look: look, source: source, method: live ? "live" : "single", status: status)
                 } catch {
                     status(error.localizedDescription)
-                    NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
+                    NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription,
+                                        "sample":sample?.directory.lastPathComponent ?? ""])
                 }
             }
         }
@@ -1366,6 +1445,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             "deviceType":device?.deviceType.rawValue ?? "",
                             "primaryCamera":physical?.deviceType.rawValue ?? "",
                             "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
+                            "requestedQuality":settings.photoQualityPrioritization.rawValue,
+                            "sample":sample?.directory.lastPathComponent ?? "",
                             "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
                             "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
         pendingPhoto = job
@@ -1388,6 +1469,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private func captureHDRBracket(with output: AVCapturePhotoOutput, look: CameraStyleSelection,
+                                   sample: A16Sample? = nil,
                                    status: @escaping (String) -> Void) {
         let job = NativeBracketAudit { [weak self] frames, failure in
             Task { @MainActor in
@@ -1417,11 +1499,17 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     self.pendingBracket = nil
                     NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
                         "frames": frames.map(\.summary), "result": "single-capture-fallback", "reason": failure ?? error.localizedDescription])
-                    self.captureStyledPhoto(look, source: "bottom", allowsHDRBracket: false, status: status)
+                    self.captureStyledPhoto(look, source: "bottom", allowsHDRBracket: false, sample: sample, status: status)
                     return
                 }
                 defer { self.pendingBracket = nil }
                 do {
+                    if let sample {
+                        try sample.store(editable, movie: nil, as: "B")
+                        NativeLabLog.write(["stage":"a16_complete","sample":sample.directory.lastPathComponent,
+                                            "method":"exposure-bracket","mode":sample.mode])
+                        if !sample.saveStyled { return }
+                    }
                     try await self.saveNativeCapture(editable, hdr: true, bakedLook: true, look: look,
                                                      source: "bottom", method: "exposure-bracket", status: status)
                 } catch {

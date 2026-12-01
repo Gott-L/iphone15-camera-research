@@ -347,7 +347,8 @@ final class CameraStyleRendering {
 
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
-               liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil) throws -> Data {
+               liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil,
+               reuseNativeProcessing: Bool = false) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -369,7 +370,7 @@ final class CameraStyleRendering {
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
         // The bracket has a shared shadow filter before the SDR/HDR split.
-        let noiseLevel = fusion == nil && nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
+        let noiseLevel = !reuseNativeProcessing && fusion == nil && nativeCapture && !matchLiveMotion && mainCamera && iso >= 320
             ? Float(min(0.035, 0.014 + (iso - 320) * 0.000024)) : 0
         if portraitDepth != nil, selection.isNeutral, noiseLevel == 0,
            StylePorter.eligibility(of: data, allowSDR: true, preservePhotoGraph: true) == .port {
