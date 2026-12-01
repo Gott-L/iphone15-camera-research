@@ -1,4 +1,5 @@
 import Foundation
+import Vision
 import XCTest
 
 /// A device-only test bridge, scoped to the system Photos app. It accepts no code,
@@ -33,6 +34,37 @@ final class PaletteDeviceUITests:XCTestCase {
     func testPhotosControlBridge() throws {
         try runEditorBridge()
     }
+
+    // An opt-in test run for inspecting the Photos actions offered by Shortcuts
+    // on the connected OS version. Never execute the user's existing shortcuts.
+    func testShortcutsCatalogBridge() throws {
+        photos = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
+        targetName = "com.apple.shortcuts"
+        try runEditorBridge()
+    }
+
+    private func acceptShortcutsWelcome() throws {
+        let screen = XCUIScreen.main.screenshot()
+        guard let pixels = screen.image.cgImage else { throw failure("Missing display image") }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.recognitionLevel = .accurate
+        try VNImageRequestHandler(cgImage: pixels).perform([request])
+        let words = (request.results ?? []).compactMap { row in
+            row.topCandidates(1).first.map { ($0.string, row.boundingBox) }
+        }
+        guard words.contains(where: { $0.0.contains("欢迎使用") && $0.0.contains("快捷指令") }),
+              words.contains(where: { $0.0.contains("关闭快捷指令") }) else {
+            throw failure("Shortcuts welcome screen absent")
+        }
+        let matches = words.filter { $0.0 == "接受并继续" }
+        guard matches.count == 1, let frame = matches.first?.1 else { throw failure("Consent button absent") }
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let button = system.buttons["接受并继续"]
+        if button.exists && button.isHittable { button.tap(); return }
+        let point = CGVector(dx: frame.midX, dy: 1 - frame.midY)
+        system.coordinate(withNormalizedOffset: point).tap()
+    }
     func testPaletteControlBridge() throws {
         photos = XCUIApplication()
         targetName = "PaletteCamera"
@@ -66,6 +98,18 @@ final class PaletteDeviceUITests:XCTestCase {
     private func perform(_ c:[String:Any]) throws -> [String:Any] {
         let action=c["action"] as? String ?? ""
         if action=="finish" {return ["finished":true]}
+        if targetName == "com.apple.shortcuts", action == "acceptShortcutsWelcome" {
+            try acceptShortcutsWelcome()
+            return ["action":action, "dispatched":true]
+        }
+        if targetName == "com.apple.shortcuts", action == "searchPhotoActions" {
+            guard photos.state == .runningForeground else { throw failure("Shortcuts must be foreground") }
+            let field = photos.searchFields.firstMatch
+            guard field.exists, field.isHittable else { throw failure("Search field absent") }
+            field.tap()
+            field.typeText("照片")
+            return ["action":action, "dispatched":true]
+        }
         if action=="launch" {photos.activate();return state()}
         guard photos.state == .runningForeground else{throw failure("System Photos must be foreground")}
         switch action {
