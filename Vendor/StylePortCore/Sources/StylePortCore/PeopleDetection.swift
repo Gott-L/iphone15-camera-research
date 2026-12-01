@@ -53,9 +53,10 @@ public enum PortraitSkinMask {
         }
     }
 
-    public static func observeVideoFrame(_ image: CGImage) -> VideoObservation? {
+    public static func observeVideoFrame(_ image: CGImage, trackedFace: CGRect? = nil) -> VideoObservation? {
+        let faces = trackedFace.map { [PeopleDetection.storedFace(box: $0, yaw: nil, roll: nil, irot: 0)] } ?? []
         guard case let .success(matte) = PeopleDetection.estimate(
-            upright: image, irot: 0, width: image.width, height: image.height, faces: [],
+            upright: image, irot: 0, width: image.width, height: image.height, faces: faces,
             matteEdge: 224, quality: .fast
         ), matte.skin.contains(where: { $0 >= 32 }),
               let mask = PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height) else { return nil }

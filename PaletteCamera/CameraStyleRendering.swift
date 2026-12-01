@@ -3,6 +3,8 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
 import StylePortCore
+import Vision
+import UIKit
 
 struct CameraStyleSelection: Equatable, Sendable {
     var cast = "Standard"
@@ -84,10 +86,21 @@ final class LiveSkinTracker {
 /// Keep the mask in camera coordinates even when the subject is sideways in those coordinates.
 final class LiveSkinDetector {
     private let context = CIContext(options: [.cacheIntermediates: false])
-    private var preferred: CGImagePropertyOrientation = .up
+    private(set) var preferred: CGImagePropertyOrientation = .up
     private var misses = 0
 
-    func reset() { preferred = .up; misses = 0 }
+    private var recentFace: LiveFaceReference?
+    func reset() { preferred = .up; misses = 0; recentFace = nil }
+
+    func observeStream(_ image: CGImage, at time: Double) -> PortraitSkinMask.VideoObservation? {
+        if let observation = observe(image) {
+            recentFace = observation.face.map { .init(image: image, box: $0, direction: preferred, seconds: time) }
+            return observation
+        }
+        guard let recentFace, (0...0.85).contains(time - recentFace.seconds),
+              let face = recentFace.follow(into: image) else { return nil }
+        return analyze(image, facing: recentFace.direction, trackedFace: face)
+    }
 
     func observe(_ image: CGImage) -> PortraitSkinMask.VideoObservation? {
         var directions = [preferred]
@@ -105,19 +118,65 @@ final class LiveSkinDetector {
         return nil
     }
 
-    private func analyze(_ image: CGImage, facing direction: CGImagePropertyOrientation) -> PortraitSkinMask.VideoObservation? {
-        if direction == .up { return PortraitSkinMask.observeVideoFrame(image) }
+    func analyze(_ image: CGImage, facing direction: CGImagePropertyOrientation, trackedFace: CGRect? = nil) -> PortraitSkinMask.VideoObservation? {
+        if direction == .up { return PortraitSkinMask.observeVideoFrame(image, trackedFace: trackedFace) }
+        let unit = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let hint = trackedFace?.applying(unit.orientationTransform(for: direction)).standardized
         let upright = CIImage(cgImage: image).oriented(direction)
         guard let raster = context.createCGImage(upright, from: upright.extent),
-              let detected = PortraitSkinMask.observeVideoFrame(raster) else { return nil }
+              let detected = PortraitSkinMask.observeVideoFrame(raster, trackedFace: hint) else { return nil }
         let inverse: CGImagePropertyOrientation = direction == .left ? .right : (direction == .right ? .left : .down)
         let mask = CIImage(cgImage: detected.mask)
         let restored = mask.oriented(inverse)
         guard let result = context.createCGImage(restored, from: restored.extent, format: .L8,
                                                   colorSpace: CGColorSpaceCreateDeviceGray()) else { return nil }
-        let unit = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
         let face = detected.face?.applying(unit.orientationTransform(for: inverse)).standardized
         return .init(mask: result, face: face)
+    }
+}
+
+/// A saved Live clip can use a later clear view of a face to recover an earlier occluded view.
+struct LiveFaceReference {
+    let image: CGImage
+    let box: CGRect
+    let direction: CGImagePropertyOrientation
+    let seconds: Double
+
+    static func collect(in url: URL) async -> [Self] {
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration), (0.01...8).contains(duration.seconds) else { return [] }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.apertureMode = .cleanAperture
+        generator.maximumSize = CGSize(width: 384, height: 384)
+        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+        generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
+        let detector = LiveSkinDetector()
+        var references: [Self] = []
+        for time in stride(from: 0.0, to: duration.seconds, by: 0.16) {
+            guard !Task.isCancelled else { break }
+            guard let frame = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)) else { continue }
+            // These samples are sparse. Try every orientation on each miss.
+            if let observation = detector.observe(frame.image), let face = observation.face {
+                references.append(.init(image: frame.image, box: face, direction: detector.preferred, seconds: frame.actualTime.seconds))
+            } else { detector.reset() }
+        }
+        return references
+    }
+
+    func follow(into target: CGImage) -> CGRect? {
+        guard abs(Double(image.width) / Double(image.height) - Double(target.width) / Double(target.height)) < 0.02 else { return nil }
+        let sequence = VNSequenceRequestHandler()
+        let request = VNTrackObjectRequest(detectedObjectObservation: VNDetectedObjectObservation(boundingBox: box))
+        request.trackingLevel = .accurate
+        guard (try? sequence.perform([request], on: image)) != nil, let first = request.results?.first as? VNDetectedObjectObservation else { return nil }
+        request.inputObservation = first
+        guard (try? sequence.perform([request], on: target)) != nil, let last = request.results?.first as? VNDetectedObjectObservation,
+              last.confidence >= 0.65 else { return nil }
+        let next = last.boundingBox
+        guard (0.65...1.55).contains(next.width / box.width), (0.65...1.55).contains(next.height / box.height),
+              hypot(next.midX - box.midX, next.midY - box.midY) < 0.20 else { return nil }
+        return next
     }
 }
 
@@ -200,6 +259,20 @@ final class CameraStyleRendering {
 
     func skinObservation(_ image: CIImage) -> PortraitSkinMask.VideoObservation? {
         skinAnalysisImage(image).flatMap(skinDetector.observe)
+    }
+
+    func movieSkin(_ image: CIImage, time: Double, references: [LiveFaceReference]) -> (PortraitSkinMask.VideoObservation?, Bool) {
+        guard let frame = skinAnalysisImage(image) else { return (nil, false) }
+        if let detected = skinDetector.observe(frame) { return (detected, false) }
+        let nearby = references.filter { abs($0.seconds - time) <= 0.85 }
+            .sorted { abs($0.seconds - time) < abs($1.seconds - time) }
+        for reference in nearby.prefix(2) {
+            if let face = reference.follow(into: frame),
+               let observation = skinDetector.analyze(frame, facing: reference.direction, trackedFace: face) {
+                return (observation, true)
+            }
+        }
+        return (nil, false)
     }
 
     func preview(_ buffer: CVPixelBuffer, selection: CameraStyleSelection, audit: Bool,
@@ -527,12 +600,16 @@ final class CameraStyleRendering {
         let tracker = LiveSkinTracker()
         let look = CameraStyleSelection(cast: "Colorful", tone: -0.3, color: 0.33)
         var times: [Double] = [], strengths: [Double] = [], masks: [CGImage?] = []
-        var detections = 0
+        var keyMask: LiveSkinProtection?, offset = Double.infinity
+        var detections = 0, recovered = 0
+        let references = await LiveFaceReference.collect(in: url)
         _ = try await LinearThumbnailEncoder.renderMainVideo(videoURL: url) { input, output, pts, transform in
             let image = CIImage(cvPixelBuffer: input).transformed(by: transform)
-            let observation = renderer.skinObservation(image)
-            if observation != nil { detections += 1 }
+            let (observation, followed) = renderer.movieSkin(image, time: pts.seconds, references: references)
+            if followed { recovered += 1 } else if observation != nil { detections += 1 }
             let skin = tracker.update(observation, at: pts.seconds)
+            let distance = abs(pts.seconds - cover)
+            if distance < offset { offset = distance; keyMask = skin }
             let export = times.count.isMultiple(of: 2)
             let mask = try renderer.renderMotionFrame(input, into: output, selection: look,
                 displayTransform: transform, liveSkin: skin, exportSkin: export)
@@ -543,8 +620,14 @@ final class CameraStyleRendering {
         guard let index = times.indices.min(by: { abs(times[$0] - cover) < abs(times[$1] - cover) }),
               abs(times[index] - cover) < 0.12 else { throw StyleBatchError.invalidOutput }
         let track = try PortraitSkinMask.encodeLiveTrack(masks)
+        var keyMaskDigest = ""
+        if let keyMask, let picture = renderer.context.createCGImage(keyMask.mask, from: keyMask.mask.extent),
+           let bytes = UIImage(cgImage: picture).pngData() {
+            try bytes.write(to: url.deletingLastPathComponent().appending(path: "LiveSkinReplay-key.png"), options: .atomic)
+            keyMaskDigest = SystemPhotos.hash(bytes)
+        }
         return ["stage":"native_live_skin_replay", "frames":times.count, "detected":detections,
-                "protected":strengths.filter { $0 > 0 }.count, "keyIndex":index, "keyTime":times[index],
+                "keyMaskSHA256":keyMaskDigest, "references":references.count, "opticallyTracked":recovered, "protected":strengths.filter { $0 > 0 }.count, "keyIndex":index, "keyTime":times[index],
                 "strengths":strengths, "matteSamples":track == nil ? 0 : masks.count]
     }
 

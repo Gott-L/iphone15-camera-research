@@ -1005,7 +1005,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             motionSource = root.appending(path: "rendered.mov")
                             let tracker = LiveSkinTracker()
                             var nearestDistance = Double.infinity
-                            var protectedFrames = 0, detectedFrames = 0
+                            let references = look.protectsSkin ? await LiveFaceReference.collect(in: movie.url) : []
+                            var protectedFrames = 0, detectedFrames = 0, trackedFrames = 0
                             var lastStrength: Double?
                             var maxStrengthStep = 0.0
                             var frameIndex = 0
@@ -1015,9 +1016,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                 var liveSkin: LiveSkinProtection?
                                 if look.protectsSkin, time.isFinite {
                                     let displayed = CIImage(cvPixelBuffer: input).transformed(by: transform)
-                                    let observation = renderer.skinObservation(displayed)
+                                    let (observation, followed) = renderer.movieSkin(displayed, time: time, references: references)
                                     liveSkin = tracker.update(observation, at: time)
-                                    if observation != nil { detectedFrames += 1 }
+                                    if followed { trackedFrames += 1 } else if observation != nil { detectedFrames += 1 }
                                     let strength = liveSkin?.strength ?? 0
                                     if strength > 0 { protectedFrames += 1 }
                                     if let lastStrength { maxStrengthStep = max(maxStrengthStep, abs(strength - lastStrength)) }
@@ -1035,7 +1036,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                 frameIndex += 1
                             }
                             NativeLabLog.write(["stage":"native_live_skin_motion","cast":look.cast,
-                                                "faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
+                                                "opticallyTracked":trackedFrames,"faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
                                                 "maxStrengthStep":maxStrengthStep,"coverStrength":keySkin?.strength ?? 0,
                                                 "coverFrameOffsetSeconds":nearestDistance.isFinite ? nearestDistance : -1])
                             try renderedMovie.write(to: motionSource, options: .atomic)
@@ -1460,7 +1461,7 @@ private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSam
                 self.previewSkinDetector.reset()
                 self.analyzedGeneration = generation
             }
-            let observation = self.previewSkinDetector.observe(image)
+            let observation = self.previewSkinDetector.observeStream(image, at: time)
             let protection = self.skinTracker.update(observation, at: time)
             self.lock.withLock {
                 if self.skinGeneration == generation { self.skinResult = (time, protection) }
