@@ -11,6 +11,16 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testMovieTrackRotationMapsCoreImagePixelsToDisplayedCoordinates() {
+        let size = CGSize(width: 400, height: 300)
+        let track = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 300, ty: 0)
+        let transform = CameraStyleRendering.coreImageDisplayTransform(size: size, track: track)
+        // Stored top-left becomes the displayed top-right when rotated clockwise.
+        XCTAssertEqual(CGPoint(x: 0, y: 300).applying(transform), CGPoint(x: 300, y: 400))
+        XCTAssertEqual(CGPoint(x: 400, y: 0).applying(transform), .zero)
+        XCTAssertEqual(CameraStyleRendering.coreImageDisplayTransform(size: size, track: .identity), .identity)
+    }
+
     func testLiveSkinTrackKeepsMovingMasksAndOriginalMedia() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
             withExtension: "mov", subdirectory: "Fixtures"))

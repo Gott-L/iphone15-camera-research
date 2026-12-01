@@ -57,7 +57,7 @@ public enum PortraitSkinMask {
         let faces = trackedFace.map { [PeopleDetection.storedFace(box: $0, yaw: nil, roll: nil, irot: 0)] } ?? []
         guard case let .success(matte) = PeopleDetection.estimate(
             upright: image, irot: 0, width: image.width, height: image.height, faces: faces,
-            matteEdge: 224, quality: .fast
+            matteEdge: 224, quality: .fast, facialOnly: true
         ), matte.skin.contains(where: { $0 >= 32 }),
               let mask = PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height) else { return nil }
         let face = matte.faces.count == 1 ? matte.faces.first : nil
@@ -161,7 +161,8 @@ enum PeopleDetection {
 
     static func estimate(upright: CGImage, irot: Int, width: Int, height: Int, faces knownFaces: [Texture.Face],
                          matteEdge: Int = matteLongEdge,
-                         quality: VNGeneratePersonSegmentationRequest.QualityLevel = .accurate) -> Result<Estimate, Failure> {
+                         quality: VNGeneratePersonSegmentationRequest.QualityLevel = .accurate,
+                         facialOnly: Bool = false) -> Result<Estimate, Failure> {
         let handler = VNImageRequestHandler(cgImage: upright, options: [:])
         var faces = knownFaces
         if faces.isEmpty {
@@ -192,7 +193,7 @@ enum PeopleDetection {
                               uprightHeight: uprightHeight, irot: irot)
         let colour = toStored(uprightColour, channels: 4, uprightWidth: uprightWidth,
                               uprightHeight: uprightHeight, irot: irot)
-        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces)
+        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces, facialOnly: facialOnly)
         return .success(Estimate(faces: faces, skin: skin, person: person, width: matteWidth, height: matteHeight))
     }
 
@@ -267,14 +268,14 @@ enum PeopleDetection {
 
     /// Skin inside the person matte: how close each pixel's chroma is to the faces' own skin
     /// colour, sampled from the middle of each face.
-    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face]) -> [UInt8] {
+    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face], facialOnly: Bool = false) -> [UInt8] {
         func chroma(_ index: Int) -> (luma: Double, cb: Double, cr: Double) {
             let r = Double(colour[index * 4]), g = Double(colour[index * 4 + 1]), b = Double(colour[index * 4 + 2])
             return (0.299 * r + 0.587 * g + 0.114 * b,
                     128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
                     128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
         }
-        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double }
+        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double; let face: Texture.Face; let medianLuma: Double }
         var models: [Model] = []
         for face in faces {
             // The middle of the box (nose and cheeks) in any orientation.
@@ -282,21 +283,28 @@ enum PeopleDetection {
             let x1 = min(width, Int((face.x + face.w * 0.18) * Double(width)))
             let y0 = max(0, Int((face.y - face.h * 0.18) * Double(height)))
             let y1 = min(height, Int((face.y + face.h * 0.18) * Double(height)))
+            var luminance: [Double] = []
             var n = 0.0, sb = 0.0, sr = 0.0, qb = 0.0, qr = 0.0
             for y in y0..<max(y0, y1) {
                 for x in x0..<max(x0, x1) {
                     let index = y * width + x
                     let c = chroma(index)
                     guard c.luma > 30, c.luma < 245 else { continue }
+                    if facialOnly {
+                        guard person[index] >= 96 else { continue }
+                        luminance.append(c.luma)
+                    }
                     n += 1; sb += c.cb; sr += c.cr; qb += c.cb * c.cb; qr += c.cr * c.cr
                 }
             }
             guard n >= 16 else { continue }
             let mb = sb / n, mr = sr / n
+            luminance.sort()
             models.append(Model(
                 cb: mb, cr: mr,
                 sb: max(4, (max(0, qb / n - mb * mb)).squareRoot() * 1.5),
-                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5)
+                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5),
+                face: face, medianLuma: luminance.isEmpty ? 0 : luminance[luminance.count / 2]
             ))
         }
         var skin = [UInt8](repeating: 0, count: width * height)
@@ -307,7 +315,17 @@ enum PeopleDetection {
             var best = 0.0
             for model in models {
                 let db = (c.cb - model.cb) / model.sb, dr = (c.cr - model.cr) / model.sr
-                best = max(best, exp(-0.5 * (db * db + dr * dr)))
+                var weight = exp(-0.5 * (db * db + dr * dr))
+                if facialOnly {
+                    let f = model.face
+                    let x = (Double(index % width) + 0.5) / Double(width)
+                    let y = (Double(index / width) + 0.5) / Double(height)
+                    let radius = hypot((x - f.x) / max(0.001, f.w * 0.55), (y - f.y) / max(0.001, f.h * 0.57))
+                    let edge = min(1, max(0, (1 - radius) / 0.18))
+                    let shadow = min(1, max(0, (c.luma / max(1, model.medianLuma) - 0.28) / 0.32))
+                    weight *= edge * shadow
+                }
+                best = max(best, weight)
             }
             let likelihood = min(1, max(0, (best - 0.1) / 0.5))
             skin[index] = UInt8((likelihood * Double(person[index])).rounded())

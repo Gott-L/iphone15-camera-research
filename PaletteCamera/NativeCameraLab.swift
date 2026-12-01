@@ -1011,7 +1011,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             var maxStrengthStep = 0.0
                             var frameIndex = 0
                             let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) {
-                                input, output, pts, transform in
+                                input, output, pts, track in
+                                let source = CIImage(cvPixelBuffer: input)
+                                let transform = CameraStyleRendering.coreImageDisplayTransform(size: source.extent.size, track: track)
                                 let time = pts.seconds
                                 var liveSkin: LiveSkinProtection?
                                 if look.protectsSkin, time.isFinite {

@@ -261,6 +261,14 @@ final class CameraStyleRendering {
         skinAnalysisImage(image).flatMap(skinDetector.observe)
     }
 
+    /// AV track matrices use top-left image coordinates. Core Image uses bottom-left coordinates.
+    static func coreImageDisplayTransform(size: CGSize, track: CGAffineTransform) -> CGAffineTransform {
+        let bounds = CGRect(origin: .zero, size: size).applying(track)
+        let toTrack = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: size.height)
+        let toDisplay = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -bounds.minX, ty: bounds.maxY)
+        return toTrack.concatenating(track).concatenating(toDisplay)
+    }
+
     func movieSkin(_ image: CIImage, time: Double, references: [LiveFaceReference]) -> (PortraitSkinMask.VideoObservation?, Bool) {
         guard let frame = skinAnalysisImage(image) else { return (nil, false) }
         if let detected = skinDetector.observe(frame) { return (detected, false) }
@@ -603,8 +611,10 @@ final class CameraStyleRendering {
         var keyMask: LiveSkinProtection?, offset = Double.infinity
         var detections = 0, recovered = 0
         let references = await LiveFaceReference.collect(in: url)
-        _ = try await LinearThumbnailEncoder.renderMainVideo(videoURL: url) { input, output, pts, transform in
-            let image = CIImage(cvPixelBuffer: input).transformed(by: transform)
+        _ = try await LinearThumbnailEncoder.renderMainVideo(videoURL: url) { input, output, pts, track in
+            let source = CIImage(cvPixelBuffer: input)
+            let transform = coreImageDisplayTransform(size: source.extent.size, track: track)
+            let image = source.transformed(by: transform)
             let (observation, followed) = renderer.movieSkin(image, time: pts.seconds, references: references)
             if followed { recovered += 1 } else if observation != nil { detections += 1 }
             let skin = tracker.update(observation, at: pts.seconds)
