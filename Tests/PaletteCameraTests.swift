@@ -11,18 +11,6 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
-    func testSystemPhotosLinkAddressesTheTappedAssetInSinglePhotoMode() throws {
-        let uuid = UUID().uuidString
-        let identifier = uuid + "/L0/001"
-        let link = try XCTUnwrap(SystemPhotos.CaptureLink.libraryOneUp.url(for: identifier))
-        let components = try XCTUnwrap(URLComponents(url: link, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(components.scheme, "photos-navigation")
-        XCTAssertEqual(components.host, "contentmode")
-        XCTAssertEqual(components.queryItems?.first { $0.name == "assetuuid" }?.value, uuid)
-        XCTAssertEqual(components.queryItems?.first { $0.name == "oneUp" }?.value, "1")
-        XCTAssertNil(SystemPhotos.CaptureLink.libraryOneUp.url(for: ""))
-        XCTAssertNil(SystemPhotos.CaptureLink.libraryOneUp.url(for: "wrong/L0/001"))
-    }
     func testMovieTrackRotationMapsCoreImagePixelsToDisplayedCoordinates() {
         let size = CGSize(width: 400, height: 300)
         let track = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 300, ty: 0)

@@ -1,7 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
-@class AVCapturePhoto, AVCapturePhotoOutput, AVCapturePhotoSettings, AVCaptureVideoPreviewLayer;
+@class AVCapturePhoto, AVCapturePhotoOutput, AVCapturePhotoSettings, AVCaptureVideoPreviewLayer, PHAsset;
 
 NS_ASSUME_NONNULL_BEGIN
 @interface PaletteThumbnailStyleProbe : NSObject
@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface PaletteNativeBridge : NSObject
++ (nullable UIViewController *)photoBrowserForAsset:(PHAsset *)asset
+                                            status:(void (^)(NSString *))status NS_SWIFT_NAME(photoBrowser(for:status:));
 + (NSDictionary<NSString *, id> *)inspectCapabilitiesRequestingStyles:(BOOL)request NS_SWIFT_NAME(inspect(requestingStyles:));
 + (UIViewController *)makeController NS_SWIFT_NAME(makeController());
 + (NSDictionary<NSString *, id> *)diagnoseController:(UIViewController *)controller NS_SWIFT_NAME(diagnose(controller:));

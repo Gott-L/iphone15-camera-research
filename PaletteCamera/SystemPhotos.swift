@@ -7,32 +7,6 @@ import SwiftUI
 
 /// Photos is the shared media library. Local files are editing/recovery copies.
 enum SystemPhotos {
-    enum CaptureLink: String {
-        case libraryOneUp, cameraRollAsset, assetOneUp
-
-        func url(for identifier: String) -> URL? {
-            guard let first = identifier.components(separatedBy: "/").first,
-                  let uuid = UUID(uuidString: first) else { return nil }
-            var route = URLComponents()
-            route.scheme = "photos-navigation"
-            switch self {
-            case .libraryOneUp:
-                route.host = "contentmode"
-                route.queryItems = [.init(name: "id", value: "photos"),
-                                    .init(name: "assetuuid", value: uuid.uuidString),
-                                    .init(name: "oneUp", value: "1")]
-            case .cameraRollAsset:
-                route.host = "asset"
-                route.queryItems = [.init(name: "identifier", value: identifier),
-                                    .init(name: "albumname", value: "camera-roll")]
-            case .assetOneUp:
-                route.host = "asset"
-                route.queryItems = [.init(name: "uuid", value: uuid.uuidString),
-                                    .init(name: "oneUp", value: "1")]
-            }
-            return route.url
-        }
-    }
     static func token(_ identifier:String)->String { SHA256.hash(data:Data(identifier.utf8)).map{String(format:"%02x",$0)}.joined() }
     static func hash(_ data:Data)->String { SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined() }
     static func fingerprint(_ url:URL) throws -> [String:Any] {

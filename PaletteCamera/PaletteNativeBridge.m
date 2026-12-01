@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Photos/Photos.h>
 
 // Research adapter: loads the framework already present on this iPhone.
 // It never changes MobileGestalt, CFPreferences domains, system files or entitlements.
@@ -26,7 +27,72 @@ static BOOL PaletteUIVoid(id target, NSString *name) {
     return YES;
 }
 
+// The camera roll and Photos use the same One Up controller. Give it one
+// PhotoKit asset obtained under the app's ordinary Photos authorization.
+@protocol PaletteOneUpConstruction <NSObject>
++ (id)dataSourceWithAsset:(PHAsset *)asset;
+- (instancetype)initWithPhotosDataSource:(id)source;
+- (id)_browsingSessionCreateIfNeeded:(BOOL)create;
+- (id)assetReferenceAtIndexPath:(NSIndexPath *)indexPath;
+- (void)setCurrentAssetReference:(id)reference;
+- (instancetype)initWithBrowsingSession:(id)session;
+@end
+
+static BOOL PaletteBrowserMethod(id object, SEL action, char result, char argument) {
+    NSMethodSignature *signature = [object methodSignatureForSelector:action];
+    if (!signature || signature.numberOfArguments != 3 || signature.methodReturnType[0] != result) return NO;
+    char type = [signature getArgumentTypeAtIndex:2][0];
+    return type == argument || (argument == 'B' && type == 'c');
+}
+
 @implementation PaletteNativeBridge
++ (UIViewController *)photoBrowserForAsset:(PHAsset *)asset status:(void (^)(NSString *))status {
+    if (!asset || !NSThread.isMainThread) { status(@"missingAsset"); return nil; }
+    @try {
+        if (!NSClassFromString(@"PUOneUpViewController")) {
+            NSBundle *bundle = [NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/PhotosUIPrivate.framework"];
+            [bundle loadAndReturnError:nil];
+        }
+        Class factory = NSClassFromString(@"PXPhotoKitAssetsDataSource");
+        Class helperClass = NSClassFromString(@"PUOneUpPresentationHelper");
+        Class viewerClass = NSClassFromString(@"PUOneUpViewController");
+        if (!PaletteBrowserMethod(factory, @selector(dataSourceWithAsset:), '@', '@') ||
+            ![viewerClass isSubclassOfClass:UIViewController.class]) { status(@"frameworkUnavailable"); return nil; }
+        id wrapped = [(Class<PaletteOneUpConstruction>)factory dataSourceWithAsset:asset];
+        id source = PaletteUIObject(wrapped, @"photosDataSource");
+        id<PaletteOneUpConstruction> helper = [helperClass alloc];
+        if (!source || !PaletteBrowserMethod(helper, @selector(initWithPhotosDataSource:), '@', '@')) {
+            status(@"dataSourceUnavailable"); return nil;
+        }
+        helper = [helper initWithPhotosDataSource:source];
+        if (!PaletteBrowserMethod(helper, @selector(_browsingSessionCreateIfNeeded:), '@', 'B')) {
+            status(@"sessionUnavailable"); return nil;
+        }
+        id session = [helper _browsingSessionCreateIfNeeded:YES];
+        id model = PaletteUIObject(session, @"viewModel");
+        id<PaletteOneUpConstruction> assets = PaletteUIObject(PaletteUIObject(session, @"dataSourceManager"), @"assetsDataSource");
+        if (!PaletteBrowserMethod(assets, @selector(assetReferenceAtIndexPath:), '@', '@') ||
+            !PaletteBrowserMethod(model, @selector(setCurrentAssetReference:), 'v', '@')) {
+            status(@"assetReferencesUnavailable"); return nil;
+        }
+        id ref = [assets assetReferenceAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]];
+        id selected = PaletteUIObject(ref, @"asset");
+        if (![PaletteUIObject(selected, @"localIdentifier") isEqual:asset.localIdentifier]) {
+            status(@"selectionMismatch"); return nil;
+        }
+        [(id<PaletteOneUpConstruction>)model setCurrentAssetReference:ref];
+        id<PaletteOneUpConstruction> viewer = [viewerClass alloc];
+        if (!PaletteBrowserMethod(viewer, @selector(initWithBrowsingSession:), '@', '@')) {
+            status(@"viewerUnavailable"); return nil;
+        }
+        UIViewController *controller = (UIViewController *)[viewer initWithBrowsingSession:session];
+        status(controller ? @"matchedAsset" : @"viewerUnavailable");
+        return controller;
+    } @catch (NSException *exception) {
+        status(exception.name);
+        return nil;
+    }
+}
 + (NSDictionary *)setAutomaticSession:(BOOL)enabled controller:(UIViewController *)controller {
     @try {
         SEL setter = NSSelectorFromString(@"setAutomaticallyManagesCameraSession:");

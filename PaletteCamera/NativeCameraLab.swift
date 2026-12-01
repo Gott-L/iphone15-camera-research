@@ -25,9 +25,9 @@ struct NativeCameraLab: View {
         let id = UUID()
         let identifier: String?
         let thumbnail: UIImage?
+        let systemViewer: UIViewController?
     }
     @State private var review: Review?
-    @State private var openingCapture = false
     @State private var libraryOpenFailed = false
     @State private var nativeLiveEnabled = false
     @StateObject private var nativeLibrary = SystemPhotosModel()
@@ -217,7 +217,7 @@ struct NativeCameraLab: View {
             }
             .overlay(alignment: .bottomLeading) {
                 Button {
-                    Task { await openCapturedPhoto() }
+                    openCaptureReview()
                 } label: {
                     Group {
                         if let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail {
@@ -237,17 +237,29 @@ struct NativeCameraLab: View {
                 .padding(.leading, 22).padding(.bottom, 30)
             }
             .fullScreenCover(item: $review, onDismiss: { log(["stage":"native_review_returned"]) }) { item in
-                NavigationStack {
-                    NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button { review = nil } label: { Image(systemName: "chevron.backward") }
-                                    .accessibilityLabel("返回相机")
-                            }
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("打开相册") { Task { await openSystemLibrary() } }
-                            }
+                Group {
+                    if let viewer = item.systemViewer, let identifier = item.identifier {
+                        ApplePhotoReview(viewer: viewer, returnToCamera: { review = nil },
+                                         openLibrary: { Task { await openSystemLibrary() } },
+                                         appeared: {
+                            log(["stage":"native_review_system_viewer_visible","assetToken":SystemPhotos.token(identifier),
+                                 "controller":NSStringFromClass(type(of: viewer))])
+                        })
+                        .ignoresSafeArea()
+                    } else {
+                        NavigationStack {
+                            NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
+                                .toolbar {
+                                    ToolbarItem(placement: .topBarLeading) {
+                                        Button { review = nil } label: { Image(systemName: "chevron.backward") }
+                                            .accessibilityLabel("返回相机")
+                                    }
+                                    ToolbarItem(placement: .topBarTrailing) {
+                                        Button("打开相册") { Task { await openSystemLibrary() } }
+                                    }
+                                }
                         }
+                    }
                 }
                 .preferredColorScheme(.dark)
                 .alert("无法打开系统相册", isPresented: $libraryOpenFailed) { Button("好") {} }
@@ -289,21 +301,18 @@ struct NativeCameraLab: View {
     }
 
     @MainActor
-    private func openCapturedPhoto(using link: SystemPhotos.CaptureLink = .libraryOneUp) async {
-        guard !openingCapture else { return }
-        let item = Review(identifier: nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier,
-                          thumbnail: nativeThumbnail?.image ?? nativeLibrary.thumbnail)
-        guard let identifier = item.identifier, let url = link.url(for: identifier),
-              PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject != nil else {
-            review = item
-            return
+    private func openCaptureReview() {
+        guard review == nil else { return }
+        let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier
+        let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail
+        var viewer: UIViewController?
+        if let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+            viewer = PaletteNativeBridge.photoBrowser(for: asset) { state in
+                log(["stage":"native_review_system_selection","result":state,"assetToken":SystemPhotos.token(identifier),
+                     "isLive":asset.mediaSubtypes.contains(.photoLive)])
+            }
         }
-        openingCapture = true
-        defer { openingCapture = false }
-        let accepted = await UIApplication.shared.open(url)
-        log(["stage":"native_capture_photos_handoff","assetToken":SystemPhotos.token(identifier),
-             "route":link.rawValue,"urlAccepted":accepted])
-        if !accepted { review = item }
+        review = Review(identifier: identifier, thumbnail: image, systemViewer: viewer)
     }
 
     private func refresh() {
@@ -341,10 +350,10 @@ struct NativeCameraLab: View {
         lastCommandID = id
         UserDefaults.standard.set(id, forKey: "nativeLabLastCommandID")
         switch action {
-        case "testCaptureLink":
-            guard showNative, let variant = command["assetKey"],
-                  let link = SystemPhotos.CaptureLink(rawValue: variant) else { return }
-            Task { await openCapturedPhoto(using: link) }
+        case "testOpenCaptureReview":
+            if showNative { openCaptureReview() }
+        case "testCloseCaptureReview":
+            if review != nil { review = nil }
         case "batchStylesAudit":SystemPhotosStyleBatch.shared.audit()
         case "batchStylesPilot":SystemPhotosStyleBatch.shared.start(limit:3)
         case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
@@ -699,6 +708,44 @@ private struct NativeCameraSurface: UIViewControllerRepresentable {
         return host
     }
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) { }
+}
+
+private struct ApplePhotoReview: UIViewControllerRepresentable {
+    let viewer: UIViewController
+    let returnToCamera: () -> Void
+    let openLibrary: () -> Void
+    let appeared: () -> Void
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate {
+        let parent: ApplePhotoReview
+        let camera = UIViewController()
+        private var shown = false
+        init(_ parent: ApplePhotoReview) { self.parent = parent }
+        func navigationController(_ navigationController: UINavigationController,
+                                  didShow viewController: UIViewController, animated: Bool) {
+            if viewController === parent.viewer {
+                if !shown { shown = true; parent.appeared() }
+            } else if shown && viewController === camera { parent.returnToCamera() }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let coordinator = context.coordinator
+        coordinator.camera.navigationItem.backButtonTitle = "相机"
+        let navigation = UINavigationController(rootViewController: coordinator.camera)
+        navigation.overrideUserInterfaceStyle = .dark
+        navigation.delegate = coordinator
+        let back = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
+                                   primaryAction: UIAction { _ in returnToCamera() })
+        back.accessibilityLabel = "返回相机"
+        viewer.navigationItem.leftBarButtonItem = back
+        let library = UIBarButtonItem(title: "打开相册", primaryAction: UIAction { _ in openLibrary() })
+        viewer.navigationItem.rightBarButtonItems = (viewer.navigationItem.rightBarButtonItems ?? []) + [library]
+        navigation.pushViewController(viewer, animated: false)
+        return navigation
+    }
+    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
 }
 
 private struct NativeGalleryPhoto: View {
