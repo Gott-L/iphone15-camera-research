@@ -34,6 +34,7 @@ enum HEIF {
         let constructionMethod: Int
         let baseOffset: Int
         let extents: [Extent]
+        let dataReferenceIndex: Int
     }
 
     struct LocationTable {
@@ -146,6 +147,7 @@ enum HEIF {
                 constructionMethod = try readUInt(data, cursor, 2) & 0x0f
                 cursor += 2
             }
+            let dataReferenceIndex = try readUInt(data, cursor, 2)
             cursor += 2
             let baseOffset = baseOffsetSize > 0 ? try readUInt(data, cursor, baseOffsetSize) : 0
             cursor += baseOffsetSize
@@ -170,7 +172,8 @@ enum HEIF {
             items[itemID] = Location(
                 constructionMethod: constructionMethod,
                 baseOffset: baseOffset,
-                extents: extents
+                extents: extents,
+                dataReferenceIndex: dataReferenceIndex
             )
         }
         return LocationTable(
@@ -233,7 +236,7 @@ enum HEIF {
     }
 
     static func parseReferences(_ data: Bytes, meta: ISOBox) throws -> [Reference] {
-        let box = try findChild(metaChildren(data, meta: meta), type: "iref")
+        guard let box = try metaChildren(data, meta: meta).first(where: { $0.type == "iref" }) else { return [] }
         let version = Int(data[box.offset + box.headerSize])
         let itemIDSize = version == 0 ? 2 : 4
         var result: [Reference] = []
@@ -415,7 +418,7 @@ enum HEIF {
         for reference in references where reference.type == "dimg" {
             derivedImages[reference.from] = reference.to
         }
-        let primaryTiles = derivedImages[primary] ?? []
+        let primaryTiles = derivedImages[primary] ?? (infos[primary]?.type == "hvc1" ? [primary] : [])
         guard !primaryTiles.isEmpty else {
             throw StylePortError.invalidData("Primary image is not a grid/dimg image.")
         }
@@ -451,7 +454,7 @@ enum HEIF {
             primaryTiles: primaryTiles,
             thumbnail: thumbnail,
             hdrGrid: hdrGrid,
-            hdrTiles: hdrGrid.flatMap { derivedImages[$0] } ?? [],
+            hdrTiles: hdrGrid.map { derivedImages[$0] ?? (infos[$0]?.type == "hvc1" ? [$0] : []) } ?? [],
             linearThumbnail: linearThumbnail,
             deltaGrid: deltaGrid,
             deltaTiles: deltaGrid.flatMap { derivedImages[$0] } ?? [],
@@ -786,6 +789,57 @@ enum HEIF {
 
 // v0.5.1-v0.6.2 additions: idat items and the edits the photo's-own-graph path needs.
 extension HEIF {
+    /// Normalize only storage addresses. The original item data and associations are preserved.
+    static func styleGraphMeta(_ meta: Bytes, discovery: Discovery, needsInlineItems: Bool = true) throws -> Bytes {
+        let source = discovery.locations
+        guard source.version <= 2, source.items.count <= Int(UInt16.max),
+              discovery.infos.keys.allSatisfy({ (1...Int(UInt16.max)).contains($0) }) else {
+            throw StylePortError.invalidData("Unsupported style graph item IDs.")
+        }
+        var locations: Bytes = [1, 0, 0, 0, 0x44, 0]
+        locations += bigEndianBytes(source.items.count, count: 2)
+        for (id, item) in source.items.sorted(by: { $0.key < $1.key }) {
+            guard (1...Int(UInt16.max)).contains(id), item.dataReferenceIndex == 0,
+                  [0, 1].contains(item.constructionMethod), item.extents.count <= Int(UInt16.max) else {
+                throw StylePortError.invalidData("Unsupported style graph item location.")
+            }
+            locations += bigEndianBytes(id, count: 2)
+            locations += bigEndianBytes(item.constructionMethod, count: 2) + [0, 0]
+            locations += bigEndianBytes(item.extents.count, count: 2)
+            for extent in item.extents {
+                let (offset, overflow) = item.baseOffset.addingReportingOverflow(extent.offset)
+                guard !overflow, (0...Int(UInt32.max)).contains(offset),
+                      (0...Int(UInt32.max)).contains(extent.length) else {
+                    throw StylePortError.invalidData("Style graph item address exceeds 32 bits.")
+                }
+                locations += bigEndianBytes(offset, count: 4) + bigEndianBytes(extent.length, count: 4)
+            }
+        }
+        var references: Bytes = [0, 0, 0, 0]
+        for ref in discovery.references {
+            guard (1...Int(UInt16.max)).contains(ref.from), ref.to.count <= Int(UInt16.max),
+                  ref.to.allSatisfy({ (1...Int(UInt16.max)).contains($0) }) else {
+                throw StylePortError.invalidData("Unsupported style graph item reference.")
+            }
+            references += referenceBox(type: ref.type, from: ref.from, targets: ref.to)
+        }
+        let box = try topBox(meta, type: "meta")
+        let children = try metaChildren(meta, meta: box)
+        var body = try byteSlice(meta, box.offset + box.headerSize, 4)
+        for child in children {
+            switch child.type {
+            case "iloc": body += makeBox("iloc", payload: locations)
+            case "iref": body += makeBox("iref", payload: references)
+            default: body += try byteSlice(meta, child.offset, child.size)
+            }
+        }
+        if !children.contains(where: { $0.type == "iref" }) { body += makeBox("iref", payload: references) }
+        if needsInlineItems, !children.contains(where: { $0.type == "idat" }) {
+            body += makeBox("idat", payload: [])
+        }
+        return makeBox("meta", payload: body)
+    }
+
     /// Payload of a construction-method-1 item, which lives inside meta/idat; nil otherwise.
     static func idatItemBytes(_ data: Bytes, itemID: Int) throws -> Bytes? {
         let meta = try topBox(data, type: "meta")

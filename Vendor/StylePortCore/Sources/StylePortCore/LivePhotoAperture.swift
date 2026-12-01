@@ -64,7 +64,8 @@ extension LivePhotoVideo {
 
     /// Replace only the main video's compressed samples after baking its clean aperture.
     /// Keep coded dimensions, track transforms, timing, audio and Live Photo metadata.
-    public static func replacingMainVideo(in video: Data, with encoded: LinearThumbnail) throws -> Data {
+    public static func replacingMainVideo(in video: Data, with encoded: LinearThumbnail,
+                                         discardOldPictureSamples: Bool = false) throws -> Data {
         let target = try Movie(video.stylePortBytes)
         let main = try target.mainVideo()
         let geometry = try cleanAperture(of: video)
@@ -83,6 +84,14 @@ extension LivePhotoVideo {
         } else {
             try writeBytes(Bytes("free".utf8), into: &head, at: target.moov.offset + 4)
         }
+        if discardOldPictureSamples {
+            for range in try target.sampleRanges(main) {
+                guard range.upperBound <= head.count else {
+                    throw StylePortError.invalidData("A video sample is outside the retained media.")
+                }
+                head.replaceSubrange(range, with: repeatElement(UInt8(0), count: range.count))
+            }
+        }
         let offset = head.count + 8
         guard offset < Int(UInt32.max) else { throw StylePortError.invalidData("MOV is too large.") }
         func rebuilt(_ start: Int, _ end: Int) throws -> Bytes {
@@ -95,15 +104,19 @@ extension LivePhotoVideo {
                 case "stsd":
                     let entry = body + 8
                     let size = try readUInt(target.data, entry, 4)
-                    let extras = try siblingBoxes(target.data, from: entry + 86, to: entry + size).map { child -> Bytes in
-                        if child.type == "hvcC" { return makeBox("hvcC", payload: encoded.hvcC.stylePortBytes) }
+                    let sampleBoxes = try siblingBoxes(target.data, from: entry + 86, to: entry + size)
+                    guard sampleBoxes.contains(where: { $0.type == "hvcC" || $0.type == "avcC" }) else {
+                        throw StylePortError.invalidData("The video has no HEVC or AVC decoder configuration.")
+                    }
+                    let extras = try sampleBoxes.filter { !discardOldPictureSamples || !["dvcC","dvvC","dvwC"].contains($0.type) }.map { child -> Bytes in
+                        if child.type == "hvcC" || child.type == "avcC" { return makeBox("hvcC", payload: encoded.hvcC.stylePortBytes) }
                         if child.type == "clap" {
                             return makeBox("clap", payload: concatenated(
                                 [geometry.width, 1, geometry.height, 1, 0, 1, 0, 1].map(u32)))
                         }
                         return try byteSlice(target.data, child.offset, child.size)
                     }
-                    let visual = try byteSlice(target.data, entry + 4, 82) + concatenated(extras)
+                    let visual = Bytes("hvc1".utf8) + (try byteSlice(target.data, entry + 8, 78)) + concatenated(extras)
                     result.append(makeBox("stsd", payload: concatenated(
                         [[0,0,0,0], u32(1), u32(visual.count + 4), visual])))
                 case "stts":

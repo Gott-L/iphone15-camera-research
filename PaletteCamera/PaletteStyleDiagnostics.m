@@ -1,0 +1,433 @@
+#import "PaletteNativeBridge.h"
+#import <AVFoundation/AVFoundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <math.h>
+#import <string.h>
+#import <dlfcn.h>
+
+// Read only selectors are compile-time allowlists in callers below. No selector,
+// address, code or arbitrary preference is accepted from USB commands.
+static id PaletteRead(id object, NSString *name) {
+    if (!object) { return NSNull.null; }
+    @try {
+        SEL selector = NSSelectorFromString(name);
+        NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+        if (!signature || signature.numberOfArguments != 2) { return NSNull.null; }
+        NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+        invocation.target = object;
+        invocation.selector = selector;
+        const char *type = signature.methodReturnType;
+        if (!strchr("@BcCiIsSlLqQfd", type[0])) { return NSNull.null; }
+        [invocation invoke];
+        if (type[0] == '@') { __unsafe_unretained id value = nil; [invocation getReturnValue:&value]; return value ?: NSNull.null; }
+#define PALETTE_NUMBER(code, kind) case code: { kind value = 0; [invocation getReturnValue:&value]; return @(value); }
+        switch (type[0]) {
+            PALETTE_NUMBER('B', BOOL) PALETTE_NUMBER('c', char) PALETTE_NUMBER('C', unsigned char)
+            PALETTE_NUMBER('i', int) PALETTE_NUMBER('I', unsigned int)
+            PALETTE_NUMBER('s', short) PALETTE_NUMBER('S', unsigned short)
+            PALETTE_NUMBER('l', long) PALETTE_NUMBER('L', unsigned long)
+            PALETTE_NUMBER('q', long long) PALETTE_NUMBER('Q', unsigned long long)
+            case 'f': { float value = 0; [invocation getReturnValue:&value]; return isfinite(value) ? @(value) : NSNull.null; }
+            case 'd': { double value = 0; [invocation getReturnValue:&value]; return isfinite(value) ? @(value) : NSNull.null; }
+            default: return NSNull.null;
+        }
+#undef PALETTE_NUMBER
+    } @catch (NSException *exception) { return @{@"exception": exception.name ?: @"unknown"}; }
+}
+
+static NSDictionary *PaletteScalars(id object, NSArray<NSString *> *keys) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (NSString *name in keys) {
+        id value = PaletteRead(object, name);
+        if ([value isKindOfClass:NSNumber.class] || [value isKindOfClass:NSString.class] || value == NSNull.null) {
+            result[name] = value;
+        }
+    }
+    return result;
+}
+
+static NSDictionary *PaletteStyle(id object) {
+    if (!object || object == NSNull.null) { return @{@"present": @NO}; }
+    NSMutableDictionary *result = [PaletteScalars(object, @[@"presetType", @"castType", @"cast", @"castIntensity",
+        @"intensity", @"toneBias", @"colorBias", @"version"]) mutableCopy];
+    result[@"class"] = NSStringFromClass([object class]);
+    result[@"present"] = @YES;
+    return result;
+}
+
+static BOOL PaletteVoidMethod(id object, SEL selector, NSUInteger args) {
+    NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+    return signature && signature.numberOfArguments == args && strcmp(signature.methodReturnType, "v") == 0;
+}
+
+static char PaletteStillShutterHandlerKey;
+static IMP PaletteOriginalStillShutter;
+
+static BOOL PaletteCaptureStill(id viewfinder, SEL selector) {
+    BOOL (^handler)(void) = objc_getAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey);
+    if (NSThread.isMainThread && handler && handler()) return YES;
+    return ((BOOL (*)(id, SEL))PaletteOriginalStillShutter)(viewfinder, selector);
+}
+
+static __weak id PaletteTraceViewfinder;
+static __weak id PaletteTraceCapture;
+static __weak id PaletteTraceSession;
+static IMP PaletteOriginalViewfinder;
+static IMP PaletteOriginalCapture;
+static IMP PaletteOriginalSession;
+static BOOL PaletteTracing;
+static NSUInteger PaletteTraceCount;
+static NSDictionary *PaletteTraceInstallation;
+
+static void PaletteTraceEvent(NSString *method, id style) {
+    @synchronized(PaletteStyleDiagnostics.class) {
+        if (!PaletteTracing || PaletteTraceCount >= 240) { return; }
+        PaletteTraceCount++;
+        NSDictionary *event = @{@"stage": @"native_style_call", @"method": method,
+            @"argument": PaletteStyle(style), @"eventNumber": @(PaletteTraceCount),
+            @"timestamp": [NSISO8601DateFormatter.new stringFromDate:NSDate.date],
+            @"appBuild": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"unknown"};
+        static dispatch_queue_t queue;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ queue = dispatch_queue_create("local.palette.style-trace", DISPATCH_QUEUE_SERIAL); });
+        dispatch_async(queue, ^{
+            NSURL *directory = [[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject
+                URLByAppendingPathComponent:@"NativeCameraLab" isDirectory:YES];
+            [NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+            NSData *data = [NSJSONSerialization dataWithJSONObject:event options:NSJSONWritingSortedKeys error:nil];
+            [data writeToURL:[directory URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".json"]]
+                options:NSDataWritingAtomic error:nil];
+        });
+    }
+}
+
+static void PaletteViewfinderUpdate(id object, SEL selector) {
+    IMP original = PaletteOriginalViewfinder;
+    if (object == PaletteTraceViewfinder) { PaletteTraceEvent(@"_updateSmartStyleOnSession", nil); }
+    ((void (*)(id, SEL))original)(object, selector);
+}
+static void PaletteCaptureUpdate(id object, SEL selector, id style) {
+    IMP original = PaletteOriginalCapture;
+    if (object == PaletteTraceCapture) { PaletteTraceEvent(@"changeToSmartStyle:", style); }
+    ((void (*)(id, SEL, id))original)(object, selector, style);
+}
+static void PaletteSessionUpdate(id object, SEL selector, id style) {
+    IMP original = PaletteOriginalSession;
+    if (object == PaletteTraceSession) { PaletteTraceEvent(@"setSmartStyle:", style); }
+    ((void (*)(id, SEL, id))original)(object, selector, style);
+}
+
+// Keys/types/lengths only: never log scene pixels, location, EXIF values or identities.
+static NSDictionary *PaletteInputSummary(id value) {
+    NSMutableArray *fields = NSMutableArray.new;
+    NSArray *matches = @[@"GlobalToneCurve", @"SmartStyle", @"SemanticStyle", @"LinearMetadata", @"LTM", @"Gain", @"PersonMask", @"SkinMask", @"SkyMask", @"Brightness", @"FaceBasedGlobalExposureBoost"];
+    __block NSUInteger visited = 0;
+    __block void (^scan)(id, NSString *, NSUInteger);
+    scan = ^(id current, NSString *prefix, NSUInteger depth) {
+        if (![current isKindOfClass:NSDictionary.class] || depth > 5 || visited >= 2048) { return; }
+        for (id key in current) {
+            if (visited++ >= 2048) { break; }
+            if (![key isKindOfClass:NSString.class]) { continue; }
+            id item = current[key];
+            NSString *path = [prefix stringByAppendingString:key];
+            BOOL matched = NO;
+            for (NSString *fragment in matches) { if ([key rangeOfString:fragment options:NSCaseInsensitiveSearch].location != NSNotFound) { matched = YES; break; } }
+            if (matched && fields.count < 128) {
+                NSMutableDictionary *entry = [@{@"path":path, @"class":NSStringFromClass([item class])} mutableCopy];
+                if ([item isKindOfClass:NSData.class]) { entry[@"bytes"] = @([item length]); }
+                if ([item isKindOfClass:NSArray.class] || [item isKindOfClass:NSDictionary.class]) { entry[@"count"] = @([item count]); }
+                [fields addObject:entry];
+            }
+            scan(item, [path stringByAppendingString:@"/"], depth + 1);
+        }
+    };
+    scan(value, @"", 0);
+    scan = nil; // Release recursive block cycle.
+    return @{@"present":@([value isKindOfClass:NSDictionary.class]), @"fields":fields, @"visited":@(visited)};
+}
+
+@implementation PaletteStyleDiagnostics
++ (NSDictionary *)inspectPhoto:(AVCapturePhoto *)photo {
+    id privateMetadata = PaletteRead(photo, @"privateClientMetadata");
+    BOOL privatePresent = privateMetadata && privateMetadata != NSNull.null;
+    // AVCapturePhotoPrivateClientMetadata is an object, not NSDictionary. An
+    // unsupported summary must not be reported as absence of that object.
+    NSDictionary *privateReport = @{@"present":@(privatePresent),
+        @"class":privatePresent ? NSStringFromClass([privateMetadata class]) : @"nil",
+        @"inferenceAttachments":PaletteInputSummary(PaletteRead(privateMetadata, @"inferenceAttachments")),
+        @"detectedObjectInfo":PaletteInputSummary(PaletteRead(privateMetadata, @"detectedObjectInfo"))};
+    id internal = PaletteRead(photo, @"internal");
+    id rawMetadata = nil;
+    if ([NSStringFromClass([internal class]) isEqualToString:@"AVCapturePhotoInternal"]) {
+        Ivar ivar = class_getInstanceVariable([internal class], "metadata");
+        const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+        if (type && type[0] == '@') { rawMetadata = object_getIvar(internal, ivar); }
+    }
+    NSMutableArray *mattes = NSMutableArray.new;
+    for (AVSemanticSegmentationMatteType type in @[AVSemanticSegmentationMatteTypeSkin, AVSemanticSegmentationMatteTypeHair, AVSemanticSegmentationMatteTypeTeeth, AVSemanticSegmentationMatteTypeGlasses]) {
+        AVSemanticSegmentationMatte *matte = [photo semanticSegmentationMatteForType:type];
+        if (matte) { [mattes addObject:@{@"type":type,@"width":@(CVPixelBufferGetWidth(matte.mattingImage)),@"height":@(CVPixelBufferGetHeight(matte.mattingImage))}]; }
+    }
+    CVPixelBufferRef pixel=photo.pixelBuffer;
+    NSDictionary *pixelMetadata=pixel ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(pixel,kCVAttachmentMode_ShouldPropagate))) : @{};
+    NSDictionary *pixelLocalMetadata=pixel ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(pixel,kCVAttachmentMode_ShouldNotPropagate))) : @{};
+    return @{@"pixelMetadata":pixelMetadata, @"pixelNonPropagatingMetadata":pixelLocalMetadata, @"stage":@"native_photo_input", @"captureID":[@(photo.resolvedSettings.uniqueID) stringValue],
+        @"semanticMattes":mattes, @"publicMetadata":PaletteInputSummary(photo.metadata), @"privateMetadata":privateReport, @"internalMetadata":PaletteInputSummary(rawMetadata),
+        @"hasPixelBuffer":@(photo.pixelBuffer != NULL), @"hasPreviewPixelBuffer":@(photo.previewPixelBuffer != NULL),
+        @"hasDepth":@(photo.depthData != nil), @"hasPortraitMatte":@(photo.portraitEffectsMatte != nil),
+        @"scope":@"Actual capture metadata only; no donor auxiliaries, metadata values or image pixels exported"};
+}
+
++ (NSDictionary *)inspectSample:(CMSampleBufferRef)sample {
+    NSMutableDictionary *media = NSMutableDictionary.new;
+    BOOL matchingOS = [NSProcessInfo.processInfo.operatingSystemVersionString containsString:@"23C55"];
+    CFTypeRef attached = CMGetAttachment(sample, CFSTR("AttachedMedia"), NULL);
+    NSDictionary *dictionary = attached && CFGetTypeID(attached)==CFDictionaryGetTypeID() ? (__bridge NSDictionary *)attached : nil;
+    NSMutableArray *observedKeys=NSMutableArray.new;
+    for (id key in dictionary) { if([key isKindOfClass:NSString.class] && [key length]<=160 && observedKeys.count<128)[observedKeys addObject:key]; }
+    for (NSString *suffix in @[@"LTMThumbnail", @"PreLTMThumbnail", @"SmartStyleStreamingUnstyledThumbnail", @"SmartStyleStreamingLinearThumbnail", @"SmartStyleStreamingLearnedCoefficients", @"HumanFullBodiesMask", @"HumanSkinsMask", @"SkyMask", @"PostColorProcessingThumbnail", @"WeightSegmentMap"]) {
+        id object = dictionary[suffix];
+        const void *item = object ? (__bridge CFTypeRef)object : NULL;
+        NSMutableDictionary *entry = [@{@"keyResolved":@YES, @"present":@(item!=NULL),
+            @"resolution":@"literal dictionary key; negative applies only to this sample attachment"} mutableCopy];
+        if (item) {
+            CFTypeID type = CFGetTypeID(item);
+            CVPixelBufferRef pixel = NULL;
+            entry[@"typeID"] = @(type);
+            if (type == CMSampleBufferGetTypeID()) { pixel = CMSampleBufferGetImageBuffer((CMSampleBufferRef)item); }
+            if (type == CVPixelBufferGetTypeID()) { pixel = (CVPixelBufferRef)item; }
+            if (pixel) { entry[@"width"] = @(CVPixelBufferGetWidth(pixel)); entry[@"height"] = @(CVPixelBufferGetHeight(pixel)); entry[@"pixelFormat"] = @(CVPixelBufferGetPixelFormatType(pixel)); }
+            if (type == CFDataGetTypeID()) { entry[@"bytes"] = @(CFDataGetLength(item)); }
+            if (type == CFDictionaryGetTypeID()) { entry[@"metadata"] = PaletteInputSummary((__bridge id)item); }
+        }
+        media[suffix] = entry;
+    }
+    return @{@"stage":@"native_attached_media_input", @"matchingStaticEvidence":@(matchingOS),
+        @"readMethod":@"CMGetAttachment AttachedMedia dictionary", @"attachedMediaDictionaryPresent":@(dictionary!=nil),
+        @"observedKeys":observedKeys, @"media":media,
+        @"sampleMetadata":PaletteInputSummary(CFBridgingRelease(CMCopyDictionaryOfAttachments(kCFAllocatorDefault,sample,kCMAttachmentMode_ShouldPropagate))),
+        @"pixelMetadata":CMSampleBufferGetImageBuffer(sample) ? PaletteInputSummary(CFBridgingRelease(CVBufferCopyAttachments(CMSampleBufferGetImageBuffer(sample),kCVAttachmentMode_ShouldPropagate))) : @{},
+        @"limitation":@"This sample's attachments only; absence here is not absence inside ISP"};
+}
+
++ (AVCaptureVideoPreviewLayer *)previewForController:(UIViewController *)controller {
+    id layer = PaletteRead(PaletteRead(controller, @"captureController"), @"videoPreviewLayer");
+    return [layer isKindOfClass:AVCaptureVideoPreviewLayer.class] ? layer : nil;
+}
+
++ (BOOL)setStillShutterHandler:(BOOL (^)(void))handler controller:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    Class cls = NSClassFromString(@"CAMViewfinderViewController");
+    if (!cls || ![viewfinder isKindOfClass:cls]) return NO;
+    if (!handler) {
+        objc_setAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return YES;
+    }
+    // The native controller has already resolved photo mode and countdown at this point.
+    SEL selector = NSSelectorFromString(@"_captureStillImageWithCurrentSettings");
+    Method method = class_getInstanceMethod(cls, selector);
+    NSMethodSignature *signature = [viewfinder methodSignatureForSelector:selector];
+    if (!method || signature.numberOfArguments != 2 ||
+        strcmp(signature.methodReturnType, @encode(BOOL)) != 0 ||
+        [viewfinder methodForSelector:selector] != method_getImplementation(method)) return NO;
+    if (!PaletteOriginalStillShutter) {
+        PaletteOriginalStillShutter = method_getImplementation(method);
+        method_setImplementation(method, (IMP)PaletteCaptureStill);
+    }
+    if (method_getImplementation(method) != (IMP)PaletteCaptureStill) return NO;
+    objc_setAssociatedObject(viewfinder, &PaletteStillShutterHandlerKey, handler, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return YES;
+}
+
++ (NSDictionary *)selectedLook:(UIViewController *)controller {
+    id style = PaletteRead(PaletteRead(controller, @"viewfinderViewController"), @"_currentSmartStyle");
+    NSDictionary *values = PaletteStyle(style);
+    NSNumber *cast = values[@"castType"];
+    if (![cast isKindOfClass:NSNumber.class]) return nil;
+    Class cls = NSClassFromString(@"CAMCaptureConversions");
+    SEL selector = NSSelectorFromString(@"AVSmartStyleCastTypeForCEKCastType:");
+    NSMethodSignature *sig = [cls methodSignatureForSelector:selector];
+    if (sig.numberOfArguments == 3 && sig.methodReturnType[0] == '@' &&
+        strchr("qQ", [sig getArgumentTypeAtIndex:2][0])) {
+        @try {
+            id name = ((id (*)(id,SEL,NSInteger))objc_msgSend)(cls,selector,cast.integerValue);
+            for (NSString *key in @[@"Standard",@"WarmAuthentic",@"GoldWarm",@"Cool",@"Colorful",@"StarkBW",@"LongGray",@"Earthy",@"Neutral",@"BlushWarm",@"BrightPop",@"CloudCover",@"DreamyHues",@"TanWarm",@"UrbanCool"]) {
+                NSString *symbol = [@"AVSmartStyleCastType" stringByAppendingString:key];
+                void *address = dlsym(RTLD_DEFAULT,symbol.UTF8String);
+                NSString * __unsafe_unretained *constant = (NSString * __unsafe_unretained *)address;
+                if ((constant && [*constant isEqual:name]) ||
+                    ([name isKindOfClass:NSString.class] && [name caseInsensitiveCompare:key] == NSOrderedSame)) {
+                    NSMutableDictionary *result = values.mutableCopy;
+                    result[@"name"] = key;
+                    return result;
+                }
+            }
+        } @catch (__unused NSException *exception) {}
+    }
+    // Some iOS 26 CameraUI casts do not have matching exported AVFoundation names.
+    // Keep this fallback limited to the observed CEK cast and preset pairs.
+    NSNumber *preset = values[@"presetType"];
+    NSString *fallback = nil;
+    if ([cast isEqual:@0] && [preset isEqual:@1]) fallback = @"Standard";
+    if ([cast isEqual:@6] && [preset isEqual:@7]) fallback = @"Neutral";
+    if (fallback) {
+        NSMutableDictionary *result = values.mutableCopy;
+        result[@"name"] = fallback;
+        return result;
+    }
+    return nil;
+}
+
++ (BOOL)stylePickerReadyForController:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id completed = PaletteRead(viewfinder, @"_completedInitialConfiguration");
+    id configuring = PaletteRead(viewfinder, @"_isReconfiguring");
+    id pending = PaletteRead(viewfinder, @"_hasInFlightConfiguration");
+    return [completed isEqual:@YES] && [configuring isEqual:@NO] && [pending isEqual:@NO];
+}
+
++ (NSInteger)resolvedLivePhotoMode:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id value = PaletteRead(viewfinder, @"_resolvedLivePhotoMode");
+    return [value isKindOfClass:NSNumber.class] ? [value integerValue] : -1;
+}
+
++ (BOOL)portraitEffectSelected:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    if ([PaletteRead(viewfinder, @"_shouldUsePhotoModePortraitEffect") isEqual:@YES]) return YES;
+    id preview = PaletteRead(viewfinder, @"_previewViewController");
+    return [PaletteRead(preview, @"_isPortraitEffectActive") isEqual:@YES];
+}
+
++ (NSInteger)resolvedCaptureFlashMode:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id mode = PaletteRead(viewfinder, @"_resolvedFlashMode");
+    if (![mode isKindOfClass:NSNumber.class]) return -1;
+    Class cls = NSClassFromString(@"CAMCaptureConversions");
+    SEL convert = NSSelectorFromString(@"captureFlashModeForFlashMode:");
+    NSMethodSignature *signature = [cls methodSignatureForSelector:convert];
+    if (!signature || signature.numberOfArguments != 3 ||
+        strcmp(signature.methodReturnType, @encode(NSInteger)) != 0 ||
+        strcmp([signature getArgumentTypeAtIndex:2], @encode(NSInteger)) != 0) return -1;
+    NSInteger value = ((NSInteger (*)(id,SEL,NSInteger))objc_msgSend)(cls, convert, [mode integerValue]);
+    return (value == AVCaptureFlashModeOn || value == AVCaptureFlashModeOff || value == AVCaptureFlashModeAuto) ? value : -1;
+}
+
++ (NSDictionary *)inspectController:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    id capture = PaletteRead(controller, @"captureController");
+    id layer = PaletteRead(capture, @"videoPreviewLayer");
+    AVCaptureSession *session = [layer isKindOfClass:AVCaptureVideoPreviewLayer.class] ? ((AVCaptureVideoPreviewLayer *)layer).session : nil;
+    NSMutableDictionary *report = [@{@"stage": @"native_style_pipeline",
+        @"viewfinderGates": PaletteScalars(viewfinder, @[@"_isReconfiguring", @"_hasInFlightConfiguration", @"_completedInitialConfiguration",
+            @"_currentSemanticStyleSupport", @"_selectedSemanticStyleIndex", @"_smartStyleSystemStyleIndex"]),
+        @"currentUIStyle": PaletteStyle(PaletteRead(viewfinder, @"_currentSmartStyle")),
+        @"styleForPreview": PaletteStyle(PaletteRead(viewfinder, @"_semanticStyleForPreview")),
+        @"styleForCapture": PaletteStyle(PaletteRead(viewfinder, @"_semanticStyleForCapture")),
+        @"sessionGates": PaletteScalars(session, @[@"_getSmartStyleRenderingSupported", @"smartStyleRenderingEnabled",
+            @"smartStyleControlMode", @"isApplicationOptedOutByDefaultToSmartStyles", @"isBeingConfigured"]),
+        @"requestedSessionStyle": PaletteStyle(PaletteRead(session, @"smartStyle")),
+        @"activeSessionStyle": PaletteStyle(PaletteRead(session, @"activeSmartStyle"))} mutableCopy];
+    NSMutableArray *inputs = [NSMutableArray array];
+    for (AVCaptureInput *input in session.inputs) {
+        if (![input isKindOfClass:AVCaptureDeviceInput.class]) { continue; }
+        AVCaptureDevice *device = ((AVCaptureDeviceInput *)input).device;
+        if (![device hasMediaType:AVMediaTypeVideo]) { continue; }
+        CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);
+        [inputs addObject:@{@"deviceType": device.deviceType, @"virtual": @(device.isVirtualDevice), @"zoom": @(device.videoZoomFactor),
+            @"formatWidth": @(size.width), @"formatHeight": @(size.height),
+            @"formatGates": PaletteScalars(device.activeFormat, @[@"isSmartStyleRenderingSupported", @"isSemanticStyleRenderingSupported", @"isPhotoFormat"]),
+            @"deviceGates": PaletteScalars(device, @[@"imageControlMode"])}];
+    }
+    report[@"inputs"] = inputs;
+    report[@"sessionRuntimeClass"] = session ? NSStringFromClass(object_getClass(session)) : @"nil";
+    @synchronized(self) {
+        report[@"traceInstallation"] = PaletteTraceInstallation ?: @{};
+        report[@"tracingEnabled"] = @(PaletteTracing);
+    }
+    report[@"limitation"] = @"Getter values and trace calls are not proof of rendered pixel changes";
+    return report;
+}
+
++ (NSDictionary *)inventory {
+    AVCaptureDeviceDiscoverySession *discovery = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:
+        @[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeBuiltInUltraWideCamera, AVCaptureDeviceTypeBuiltInDualWideCamera]
+        mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+    NSMutableArray *devices = [NSMutableArray array];
+    for (AVCaptureDevice *device in discovery.devices) {
+        NSUInteger supported = 0, semantic = 0, readable = 0;
+        NSMutableArray *examples = [NSMutableArray array];
+        for (AVCaptureDeviceFormat *format in device.formats) {
+            id smart = PaletteRead(format, @"isSmartStyleRenderingSupported");
+            id old = PaletteRead(format, @"isSemanticStyleRenderingSupported");
+            if ([smart isKindOfClass:NSNumber.class]) {
+                readable++;
+                if ([smart boolValue]) {
+                    supported++;
+                    if (examples.count < 12) {
+                        CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+                        [examples addObject:@{@"width": @(size.width), @"height": @(size.height)}];
+                    }
+                }
+            }
+            if ([old isKindOfClass:NSNumber.class] && [old boolValue]) { semantic++; }
+        }
+        [devices addObject:@{@"deviceType": device.deviceType, @"position": @(device.position), @"virtual": @(device.isVirtualDevice),
+            @"formatCount": @(device.formats.count), @"smartStyleGetterReadableCount": @(readable),
+            @"smartStyleSupportedFormatCount": @(supported), @"semanticStyleSupportedFormatCount": @(semantic),
+            @"supportedExamples": examples}];
+    }
+    return @{@"stage": @"style_format_inventory", @"devices": devices,
+        @"scope": @"Read only; no format overrides or forced capability bits"};
+}
+
++ (NSDictionary *)refreshController:(UIViewController *)controller {
+    id viewfinder = PaletteRead(controller, @"viewfinderViewController");
+    SEL selector = NSSelectorFromString(@"_updateSmartStyleOnSession");
+    if (!PaletteVoidMethod(viewfinder, selector, 2)) { return @{@"result": @"typed update method unavailable"}; }
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(viewfinder, selector);
+        return @{@"stage": @"native_style_sync", @"result": @"native update requested; original format gates retained"};
+    } @catch (NSException *exception) { return @{@"exception": exception.reason ?: exception.name}; }
+}
+
++ (void)startTracingController:(UIViewController *)controller {
+    [self stopTracing];
+    PaletteTraceViewfinder = PaletteRead(controller, @"viewfinderViewController");
+    PaletteTraceCapture = PaletteRead(controller, @"captureController");
+    id layer = PaletteRead(PaletteTraceCapture, @"videoPreviewLayer");
+    PaletteTraceSession = [layer isKindOfClass:AVCaptureVideoPreviewLayer.class] ? ((AVCaptureVideoPreviewLayer *)layer).session : nil;
+    struct { const char *className; const char *method; IMP hook; IMP *original; NSUInteger arguments; } hooks[] = {
+        {"CAMViewfinderViewController", "_updateSmartStyleOnSession", (IMP)PaletteViewfinderUpdate, &PaletteOriginalViewfinder, 2},
+        {"CUCaptureController", "changeToSmartStyle:", (IMP)PaletteCaptureUpdate, &PaletteOriginalCapture, 3},
+        {"AVCaptureSession", "setSmartStyle:", (IMP)PaletteSessionUpdate, &PaletteOriginalSession, 3}};
+    NSMutableDictionary *installation = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < 3; i++) {
+        Class cls = NSClassFromString(@(hooks[i].className));
+        SEL selector = NSSelectorFromString(@(hooks[i].method));
+        Method method = class_getInstanceMethod(cls, selector);
+        NSMethodSignature *signature = method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+        installation[@(hooks[i].method)] = @{@"installed": @NO,
+            @"encoding": method ? @(method_getTypeEncoding(method)) : @"missing"};
+        if (!signature || signature.numberOfArguments != hooks[i].arguments || strcmp(signature.methodReturnType, "v") != 0) { continue; }
+        if (hooks[i].arguments == 3 && strcmp([signature getArgumentTypeAtIndex:2], "@") != 0) { continue; }
+        *hooks[i].original = method_getImplementation(method);
+        method_setImplementation(method, hooks[i].hook);
+        installation[@(hooks[i].method)] = @{@"installed": @YES, @"encoding": @(method_getTypeEncoding(method))};
+    }
+    @synchronized(self) { PaletteTraceInstallation = installation; PaletteTraceCount = 0; PaletteTracing = YES; }
+}
+
++ (void)stopTracing {
+    @synchronized(self) { PaletteTracing = NO; }
+    struct { const char *className; const char *method; IMP hook; IMP original; } hooks[] = {
+        {"CAMViewfinderViewController", "_updateSmartStyleOnSession", (IMP)PaletteViewfinderUpdate, PaletteOriginalViewfinder},
+        {"CUCaptureController", "changeToSmartStyle:", (IMP)PaletteCaptureUpdate, PaletteOriginalCapture},
+        {"AVCaptureSession", "setSmartStyle:", (IMP)PaletteSessionUpdate, PaletteOriginalSession}};
+    for (NSUInteger i = 0; i < 3; i++) {
+        Method method = class_getInstanceMethod(NSClassFromString(@(hooks[i].className)), NSSelectorFromString(@(hooks[i].method)));
+        if (method && hooks[i].original && method_getImplementation(method) == hooks[i].hook) { method_setImplementation(method, hooks[i].original); }
+    }
+}
+@end

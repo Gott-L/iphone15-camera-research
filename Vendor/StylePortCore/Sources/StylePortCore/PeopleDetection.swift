@@ -6,6 +6,76 @@ import ImageIO
 import UniformTypeIdentifiers
 import Vision
 
+public enum PortraitSkinMask {
+    /// One mask per pair of stored video frames. Missing observations stay black.
+    public static func encodeLiveTrack(_ masks: [CGImage?]) throws -> LivePhotoVideo.SkinMatteTrack? {
+        guard masks.contains(where: { $0 != nil }) else { return nil }
+        let width = 256, height = 192
+        var configuration: Data?
+        var black: Data?
+        var samples: [Data] = []
+        for mask in masks {
+            if mask == nil, let black { samples.append(black); continue }
+            let pixels: [UInt8]
+            if let mask {
+                guard mask.width == width, mask.height == height,
+                      let values = PeopleDetection.pixels(of: mask, width: width, height: height, channels: 1) else {
+                    throw StylePortError.invalidData("Unexpected Live Photo skin matte dimensions.")
+                }
+                pixels = values
+            } else {
+                pixels = [UInt8](repeating: 0, count: width * height)
+            }
+            guard let encoded = PeopleDetection.encodeMatte(pixels, width: width, height: height) else {
+                throw StylePortError.invalidData("Could not encode the Live Photo skin matte.")
+            }
+            let box = Data(encoded.hvcC)
+            if let configuration, configuration != box {
+                throw StylePortError.invalidData("Inconsistent HEVC configuration between Live Photo skin masks.")
+            }
+            configuration = box
+            let sample = Data(encoded.payload)
+            if mask == nil { black = sample }
+            samples.append(sample)
+        }
+        guard let configuration else { return nil }
+        return .init(samples: samples, configurationBox: configuration)
+    }
+
+    public struct VideoObservation {
+        public let mask: CGImage
+        /// The only face, when there is exactly one, with a bottom-left origin.
+        public let face: CGRect?
+
+        public init(mask: CGImage, face: CGRect?) {
+            self.mask = mask
+            self.face = face
+        }
+    }
+
+    public static func observeVideoFrame(_ image: CGImage, trackedFace: CGRect? = nil) -> VideoObservation? {
+        let faces = trackedFace.map { [PeopleDetection.storedFace(box: $0, yaw: nil, roll: nil, irot: 0)] } ?? []
+        guard case let .success(matte) = PeopleDetection.estimate(
+            upright: image, irot: 0, width: image.width, height: image.height, faces: faces,
+            matteEdge: 224, quality: .fast, facialOnly: true
+        ), matte.skin.contains(where: { $0 >= 32 }),
+              let mask = PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height) else { return nil }
+        let face = matte.faces.count == 1 ? matte.faces.first : nil
+        return VideoObservation(mask: mask, face: face.map {
+            CGRect(x: $0.x - $0.w / 2, y: 1 - $0.y - $0.h / 2, width: $0.w, height: $0.h)
+        })
+    }
+
+    /// Returns an upright, feathered estimate based on the subject's own facial colors.
+    public static func estimate(in data: Data) -> CGImage? {
+        guard let image = PeopleDetection.uprightImage(data.stylePortBytes),
+              case let .success(matte) = PeopleDetection.estimate(
+                upright: image, irot: 0, width: image.width, height: image.height, faces: []
+              ) else { return nil }
+        return PeopleDetection.grayImage(matte.skin, width: matte.width, height: matte.height)
+    }
+}
+
 /// Experimental, off by default (`StylePortOptions.detectPeople`): what Soft Skin needs, for a
 /// photo that lacks Apple's own people data. Apple's Vision framework finds the faces and the
 /// person matte on the device, and a skin matte is estimated from each face's colour inside the
@@ -68,6 +138,31 @@ enum PeopleDetection {
                                          known: knownFaces)
         }
         #endif
+        switch estimate(upright: upright, irot: irot, width: width, height: height, faces: knownFaces) {
+        case let .failure(error): return .failure(error)
+        case let .success(estimate):
+            guard let skin = encodeMatte(estimate.skin, width: estimate.width, height: estimate.height) else {
+                return .failure(.skinEncoding)
+            }
+            guard let person = encodeMatte(estimate.person, width: estimate.width, height: estimate.height) else {
+                return .failure(.personEncoding)
+            }
+            return .success(Found(faces: estimate.faces, skin: skin, person: person))
+        }
+    }
+
+    struct Estimate {
+        let faces: [Texture.Face]
+        let skin: [UInt8]
+        let person: [UInt8]
+        let width: Int
+        let height: Int
+    }
+
+    static func estimate(upright: CGImage, irot: Int, width: Int, height: Int, faces knownFaces: [Texture.Face],
+                         matteEdge: Int = matteLongEdge,
+                         quality: VNGeneratePersonSegmentationRequest.QualityLevel = .accurate,
+                         facialOnly: Bool = false) -> Result<Estimate, Failure> {
         let handler = VNImageRequestHandler(cgImage: upright, options: [:])
         var faces = knownFaces
         if faces.isEmpty {
@@ -83,12 +178,12 @@ enum PeopleDetection {
         guard !faces.isEmpty else { return .failure(.noFace) }
 
         let segmentation = VNGeneratePersonSegmentationRequest()
-        segmentation.qualityLevel = .accurate
+        segmentation.qualityLevel = quality
         segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
         guard (try? handler.perform([segmentation])) != nil,
               let mask = segmentation.results?.first?.pixelBuffer else { return .failure(.segmentation) }
 
-        let (matteWidth, matteHeight) = matteSize(width: width, height: height)
+        let (matteWidth, matteHeight) = matteSize(width: width, height: height, longEdge: matteEdge)
         let turned = irot % 180 != 0
         let (uprightWidth, uprightHeight) = turned ? (matteHeight, matteWidth) : (matteWidth, matteHeight)
         guard let uprightPerson = grayPixels(of: mask, width: uprightWidth, height: uprightHeight),
@@ -98,22 +193,18 @@ enum PeopleDetection {
                               uprightHeight: uprightHeight, irot: irot)
         let colour = toStored(uprightColour, channels: 4, uprightWidth: uprightWidth,
                               uprightHeight: uprightHeight, irot: irot)
-        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces)
-        guard let skinSource = encodeMatte(skin, width: matteWidth, height: matteHeight) else {
-            return .failure(.skinEncoding)
-        }
-        guard let personSource = encodeMatte(person, width: matteWidth, height: matteHeight) else {
-            return .failure(.personEncoding)
-        }
-        return .success(Found(faces: faces, skin: skinSource, person: personSource))
+        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces, facialOnly: facialOnly)
+        return .success(Estimate(faces: faces, skin: skin, person: person, width: matteWidth, height: matteHeight))
     }
 
     // MARK: Geometry (stored orientation is the photo's pixels before irot)
 
     /// A matte at the photo's aspect with the long edge native mattes have; even sides.
-    static func matteSize(width: Int, height: Int) -> (Int, Int) {
-        let long = matteLongEdge
-        let short = max(2, Int((Double(long) * Double(min(width, height)) / Double(max(width, height)) / 2).rounded()) * 2)
+    static func matteSize(width: Int, height: Int, longEdge long: Int = matteLongEdge) -> (Int, Int) {
+        let minimumSide: Double = Double(min(width, height))
+        let maximumSide: Double = Double(max(width, height))
+        let halfShort: Double = Double(long) * minimumSide / maximumSide / 2.0
+        let short: Int = max(2, Int(halfShort.rounded()) * 2)
         return width >= height ? (long, short) : (short, long)
     }
 
@@ -177,14 +268,14 @@ enum PeopleDetection {
 
     /// Skin inside the person matte: how close each pixel's chroma is to the faces' own skin
     /// colour, sampled from the middle of each face.
-    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face]) -> [UInt8] {
+    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face], facialOnly: Bool = false) -> [UInt8] {
         func chroma(_ index: Int) -> (luma: Double, cb: Double, cr: Double) {
             let r = Double(colour[index * 4]), g = Double(colour[index * 4 + 1]), b = Double(colour[index * 4 + 2])
             return (0.299 * r + 0.587 * g + 0.114 * b,
                     128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
                     128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
         }
-        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double }
+        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double; let face: Texture.Face; let medianLuma: Double }
         var models: [Model] = []
         for face in faces {
             // The middle of the box (nose and cheeks) in any orientation.
@@ -192,21 +283,28 @@ enum PeopleDetection {
             let x1 = min(width, Int((face.x + face.w * 0.18) * Double(width)))
             let y0 = max(0, Int((face.y - face.h * 0.18) * Double(height)))
             let y1 = min(height, Int((face.y + face.h * 0.18) * Double(height)))
+            var luminance: [Double] = []
             var n = 0.0, sb = 0.0, sr = 0.0, qb = 0.0, qr = 0.0
             for y in y0..<max(y0, y1) {
                 for x in x0..<max(x0, x1) {
                     let index = y * width + x
                     let c = chroma(index)
                     guard c.luma > 30, c.luma < 245 else { continue }
+                    if facialOnly {
+                        guard person[index] >= 96 else { continue }
+                        luminance.append(c.luma)
+                    }
                     n += 1; sb += c.cb; sr += c.cr; qb += c.cb * c.cb; qr += c.cr * c.cr
                 }
             }
             guard n >= 16 else { continue }
             let mb = sb / n, mr = sr / n
+            luminance.sort()
             models.append(Model(
                 cb: mb, cr: mr,
                 sb: max(4, (max(0, qb / n - mb * mb)).squareRoot() * 1.5),
-                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5)
+                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5),
+                face: face, medianLuma: luminance.isEmpty ? 0 : luminance[luminance.count / 2]
             ))
         }
         var skin = [UInt8](repeating: 0, count: width * height)
@@ -217,7 +315,17 @@ enum PeopleDetection {
             var best = 0.0
             for model in models {
                 let db = (c.cb - model.cb) / model.sb, dr = (c.cr - model.cr) / model.sr
-                best = max(best, exp(-0.5 * (db * db + dr * dr)))
+                var weight = exp(-0.5 * (db * db + dr * dr))
+                if facialOnly {
+                    let f = model.face
+                    let x = (Double(index % width) + 0.5) / Double(width)
+                    let y = (Double(index / width) + 0.5) / Double(height)
+                    let radius = hypot((x - f.x) / max(0.001, f.w * 0.55), (y - f.y) / max(0.001, f.h * 0.57))
+                    let edge = min(1, max(0, (1 - radius) / 0.18))
+                    let shadow = min(1, max(0, (c.luma / max(1, model.medianLuma) - 0.28) / 0.32))
+                    weight *= edge * shadow
+                }
+                best = max(best, weight)
             }
             let likelihood = min(1, max(0, (best - 0.1) / 0.5))
             skin[index] = UInt8((likelihood * Double(person[index])).rounded())
@@ -298,7 +406,11 @@ enum PeopleDetection {
     /// writes it as a skin matte next to a tiny primary, and its item is taken from there.
     /// nil when this system writes it any other way (a grid, or no hvcC).
     static func encodeMatte(_ pixels: [UInt8], width: Int, height: Int) -> Texture.MatteSource? {
-        guard let primary = grayImage([UInt8](repeating: 0, count: 64 * 48), width: 64, height: 48),
+        guard width > 0, height > 0, pixels.count / width == height, pixels.count % width == 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let primary = canvas.makeImage(),
               let skinURI = HEIF.matteURIs["semanticskinmatte"] else { return nil }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
@@ -310,8 +422,15 @@ enum PeopleDetection {
             kCGImagePropertyBytesPerRow: width,
             kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
         ]
+        let xmp = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description rdf:about="" xmlns:m="http://ns.apple.com/semanticSegmentationMatte/1.0/" m:SemanticSegmentationMatteVersion="65536"/>
+        </rdf:RDF></x:xmpmeta>
+        """
+        guard let metadata = CGImageMetadataCreateFromXMPData(Data(xmp.utf8) as CFData) else { return nil }
         CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, [
             kCGImageAuxiliaryDataInfoData: Data(pixels),
+            kCGImageAuxiliaryDataInfoMetadata: metadata,
             kCGImageAuxiliaryDataInfoDataDescription: description
         ] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }

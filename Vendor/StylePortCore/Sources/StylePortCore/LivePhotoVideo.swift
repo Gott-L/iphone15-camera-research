@@ -12,7 +12,7 @@ public enum LivePhotoVideo {
 
         /// `video-map.smart-style-linear-thumbnail`: the video at 128x96, every frame.
         public static let linearThumbnail = Parts(rawValue: 1 << 0)
-        /// `video-map.sky` / `.person` / `.skin`: empty mattes, every second frame.
+        /// `video-map.sky` / `.person` / `.skin`, every second frame.
         public static let mattes = Parts(rawValue: 1 << 1)
         /// `smartstyle-info` timed metadata and the moov `smartstyle.*` keys.
         public static let styleInfo = Parts(rawValue: 1 << 2)
@@ -46,6 +46,12 @@ public enum LivePhotoVideo {
         "com.apple.quicktime.video-map.skin"
     ]
     static let styleInfoTag = "com.apple.quicktime.smartstyle-info"
+    static let skinTag = "com.apple.quicktime.video-map.skin"
+
+    public struct SkinMatteTrack: Sendable {
+        let samples: [Data]
+        let configurationBox: Data
+    }
     static let textureInfoTag = "com.apple.quicktime.texturestyle-info"
     static let styleKeyPrefix = "com.apple.quicktime.smartstyle."
     static let textureKeyPrefix = "com.apple.quicktime.texturestyle."
@@ -67,12 +73,97 @@ public enum LivePhotoVideo {
         return try movie.sampleDeltas(movie.mainVideo()).count
     }
 
+    public static func hasSkinMatte(in video: Data) throws -> Bool {
+        try Movie(video.stylePortBytes).track(tagged: skinTag) != nil
+    }
+
+    public static func containsSkinMatte(_ expected: SkinMatteTrack, in video: Data) throws -> Bool {
+        let movie = try Movie(video.stylePortBytes)
+        guard let track = movie.track(tagged: skinTag) else { return false }
+        let frames = try movie.sampleDeltas(movie.mainVideo())
+        let paired = stride(from: 0, to: frames.count, by: 2).map { frames[$0..<min(frames.count, $0 + 2)].reduce(0, +) }
+        return try movie.sampleDeltas(track) == paired
+            && movie.samples(track).elementsEqual(expected.samples, by: { $0.elementsEqual($1) })
+    }
+
+    /// Check the saved auxiliary track against the encoded pre-style frames, including timing.
+    public static func containsLinearThumbnail(_ expected: LinearThumbnail, in video: Data) throws -> Bool {
+        let movie = try Movie(video.stylePortBytes)
+        guard let track = movie.track(tagged: linearThumbnailTag) else { return false }
+        return try movie.sampleDeltas(track) == movie.sampleDeltas(movie.mainVideo())
+            && movie.samples(track).elementsEqual(expected.samples, by: { $0.elementsEqual($1) })
+    }
+
+    /// Expose samples outside a trim to the decoder without moving any chunk offsets.
+    /// This copy is only used to generate auxiliary frames. The saved movie keeps its edits.
+    static func untrimmedThumbnailInput(_ video: Data) throws -> Data? {
+        let movie = try Movie(video.stylePortBytes)
+        let track = try movie.mainVideo()
+        guard let edits = try movie.child(track, "edts"),
+              let trackHeader = try movie.child(track, "tkhd"),
+              let mediaHeader = try movie.child(track, "mdia", "mdhd"),
+              let movieHeader = try movie.moovChild("mvhd") else { return nil }
+
+        func timing(_ box: ISOBox) throws -> (scale: Int, duration: Int, offset: Int, width: Int) {
+            let body = box.offset + box.headerSize
+            let wide = movie.data[body] == 1
+            let scaleOffset = body + (wide ? 20 : 12)
+            let width = wide ? 8 : 4
+            let offset = scaleOffset + 4
+            return (try readUInt(movie.data, scaleOffset, 4), try readUInt(movie.data, offset, width), offset, width)
+        }
+
+        let media = try timing(mediaHeader)
+        let header = try timing(movieHeader)
+        guard media.scale > 0, header.scale > 0, media.duration > 0 else { return nil }
+        let converted = (Double(media.duration) * Double(header.scale) / Double(media.scale)).rounded(.up)
+        guard let duration = Int(exactly: converted), duration > 0 else { return nil }
+        let trackBody = trackHeader.offset + trackHeader.headerSize
+        let wide = movie.data[trackBody] == 1
+        guard (wide || duration <= Int(UInt32.max)), (header.width == 8 || duration <= Int(UInt32.max)) else { return nil }
+
+        var input = movie.data
+        try writeBytes(Array("free".utf8), into: &input, at: edits.offset + 4)
+        try writeBytes(bigEndianBytes(duration, count: wide ? 8 : 4), into: &input, at: trackBody + (wide ? 28 : 20))
+        if duration > header.duration {
+            try writeBytes(bigEndianBytes(duration, count: header.width), into: &input, at: header.offset)
+        }
+        return Data(input)
+    }
+
+    /// Verify adding style tracks leaves the original encoded picture/audio samples intact.
+    public static func preservesOriginalMedia(_ original:Data,in styled:Data) throws -> Bool {
+        let a=try Movie(original.stylePortBytes),b=try Movie(styled.stylePortBytes)
+        guard try a.samples(a.mainVideo())==b.samples(b.mainVideo()) else{return false}
+        let audioA=try a.tracks().filter{try a.handler($0)=="soun"}
+        let audioB=try b.tracks().filter{try b.handler($0)=="soun"}
+        guard audioA.count==audioB.count else{return false}
+        for (x,y) in zip(audioA,audioB) {if try a.samples(x) != b.samples(y) {return false}}
+        return true
+    }
+
+    /// Compare all original non-picture tracks and timing after rendering the main picture.
+    public static func preservesLivePairTracks(_ original: Data, in rendered: Data) throws -> Bool {
+        let a = try Movie(original.stylePortBytes), b = try Movie(rendered.stylePortBytes)
+        let aMain = try a.mainVideo(), bMain = try b.mainVideo()
+        guard try a.sampleDeltas(aMain) == b.sampleDeltas(bMain) else { return false }
+        var newTracks: [Int: ISOBox] = [:]
+        for track in try b.tracks() { newTracks[try b.trackID(track)] = track }
+        for track in try a.tracks() where track != aMain {
+            guard let other = newTracks[try a.trackID(track)],
+                  try a.sampleDeltas(track) == b.sampleDeltas(other),
+                  try a.samples(track) == b.samples(other) else { return false }
+        }
+        return true
+    }
+
     /// Adds the `wanted` parts the video lacks. `linearThumbnail` is required when that part
     /// is wanted and missing. Returns the new video and the parts added.
     public static func add(
         _ wanted: Parts,
         to video: Data,
-        linearThumbnail: LinearThumbnail?
+        linearThumbnail: LinearThumbnail?,
+        skinMatte: SkinMatteTrack? = nil
     ) throws -> (Data, Parts) {
         let target = try Movie(video.stylePortBytes)
         let template = try Movie(LivePhotoVideoTemplate.bytes())
@@ -114,6 +205,14 @@ public enum LivePhotoVideo {
             }
             for tag in matteTags where target.track(tagged: tag) == nil {
                 let track = try template.requiredTrack(tagged: tag)
+                if tag == skinTag, let skinMatte {
+                    guard skinMatte.samples.count == pairDeltas.count else {
+                        throw StylePortError.invalidData("The skin matte does not cover the captured frames.")
+                    }
+                    auxTracks.append(PendingTrack(template: track, samples: skinMatte.samples.map(\.stylePortBytes),
+                        deltas: pairDeltas, hvcC: skinMatte.configurationBox.stylePortBytes, syncSamples: nil))
+                    continue
+                }
                 guard let black = try template.samples(track).first else {
                     throw StylePortError.missingResource("live-photo-video template matte sample")
                 }
@@ -322,6 +421,10 @@ struct Movie {
 
     /// Every sample's bytes, in decode order, from stsz/stsc/stco (co64).
     func samples(_ track: ISOBox) throws -> [Bytes] {
+        try sampleRanges(track).map { try byteSlice(data, $0.lowerBound, $0.count) }
+    }
+
+    func sampleRanges(_ track: ISOBox) throws -> [Range<Int>] {
         let tables = try sampleTables(track)
         guard let stsz = tables["stsz"], let stsc = tables["stsc"],
               let offsets = tables["stco"] ?? tables["co64"] else {
@@ -342,13 +445,17 @@ struct Movie {
         let chunkOffsets = try (0..<(try readUInt(data, body + 4, 4))).map {
             try readUInt(data, body + 8 + width * $0, width)
         }
-        var output: [Bytes] = []
+        var output: [Range<Int>] = []
         for (index, start) in chunkOffsets.enumerated() {
             let perChunk = runs.last { $0.first <= index + 1 }?.perChunk ?? 0
             var offset = start
             for _ in 0..<perChunk where output.count < count {
-                output.append(try byteSlice(data, offset, sizes[output.count]))
-                offset += sizes[output.count - 1]
+                let size = sizes[output.count]
+                guard offset >= 0, offset <= data.count, size <= data.count - offset else {
+                    throw StylePortError.invalidData("Invalid movie sample range.")
+                }
+                output.append(offset..<(offset + size))
+                offset += size
             }
         }
         guard output.count == count else {
@@ -376,6 +483,33 @@ private func sttsBox(_ deltas: [Int]) -> Bytes {
     ))
 }
 
+/// Keep an auxiliary picture aligned when the phone records in landscape, rotates or mirrors.
+/// Track-header translations are in display pixels, so scale them to the auxiliary picture.
+private func alignPictureHeader(_ header: inout Bytes, to main: Bytes, mainMatrix: Int, auxMatrix: Int) throws {
+    func signed(_ offset: Int) throws -> Double {
+        Double(Int32(bitPattern: UInt32(try readUInt(main, mainMatrix + offset, 4))))
+    }
+    func size(_ bytes: Bytes, at matrix: Int) throws -> (Double, Double) {
+        (Double(try readUInt(bytes, matrix + 36, 4)), Double(try readUInt(bytes, matrix + 40, 4)))
+    }
+    let (w,h) = try size(main, at: mainMatrix)
+    let (aw,ah) = try size(header, at: auxMatrix)
+    let a = try abs(signed(0)), b = try abs(signed(4))
+    let c = try abs(signed(12)), d = try abs(signed(16))
+    let displayWidth = a*w + c*h, displayHeight = b*w + d*h
+    guard displayWidth > 0, displayHeight > 0, aw > 0, ah > 0 else {
+        throw StylePortError.invalidData("Invalid Live Photo picture geometry.")
+    }
+    try writeBytes(byteSlice(main, mainMatrix, 36), into: &header, at: auxMatrix)
+    for (offset, scale) in [(24,(a*aw+c*ah)/displayWidth),(28,(b*aw+d*ah)/displayHeight)] {
+        let shifted = try (signed(offset) * scale).rounded()
+        guard let translation = Int32(exactly: shifted) else {
+            throw StylePortError.invalidData("Live Photo track translation is out of range.")
+        }
+        try writeBytes(bigEndianBytes(Int(UInt32(bitPattern: translation)), count: 4), into: &header, at: auxMatrix + offset)
+    }
+}
+
 /// The template track rebuilt around new samples, the target's timing and one chunk at
 /// `chunkOffset`.
 private func cloneTrack(
@@ -396,9 +530,7 @@ private func cloneTrack(
             case "trak", "mdia", "minf", "stbl", "tref", "dinf":
                 output.append(makeBox(box.type, payload: try rebuild(body, box.offset + box.size)))
             case "edts":
-                if let edts = try target.child(mainVideo, "edts") {
-                    output.append(try byteSlice(target.data, edts.offset, edts.size))
-                }
+                break
             case "vmap", "cdsc", "cdep":
                 let references = (box.size - box.headerSize) / 4
                 output.append(makeBox(box.type, payload: concatenated(
@@ -418,7 +550,15 @@ private func cloneTrack(
                 try writeBytes(uint32(track.trackID), into: &tkhd, at: idOffset)
                 try writeBytes(bigEndianBytes(duration, count: version == 1 ? 8 : 4),
                                into: &tkhd, at: idOffset + 8)
+                if try template.handler(track.template) == "auxv" {
+                    try alignPictureHeader(&tkhd, to: target.data,
+                        mainMatrix: mainTkhd.offset + mainTkhd.headerSize + (mainVersion == 1 ? 52 : 40),
+                        auxMatrix: box.headerSize + (version == 1 ? 52 : 40))
+                }
                 output.append(tkhd)
+                if let edts = try target.child(mainVideo, "edts") {
+                    output.append(try byteSlice(target.data, edts.offset, edts.size))
+                }
             case "mdhd":
                 guard let mdhd = try target.child(mainVideo, "mdia", "mdhd") else {
                     throw StylePortError.invalidData("The Live Photo video track has no mdhd box.")

@@ -4,3 +4,13 @@ DerivedData/
 xcuserdata/
 .DS_Store
 __pycache__/
+*.ipa
+*.ipsw
+*.heic
+*.HEIC
+*.mobileprovision
+*.p12
+**/pair-records/
+Research/scripts/tools/
+Research/scripts/raw/
+Research/scripts/samples/

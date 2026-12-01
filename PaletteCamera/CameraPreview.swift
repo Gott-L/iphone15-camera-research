@@ -5,18 +5,33 @@ import UIKit
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var onFocus: ((CGPoint) -> Void)? = nil
+    var onLock: ((CGPoint) -> Void)? = nil
+    var onZoom: ((Double) -> Void)? = nil
+    var zoomFactor: Double = 1
+    var deviceStyleEnabled = false
+    var deviceStyleTone: Double = 0
+    var deviceStyleWarmth: Double = 0
+    var cameraRunning = false
+    var cameraConfiguration = ""
+    var onDeviceStyleReport: (([String:Any])->Void)? = nil
+    var showSoftwareStyle = false
+    var setStyledPreviewSink: ((@escaping (CGImage?) -> Void) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onFocus: onFocus)
+        Coordinator(onFocus: onFocus, onLock: onLock, onZoom: onZoom, zoomFactor: zoomFactor)
     }
 
     func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
+        let view = PreviewView(frame: .zero)
         view.previewLayer.videoGravity = .resizeAspectFill
         view.previewLayer.session = session
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                         action: #selector(Coordinator.didTap(_:)))
         view.addGestureRecognizer(tap)
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didHold(_:)))
+        view.addGestureRecognizer(hold)
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didPinch(_:))))
         view.isUserInteractionEnabled = true
         view.accessibilityLabel = "相机取景器"
         view.accessibilityHint = "轻点画面以对焦和测光"
@@ -24,18 +39,47 @@ struct CameraPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
+        uiView.showSoftwareStyle = showSoftwareStyle
+        if !showSoftwareStyle { uiView.showStyledFrame(nil) }
+        setStyledPreviewSink? { [weak uiView] picture in
+            uiView?.showStyledFrame(picture)
+        }
         context.coordinator.onFocus = onFocus
+        context.coordinator.onLock = onLock
+        context.coordinator.onZoom = onZoom
+        context.coordinator.zoomFactor = zoomFactor
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+            uiView.setNeedsLayout()
         }
-        uiView.setNeedsLayout()
+        let key="\(cameraConfiguration):\(deviceStyleEnabled):\(deviceStyleTone):\(deviceStyleWarmth):\(cameraRunning):\(uiView.previewLayer.connection != nil)"
+        if key != context.coordinator.styleKey {
+            context.coordinator.styleKey=key
+            let report=PaletteDeviceStyleBridge.apply(preview:uiView.previewLayer,enabled:deviceStyleEnabled,
+                tone:Float(deviceStyleTone),warmth:Float(deviceStyleWarmth))
+            context.coordinator.reportWork?.cancel()
+            let work=DispatchWorkItem {NativeLabLog.write(report)}
+            context.coordinator.reportWork=work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350),execute:work)
+            if let callback=onDeviceStyleReport { DispatchQueue.main.async { callback(report) } }
+        }
     }
 
     final class Coordinator: NSObject {
         var onFocus: ((CGPoint) -> Void)?
+        var onLock: ((CGPoint) -> Void)?
+        var onZoom: ((Double) -> Void)?
+        var zoomFactor: Double
+        var initialZoom: Double = 1
+        var styleKey = ""
+        var reportWork:DispatchWorkItem?
+        deinit {reportWork?.cancel()}
 
-        init(onFocus: ((CGPoint) -> Void)?) {
+        init(onFocus: ((CGPoint) -> Void)?, onLock: ((CGPoint) -> Void)?, onZoom: ((Double) -> Void)?, zoomFactor: Double) {
             self.onFocus = onFocus
+            self.onLock = onLock
+            self.onZoom = onZoom
+            self.zoomFactor = zoomFactor
         }
 
         @objc func didTap(_ gesture: UITapGestureRecognizer) {
@@ -44,19 +88,79 @@ struct CameraPreview: UIViewRepresentable {
             let layerPoint = gesture.location(in: view)
             // This accounts for aspect-fill cropping, rotation and mirroring.
             let normalizedPoint = view.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+            view.showFocus(at: layerPoint, locked: false)
             onFocus?(normalizedPoint)
+        }
+
+        @objc func didHold(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let view = gesture.view as? PreviewView else { return }
+            let point = gesture.location(in: view)
+            view.showFocus(at: point, locked: true)
+            onLock?(view.previewLayer.captureDevicePointConverted(fromLayerPoint: point))
+        }
+
+        @objc func didPinch(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .began { initialZoom = zoomFactor }
+            if gesture.state == .changed { onZoom?(initialZoom * Double(gesture.scale)) }
         }
     }
 
     final class PreviewView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        let previewLayer = AVCaptureVideoPreviewLayer()
+        private let focusBox = CALayer()
+        private let styledFrame = CALayer()
+        var showSoftwareStyle = false
+        private var focusRevision = 0
 
-        var previewLayer: AVCaptureVideoPreviewLayer {
-            layer as! AVCaptureVideoPreviewLayer
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.addSublayer(previewLayer)
+            styledFrame.contentsGravity = .resizeAspectFill
+            styledFrame.masksToBounds = true
+            styledFrame.isHidden = true
+            layer.addSublayer(styledFrame)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        func showStyledFrame(_ picture: CGImage?) {
+            let visiblePicture = showSoftwareStyle ? picture : nil
+            let wasHidden = styledFrame.isHidden
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            styledFrame.contents = visiblePicture
+            styledFrame.isHidden = visiblePicture == nil
+            CATransaction.commit()
+            if wasHidden, let visiblePicture, window != nil {
+                NativeLabLog.write(["stage": "camera_software_style_preview_presented",
+                                    "width": visiblePicture.width, "height": visiblePicture.height])
+            }
+        }
+
+        func showFocus(at point: CGPoint, locked: Bool) {
+            focusRevision += 1
+            let revision = focusRevision
+            if focusBox.superlayer == nil { layer.addSublayer(focusBox) }
+            focusBox.borderColor = UIColor.systemYellow.cgColor
+            focusBox.borderWidth = 1.5
+            focusBox.frame = CGRect(x: min(max(point.x - 35, 0), max(bounds.width - 70, 0)),
+                                    y: min(max(point.y - 35, 0), max(bounds.height - 70, 0)), width: 70, height: 70)
+            focusBox.opacity = 1
+            if !locked {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+                    guard let self, self.focusRevision == revision else { return }
+                    self.focusBox.opacity = 0
+                }
+            }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewLayer.frame = bounds
+            styledFrame.frame = bounds
+            CATransaction.commit()
             updateRotation()
         }
 
@@ -75,7 +179,7 @@ struct CameraPreview: UIViewRepresentable {
             case .portraitUpsideDown: angle = 270
             default: angle = 90
             }
-            if connection.isVideoRotationAngleSupported(angle) {
+            if connection.videoRotationAngle != angle,connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
         }

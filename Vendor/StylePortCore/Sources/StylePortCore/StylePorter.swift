@@ -11,6 +11,10 @@ public struct StylePortOptions: Sendable {
     /// only when the video also has the Texture/Grain track (`texturestyle-info`); without
     /// it Photos aborts on Edit.
     public var livePhoto: Bool
+    /// Native-schema compatibility trial for older Photos versions; default retains v16 behavior.
+    public var livePhotoSchema:Int64
+    /// Fit the style map to an existing HEIC without replacing its primary or HDR graph.
+    public var preservePhotoGraph: Bool
     /// Experimental: also port an SDR photo, one without an HDR gain map. Its style items are
     /// attached to the primary image only (the CLI's `--sdr`). Phone-tested on iPhone 11
     /// photos, stills and Live Photos.
@@ -24,10 +28,13 @@ public struct StylePortOptions: Sendable {
     public var detectPeople: Bool
 
     public init(analyzePhoto: Bool = true, texture: Bool = true, livePhoto: Bool = false, sdr: Bool = false,
-                converted: Bool = false, detectPeople: Bool = false) {
+                converted: Bool = false, detectPeople: Bool = false, livePhotoSchema:Int64 = 16,
+                preservePhotoGraph: Bool = false) {
         self.analyzePhoto = analyzePhoto
         self.texture = texture
         self.livePhoto = livePhoto
+        self.livePhotoSchema=livePhotoSchema
+        self.preservePhotoGraph = preservePhotoGraph
         self.sdr = sdr
         self.converted = converted
         self.detectPeople = detectPeople
@@ -115,14 +122,14 @@ public struct StylePorter: Sendable {
         case unsupported
     }
 
-    public static func eligibility(of data: Data, allowSDR: Bool = false) -> Eligibility {
+    public static func eligibility(of data: Data, allowSDR: Bool = false, preservePhotoGraph: Bool = false) -> Eligibility {
         guard let discovery = try? HEIF.discover(data.stylePortBytes) else { return .unsupported }
         if discovery.stylesItem != nil {
             return Texture.hasTexture(discovery.infos) ? .alreadyStyled : .addTexture
         }
-        guard discovery.thumbnail != nil, discovery.exifItem != nil else { return .unsupported }
+        guard discovery.exifItem != nil, discovery.thumbnail != nil || preservePhotoGraph else { return .unsupported }
         if isSDR(discovery) {
-            return allowSDR && hasStyleDeltaSize(discovery) ? .port : .unsupported
+            return allowSDR && (hasStyleDeltaSize(discovery) || preservePhotoGraph) ? .port : .unsupported
         }
         return .port
     }
@@ -159,10 +166,10 @@ public struct StylePorter: Sendable {
             return StylePortResult(data: added.0.stylePortData, report: report)
         }
 
-        guard target.thumbnail != nil, target.exifItem != nil else {
+        guard target.exifItem != nil, target.thumbnail != nil || options.preservePhotoGraph else {
             throw StylePortError.unsupportedPhoto
         }
-        let graftable = Self.hasStyleDeltaSize(target) || options.converted
+        let graftable = Self.hasStyleDeltaSize(target) || options.converted || options.preservePhotoGraph
         if Self.isSDR(target) {
             // Only the photo's own graph takes an SDR photo: the donor graph needs HDR tiles.
             guard options.sdr || options.converted, graftable else { throw StylePortError.unsupportedPhoto }
@@ -204,22 +211,14 @@ extension StylePorter {
         options: StylePortOptions
     ) throws -> StylePortResult {
         var report = StylePortReport(version: Self.version, mode: .photoGraph)
-        guard let thumbnail = target.thumbnail else { throw StylePortError.unsupportedPhoto }
-        func thumbnailBox(_ type: String) throws -> Bytes {
-            guard let box = try HEIF.propertyBytes(
-                targetBytes,
-                table: target.properties,
-                itemID: thumbnail,
-                type: type
-            ) else { throw StylePortError.unsupportedPhoto }
-            return box
+        let linearThumbnail: Graft.LinearThumbnail
+        if let existing = try? embeddedStyleThumbnail(targetBytes, target: target) {
+            linearThumbnail = existing
+        } else if options.preservePhotoGraph {
+            linearThumbnail = try RasterImport.styleThumbnail(targetBytes.stylePortData)
+        } else {
+            throw StylePortError.unsupportedPhoto
         }
-        let linearThumbnail = Graft.LinearThumbnail(
-            sample: try HEIF.extractItem(targetBytes, locations: target.locations, itemID: thumbnail),
-            hvcC: try thumbnailBox("hvcC"),
-            ispe: try thumbnailBox("ispe"),
-            pixi: try thumbnailBox("pixi")
-        )
         guard let donorStyles = profile.retainedPayloads[profile.manifest.donorStylesItem] else {
             throw StylePortError.missingResource("styles payload")
         }
@@ -233,12 +232,14 @@ extension StylePorter {
             options: options,
             report: &report
         )
-        // Same report shape as the donor path: the photo's own mattes and depth stay put.
+        // Keep the photo's own auxiliary images and derive only the new style items.
         for itemID in target.infos.keys.sorted() {
             guard let uri = HEIF.auxiliaryURI(target.properties, itemID: itemID) else { continue }
             if HEIF.matteURISet.contains(uri) { report.transplantedMattes.append(shortURIName(uri)) }
             if uri == HEIF.depthURI { report.addedMattes.append("depth") }
         }
+        let size = (options.converted || options.preservePhotoGraph) && !Self.hasStyleDeltaSize(target)
+            ? fittedDeltaSize(target) : nil
         let grafted = try Graft.graftStyleGraph(
             targetBytes,
             discovery: target,
@@ -247,12 +248,32 @@ extension StylePorter {
             makerNoteType: profile.manifest.smartStyleMakerNoteType,
             linearThumbnail: linearThumbnail,
             texture: options.texture,
-            deltaSize: options.converted && !Self.hasStyleDeltaSize(target) ? fittedDeltaSize(target) : nil,
-            detectPeople: options.detectPeople
+            deltaSize: size,
+            detectPeople: options.detectPeople,
+            normalizeStorage: options.preservePhotoGraph
         )
         report.styleDeltaMap = grafted.1
         report.texture = grafted.2
         return StylePortResult(data: grafted.0.stylePortData, report: report)
+    }
+
+    private func embeddedStyleThumbnail(_ targetBytes: Bytes, target: HEIF.Discovery) throws -> Graft.LinearThumbnail {
+        guard let thumbnail = target.thumbnail else { throw StylePortError.unsupportedPhoto }
+        func thumbnailBox(_ type: String) throws -> Bytes {
+            guard let box = try HEIF.propertyBytes(
+                targetBytes,
+                table: target.properties,
+                itemID: thumbnail,
+                type: type
+            ) else { throw StylePortError.unsupportedPhoto }
+            return box
+        }
+        return Graft.LinearThumbnail(
+            sample: try HEIF.extractItem(targetBytes, locations: target.locations, itemID: thumbnail),
+            hvcC: try thumbnailBox("hvcC"),
+            ispe: try thumbnailBox("ispe"),
+            pixi: try thumbnailBox("pixi")
+        )
     }
 
     /// Scene statistics, light maps and the person hint, from the photo when it decodes.
@@ -310,7 +331,8 @@ extension StylePorter {
             styles = try BinaryPlist.setPersonMasksValid(in: styles).0
         }
         if options.livePhoto {
-            styles = try BinaryPlist.setStylesSchema(in: styles, to: Self.livePhotoStylesSchema).0
+            guard [14,16].contains(options.livePhotoSchema) else{throw StylePortError.invalidData("Unsupported Live Photo style schema")}
+            styles = try BinaryPlist.setStylesSchema(in: styles, to: options.livePhotoSchema).0
         }
         return styles
     }
@@ -955,3 +977,4 @@ extension StylePorter {
         ])
     }
 }
+

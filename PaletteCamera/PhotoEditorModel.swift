@@ -124,9 +124,13 @@ final class PhotoEditorModel: ObservableObject {
 
     func saveOriginal() async {
         await perform {
-            try await PhotoStore.saveToPhotos(data: self.document.original,
-                                             filename: "Palette-original-\(self.document.record.id.uuidString)")
-            return "原片已添加到系统“照片”。App 内的原始文件保留。"
+            if try await self.store.systemAssetIdentifier(for:self.document.record) != nil {
+                return "原片已在系统照片中，无需重复保存。"
+            }
+            let identifier=try await PhotoStore.saveToPhotos(data:self.document.original,pairedVideoURL:self.document.pairedVideoURL)
+            try await self.store.linkSystemAsset(identifier,to:self.document.record)
+            return self.document.pairedVideoURL == nil ? "原片已添加到系统“照片”。App 内的原始文件保留。"
+                : "Live Photo 照片与配对视频已一起添加到系统“照片”，原始文件保留。"
         }
     }
 
@@ -143,7 +147,12 @@ final class PhotoEditorModel: ObservableObject {
     func saveAppleStyleCopy() async {
         let sdr = allowSDR
         await perform {
+            let start = ContinuousClock.now
             let output = try await self.transfer.addAppleStyles(to: self.document.original, allowSDR: sdr)
+            let elapsed = start.duration(to: .now)
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            try await self.store.saveStyleExperiment(data: output.data, original: self.document.original,
+                record: self.document.record, allowSDR: sdr, seconds: seconds, warnings: output.warnings)
             try await PhotoStore.saveToPhotos(data: output.data, filename: "Palette-apple-styles.heic")
             return (["已添加实验副本。请到系统“照片”→编辑→风格检查；此 App 不渲染苹果风格，能否编辑以实机结果为准。"] + output.warnings)
                 .joined(separator: "\n\n")

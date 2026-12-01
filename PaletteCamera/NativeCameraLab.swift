@@ -1,0 +1,1796 @@
+import AVFoundation
+import Combine
+import CoreImage
+import Photos
+import StylePortCore
+import SwiftUI
+import UIKit
+
+struct NativeCameraLab: View {
+    private struct CaptureNotice: Identifiable {
+        let id = UUID()
+        let message: String
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var requestStyles = false
+    @State private var report = "尚未读取"
+    @State private var showNative = false
+    @State private var lastCommandID: String?
+    @State private var host: NativeCameraHost?
+    @State private var nativeCaptureStatus: CaptureNotice?
+    @State private var nativeThumbnail: (image: UIImage, identifier: String)?
+    private struct Review: Identifiable {
+        let id = UUID()
+        let identifier: String?
+        let thumbnail: UIImage?
+        let systemViewer: UIViewController?
+        let library: PHFetchResult<PHAsset>
+        let index: Int?
+    }
+    @State private var review: Review?
+    @State private var libraryOpenFailed = false
+    @State private var nativeLiveEnabled = false
+    @StateObject private var nativeLibrary = SystemPhotosModel()
+    @State private var showSoftware = false
+    @StateObject private var software = SoftwareStyleModel()
+    @StateObject private var metadataAudit = NativeMetadataAudit()
+    @StateObject private var nativeProcessor = NativeProcessorProbeModel()
+    private let automaticOpen: Bool
+    private let expandStylesOnOpen: Bool
+    private let onCameraExit: (() -> Void)?
+
+    private func takeNativeStylePhoto() {
+        host?.takeStylePhoto(status: showCaptureNotice)
+    }
+
+    private func showCaptureNotice(_ message: String) {
+        guard showNative else { return }
+        nativeCaptureStatus = CaptureNotice(message: message)
+    }
+
+    init(automaticOpen: Bool = false, requestStyles: Bool = false, expandStylesOnOpen: Bool = true,
+         onCameraExit: (() -> Void)? = nil) {
+        self.automaticOpen = automaticOpen
+        self.expandStylesOnOpen = expandStylesOnOpen
+        self.onCameraExit = onCameraExit
+        _requestStyles = State(initialValue: requestStyles)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if onCameraExit != nil {
+                    Color.black.ignoresSafeArea().toolbar(.hidden, for: .navigationBar)
+                } else {
+                    experimentForm
+                }
+            }
+            .task {
+                if let onCameraExit {
+                    let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+                    let allowed = authorization == .notDetermined
+                        ? await AVCaptureDevice.requestAccess(for: .video) : authorization == .authorized
+                    guard !Task.isCancelled else { return }
+                    guard allowed else { onCameraExit(); return }
+                }
+                UIApplication.shared.isIdleTimerDisabled = true
+                // Ignore commands left over from a prior lab visit or process.
+                if let data = try? Data(contentsOf: URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")),
+                   let old = try? JSONSerialization.jsonObject(with: data) as? [String: String] { lastCommandID = old["id"] }
+                refresh()
+                if automaticOpen {
+                    do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                    log(["stage": "before_native_controller", "requestedStyles": requestStyles,
+                         "defaultCameraEntry": onCameraExit != nil])
+                    showNative = true
+                }
+                // The research page accepts only the fixed diagnostic actions below.
+                while onCameraExit == nil && !Task.isCancelled {
+                    if UIApplication.shared.applicationState == .active { pollCommand() }
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { break }
+                }
+            }
+            .fullScreenCover(isPresented: $showNative, onDismiss: {
+                PaletteNativeBridge.restoreCapabilities()
+                PaletteStyleDiagnostics.stopTracing()
+                host = nil
+                nativeCaptureStatus = nil
+                nativeLiveEnabled = false
+                log(["stage": "native_controller_dismissed_and_flags_restored"])
+                onCameraExit?()
+            }) {
+                nativeCameraScreen
+            }
+            .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
+        }
+        .onDisappear {
+            metadataAudit.cancel()
+            UIApplication.shared.isIdleTimerDisabled = false
+            if !showNative { PaletteNativeBridge.restoreCapabilities() }
+            if !showSoftware { software.stop() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { metadataAudit.cancel() }
+        }
+    }
+
+    private var experimentForm: some View {
+        Form {
+            Section("拍前原生摄影风格适配") {
+                Text("原生相机可切换新版摄影风格并预览成片。此页用于检查系统接口和拍摄处理。")
+                Toggle("请求原生 Smart Styles（进程内实验）", isOn: $requestStyles)
+                    .onChange(of: requestStyles) { _, _ in refresh() }
+                Button("打开原生相机实验") {
+                    refresh()
+                    log(["stage": "before_native_controller", "requestedStyles": requestStyles])
+                    showNative = true
+                }
+                .disabled(metadataAudit.running || nativeProcessor.running)
+                Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("本次运行证据") {
+                Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Button("读取物理主摄 2× 原生帧元数据") { metadataAudit.start(zoom: 2) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text(metadataAudit.status).font(.caption).foregroundStyle(.secondary)
+                if nativeProcessor.running { ProgressView("正在验证原生引擎…") }
+                Text(nativeProcessor.status).font(.callout)
+                    .accessibilityIdentifier("nativeProcessorProbeStatus")
+                Button(nativeProcessor.running ? "验证中，请稍候…" : "验证苹果原生 Smart Styles 引擎初始化（无 ISP 会话）") { probeNativeProcessor() }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("仅加载系统自身的处理器、配置和 GPU 资源，记录真实初始化结果；此实验不处理图像。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("继续验证原生处理准备（类型 13）") { probeNativeProcessor(preparing: true) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("继续调用苹果原生 prepareToProcess:13，检查渲染器及风格引擎准备结果；尚不输入图像。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("验证真实样片输入解码") { probeNativeInputs() }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("只读取 USB 放入本 App 的固定参考样片，解码原生线性缩略图与语义辅助图；不访问系统照片。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("验证原生目标与风格学习输出") { probeNativeInputs(rendering: true) }
+                    .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
+                Text("离线调用苹果拍后风格引擎，追踪原生处理调用并对比真实像素。尚不代表实时相机或 HDR 已适配。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !nativeProcessor.report.isEmpty {
+                    DisclosureGroup("查看原生引擎详细日志") {
+                        Text(nativeProcessor.report).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                ForEach(Array(nativeProcessor.previewImages.enumerated()), id: \.offset) { index, image in
+                    VStack(alignment: .leading) {
+                        Text(["固定参考图", "原生输出：标准", "原生输出：暖色参数"][index]).font(.caption)
+                        Image(uiImage: image).resizable().scaledToFit()
+                    }
+                }
+                Button("独立原生软件风格验证") { showSoftware = true }
+                    .disabled(metadataAudit.running || nativeProcessor.running)
+                Button("重新读取能力与接口") { refresh() }
+                Button("本批功能与镜头能力总览") { log(PaletteStyleDiagnostics.inventory()); log(PaletteNativeBridge.inspectHardware()) }
+                Button("读取镜头及空间视频接口能力") { log(PaletteNativeBridge.inspectHardware()) }
+                Text("保持此页打开时，可通过 USB 执行限定的原生界面诊断；命令和日志只保存在本 App 内。退出此页后停止接收命令。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(report).font(.caption.monospaced()).textSelection(.enabled)
+            }
+        }
+        .navigationTitle("原生相机适配")
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+    }
+
+    private var nativeCameraScreen: some View {
+        NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
+                            captureStatus: showCaptureNotice,
+                            captureThumbnail: { nativeThumbnail = ($0, $1) })
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 0) {
+                    Button {
+                        guard let host else { return }
+                        let enabled = !nativeLiveEnabled
+                        Task {
+                            if enabled, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                            }
+                            guard self.host === host else { return }
+                            nativeLiveEnabled = host.selectLivePhoto(enabled)
+                        }
+                    } label: {
+                        toolIcon(nativeLiveEnabled ? "livephoto" : "livephoto.slash")
+                            .foregroundStyle(nativeLiveEnabled ? Color.yellow : .white)
+                    }
+                    .accessibilityLabel("原生模式实况照片")
+                    .accessibilityValue(nativeLiveEnabled ? "开启" : "关闭")
+                    Button { host?.focusCloseOnMainCamera() } label: { toolIcon("viewfinder") }
+                        .accessibilityLabel("主摄近摄")
+                    Button { takeNativeStylePhoto() } label: { toolIcon("camera.aperture") }
+                        .accessibilityLabel("按当前原生风格拍照")
+                    Button { host?.showStylePicker() } label: { toolIcon("paintpalette") }
+                        .accessibilityLabel("显示原生二维风格盘")
+                    Button { showNative = false } label: { toolIcon("xmark") }
+                        .accessibilityLabel("关闭原生相机")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 3)
+                .padding(.top, 35).padding(.leading, 8)
+            }
+            .overlay(alignment: .bottomLeading) {
+                Button {
+                    openCaptureReview()
+                } label: {
+                    Group {
+                        if let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "photo.on.rectangle").font(.title3)
+                        }
+                    }
+                    .frame(width: 50, height: 50)
+                    .background(.black.opacity(0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("原生相机相册")
+                .accessibilityValue(nativeThumbnail != nil || nativeLibrary.thumbnail != nil ? "有最近照片" : "")
+                .padding(.leading, 22).padding(.bottom, 30)
+            }
+            .fullScreenCover(item: $review, onDismiss: { log(["stage":"native_review_returned"]) }) { item in
+                Group {
+                    if let viewer = item.systemViewer, let identifier = item.identifier {
+                        ApplePhotoReview(viewer: viewer, library: item.library, returnToCamera: { review = nil },
+                                         openLibrary: { Task { await openSystemLibrary() } },
+                                         appeared: {
+                            log(["stage":"native_review_system_viewer_visible","assetToken":SystemPhotos.token(identifier),
+                                 "controller":NSStringFromClass(type(of: viewer))])
+                        })
+                        .ignoresSafeArea()
+                    } else {
+                        NavigationStack {
+                            Group {
+                                if let index = item.index {
+                                    CameraRollPages(library: item.library, start: index, thumbnail: item.thumbnail)
+                                } else {
+                                    NativeGalleryPhoto(identifier: item.identifier, thumbnail: item.thumbnail)
+                                }
+                            }
+                                .toolbar {
+                                    ToolbarItem(placement: .topBarLeading) {
+                                        Button { review = nil } label: { Image(systemName: "chevron.backward") }
+                                            .accessibilityLabel("返回相机")
+                                    }
+                                    ToolbarItem(placement: .topBarTrailing) {
+                                        Button("所有照片") { Task { await openSystemLibrary() } }
+                                    }
+                                }
+                        }
+                    }
+                }
+                .preferredColorScheme(.dark)
+                .alert("无法打开系统相册", isPresented: $libraryOpenFailed) { Button("好") {} }
+            }
+            .overlay(alignment: .topLeading) {
+                if let notice = nativeCaptureStatus {
+                    Text(notice.message)
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8).frame(height: 14)
+                        .padding(.horizontal, 12).padding(.top, 104)
+                        .allowsHitTesting(false)
+                        .task(id: notice.id) {
+                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            guard nativeCaptureStatus?.id == notice.id else { return }
+                            nativeCaptureStatus = nil
+                        }
+                }
+            }
+            .task {
+                await nativeLibrary.refresh(requestAccess: false)
+                guard expandStylesOnOpen, requestStyles else { return }
+                try? await Task.sleep(for: .seconds(2))
+                host?.showStylePicker()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
+        .onDisappear { log(["stage": "native_controller_dismissed"]) }
+    }
+
+    private func toolIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 16, weight: .medium))
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+
+    private func openSystemLibrary() async {
+        guard let url = URL(string: "photos-redirect://") else { return }
+        if await UIApplication.shared.open(url) {
+            log(["stage":"native_review_opened_system_library"])
+        } else { libraryOpenFailed = true }
+    }
+
+    @MainActor
+    private func openCaptureReview() {
+        guard review == nil else { return }
+        let identifier = nativeThumbnail?.identifier ?? nativeLibrary.thumbnailIdentifier
+        let image = nativeThumbnail?.image ?? nativeLibrary.thumbnail
+        var viewer: UIViewController?
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let library = PHAsset.fetchAssets(with: options)
+        var index: Int?
+        if let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+            let position = library.index(of: asset)
+            if position != NSNotFound {
+                index = position
+                viewer = PaletteNativeBridge.photoBrowser(for: asset, library: library, index: UInt(position)) { state in
+                    log(["stage":"native_review_system_selection","result":state,"assetToken":SystemPhotos.token(identifier),
+                         "index":position, "count":library.count, "isLive":asset.mediaSubtypes.contains(.photoLive)])
+                }
+            }
+        }
+        review = Review(identifier: identifier, thumbnail: image, systemViewer: viewer, library: library, index: index)
+    }
+
+    private func refresh() {
+        log(["stage": "before_capability_probe", "requestedStyles": requestStyles])
+        let value = PaletteNativeBridge.inspect(requestingStyles: requestStyles)
+        do {
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+            report = String(decoding: data, as: UTF8.self)
+            log(value)
+        } catch { report = error.localizedDescription }
+    }
+
+    private func log(_ value: [String: Any]) {
+        NativeLabLog.write(value)
+    }
+
+    private func probeNativeProcessor(preparing: Bool = false) {
+        guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
+        nativeProcessor.start(preparing: preparing)
+    }
+
+    private func probeNativeInputs(rendering: Bool = false) {
+        guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
+        nativeProcessor.startInputs(rendering: rendering)
+    }
+
+    private func pollCommand() {
+        let file = URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8192,
+              let data = try? Data(contentsOf: file),
+              let command = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              let id = command["id"], id.count <= 80, id != lastCommandID,
+              id != UserDefaults.standard.string(forKey: "nativeLabLastCommandID"),
+              let action = command["action"] else { return }
+        lastCommandID = id
+        UserDefaults.standard.set(id, forKey: "nativeLabLastCommandID")
+        switch action {
+        case "testOpenCaptureReview":
+            if showNative { openCaptureReview() }
+        case "testCloseCaptureReview":
+            if review != nil { review = nil }
+        case "batchStylesAudit":SystemPhotosStyleBatch.shared.audit()
+        case "batchStylesPilot":SystemPhotosStyleBatch.shared.start(limit:3)
+        case "batchStylesStart":SystemPhotosStyleBatch.shared.start()
+        case "batchStylesStop":SystemPhotosStyleBatch.shared.stop()
+        case "batchStylesStatus":log(SystemPhotosStyleBatch.shared.report)
+        case "batchSampleAudio":
+            if let key = command["assetKey"] { SystemPhotosStyleBatch.shared.auditAudio(copyKey: key) }
+        case "batchStylesPlacePilot": SystemPhotosStyleBatch.shared.organize(limit: 3)
+        case "batchStylesPlaceAll": SystemPhotosStyleBatch.shared.organize()
+        case "batchLivePilot14":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:14)
+        case "batchLivePilot16":SystemPhotosStyleBatch.shared.start(limit:1,livePilotSchema:16)
+        case "batchLiveVerified14":SystemPhotosStyleBatch.shared.confirmLivePilot(schema:14)
+        case "batchLiveVerified16":SystemPhotosStyleBatch.shared.confirmLivePilot(schema:16)
+        case "inspect": refresh()
+        case "openBaseline", "openStyles":
+            guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
+            requestStyles = action == "openStyles"
+            refresh()
+            showNative = true
+        case "close": showNative = false
+        case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
+        case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
+        case "showStylePicker": host?.showStylePicker()
+        case "nativeStylePhoto": takeNativeStylePhoto()
+        case "nativeBracketAudit": host?.auditExposureBracket()
+        case "nativeBracketTestLook":
+            if let host, let cast = command["cast"], ["Standard", "Colorful"].contains(cast) {
+                host.setBracketTestLook(cast == "Colorful"
+                    ? CameraStyleSelection(cast: cast, tone: -0.3, color: 0.33, intensity: 1)
+                    : CameraStyleSelection())
+            }
+        case "hardware": log(PaletteNativeBridge.inspectHardware())
+        case "stereoPair":
+            if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
+                StereoPairCapture.shared.capture()
+            }
+        case "stereoStill":
+            if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
+                StereoStillCapture.shared.capture()
+            }
+        case "encodeStereoPair":
+            if #available(iOS 18, *), onCameraExit == nil, !showNative,
+               let key = command["assetKey"], let id = UUID(uuidString: key) {
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let file = try SpatialPhotoEncoder.encodeLabCapture(id)
+                        NativeLabLog.write(["stage": "spatial_heic_encoded", "pair": id.uuidString, "file": file.lastPathComponent])
+                    } catch {
+                        NativeLabLog.write(["stage": "spatial_heic_failed", "pair": id.uuidString, "reason": String(describing: error)])
+                    }
+                }
+            }
+        case "saveStereoPair":
+            if #available(iOS 18, *), onCameraExit == nil, !showNative,
+               let key = command["assetKey"], let pair = UUID(uuidString: key) {
+                Task {
+                    do { NativeLabLog.write(try await SpatialPhotoLibrary.shared.saveAndVerify(pair)) }
+                    catch { NativeLabLog.write(["stage":"spatial_library_failed","pair":pair.uuidString,
+                                                "reason":String(describing: error)]) }
+                }
+            }
+        case "styleState": host?.inspectStyles()
+        case "styleFormats": log(PaletteStyleDiagnostics.inventory())
+        case "syncStyles": host?.syncStyles()
+        case "traceStylesOn": host?.traceStyles(true)
+        case "traceStylesOff": host?.traceStyles(false)
+        case "nativeProcessorProbe": probeNativeProcessor()
+        case "nativeProcessorPrepare": probeNativeProcessor(preparing: true)
+        case "nativeInputProbe": probeNativeInputs()
+        case "nativeRenderProbe": probeNativeInputs(rendering: true)
+        case "softwareInspect": software.inspect()
+        case "softwareProbe": software.probe(command)
+        case "cameraStyleCubeAudit":
+            Task.detached(priority: .userInitiated) { NativeLabLog.write(CameraStyleRendering.verifyPixels()) }
+        case "liveSkinReplay":
+            if let value = command["coverSeconds"], let key = Double(value), key.isFinite, key >= 0 {
+                let movie = URL.documentsDirectory.appending(path: "NativeCameraLab/LiveSkinReplay.mov")
+                Task.detached(priority: .userInitiated) {
+                    do { NativeLabLog.write(try await CameraStyleRendering.auditLiveMovie(movie, cover: key)) }
+                    catch { NativeLabLog.write(["stage":"native_live_skin_replay","error":String(describing: error)]) }
+                }
+            }
+        case "portraitSkinAudit", "livePortraitAudit":
+            Task.detached(priority: .userInitiated) {
+                let live = action == "livePortraitAudit"
+                let file = URL.documentsDirectory.appending(path: "NativeCameraLab/PortraitAudit.png")
+                guard let bytes = try? Data(contentsOf: file), bytes.count == 791555,
+                      SystemPhotos.hash(bytes) == "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5" else {
+                    NativeLabLog.write(["stage":live ? "native_live_portrait_audit" : "native_portrait_skin_audit",
+                                        "error":"Portrait fixture unavailable"])
+                    return
+                }
+                NativeLabLog.write(live ? CameraStyleRendering.auditLivePortraitSample(bytes) : CameraStyleRendering.auditPortraitSample(bytes))
+            }
+        case "softwareOpen", "softwareLive":
+            guard !showNative, !metadataAudit.running, !nativeProcessor.running else { log(["commandID": id, "result": "close active capture or wait for active diagnostic"]); return }
+            showSoftware = true
+            software.configure(command)
+            if action == "softwareLive" { software.start() }
+        case "softwareStyle": software.configure(command)
+        case "softwareStop": software.stop()
+        default: log(["commandID": id, "result": "unsupported action"]); return
+        }
+        log(["commandID": id, "action": action, "result": "dispatched; inspect subsequent logs for outcome"])
+    }
+}
+
+// Keep native setup off the UI thread and show the outcome beside its button.
+// Every published change is delivered on the main queue; native work is serial.
+private final class NativeProcessorProbeModel: ObservableObject {
+    @Published private(set) var running = false
+    @Published private(set) var status = "尚未验证原生引擎初始化。"
+    @Published private(set) var report = ""
+    @Published private(set) var previewImages: [UIImage] = []
+    private let queue = DispatchQueue(label: "PaletteCamera.native-processor-probe")
+
+    func startInputs(rendering: Bool) {
+        guard !running else { return }
+        running = true
+        status = "正在核对固定参考样片…"
+        report = ""
+        previewImages = []
+        queue.async {
+            let logger: ([String: Any]) -> Void = { event in
+                NativeLabLog.write(event)
+                if let step = event["step"] as? String {
+                    let text = step.hasPrefix("render_") ? "正在执行原生风格像素实验：\(step.dropFirst(7))…"
+                        : (step.hasPrefix("decode_") ? "正在解码原生辅助图：\(step.dropFirst(7))…" : "正在检查真实样片和原生元数据…")
+                    DispatchQueue.main.async { self.status = text }
+                }
+            }
+            let value = rendering ? PaletteNativeInputProbe.render(log: logger) : PaletteNativeInputProbe.run(log: logger)
+            NativeLabLog.write(value)
+            let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+            let details = data.map { String(decoding: $0, as: UTF8.self) } ?? "请通过 USB 读取详细日志。"
+            let success = (value[rendering ? "nativeRenderVerified" : "inputDecodingVerified"] as? NSNumber)?.boolValue == true && value["exception"] == nil
+            let passed = rendering ? "观察到原生风格引擎、Metal 处理和实际像素变化。实时相机、HDR 与输入解释仍待验证。"
+                : "4 项真实辅助图已完成原生解码，曲线结构已验证。线性数据含义及风格渲染尚待验证。"
+            let message = success ? passed : "\(rendering ? "原生像素实验" : "输入验证")未通过：\(value["reason"] as? String ?? "请查看详细日志")"
+            var previews: [UIImage] = []
+            if rendering, let run = value["runID"] as? String, UUID(uuidString: run) != nil,
+               let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let directory = documents.appendingPathComponent("NativeRenderLab").appendingPathComponent(run)
+                let files = ["original.png", "appleLogInverse-engine-0.png", "appleLogInverse-engine-1.png"]
+                let loaded = files.compactMap { UIImage(contentsOfFile: directory.appendingPathComponent($0).path) }
+                if loaded.count == 3 { previews = loaded }
+            }
+            DispatchQueue.main.async {
+                self.report = details
+                self.previewImages = previews
+                self.status = message
+                self.running = false
+            }
+        }
+    }
+
+    func start(preparing: Bool) {
+        guard !running else { return }
+        running = true
+        status = "正在加载系统原生处理器…"
+        report = ""
+        queue.async {
+            let value = PaletteSoftwareRenderer.probeNativeProcessor(preparing: preparing, log: { event in
+                NativeLabLog.write(event)
+                if let step = event["step"] as? String {
+                    let text = Self.stepDescription(step)
+                    DispatchQueue.main.async { self.status = text }
+                }
+            })
+            NativeLabLog.write(value)
+            let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
+            let details = data.map { String(decoding: $0, as: UTF8.self) } ?? "日志序列化失败，请通过 USB 读取阶段记录。"
+            let verified = (value["setupResourcesVerified"] as? NSNumber)?.boolValue == true
+            let released = (value["released"] as? NSNumber)?.boolValue == true
+            let prepared = (value["prepareResourcesVerified"] as? NSNumber)?.boolValue == true
+            let success = verified && released && value["exception"] == nil && (!preparing || prepared)
+            let passed = preparing ? "原生处理准备成功：类型 13 已通过，必要资源已就绪。尚未输入或处理图像。"
+                : "初始化成功：4 项原生资源已就绪并正常释放。尚未处理图像，取景画面不会改变。"
+            let failed = preparing ? "原生处理准备未通过" : "初始化未通过"
+            let message = success ? passed : "\(failed)：\(value["reason"] as? String ?? "请查看详细日志")"
+            DispatchQueue.main.async {
+                self.report = details
+                self.status = message
+                self.running = false
+            }
+        }
+    }
+
+    private static func stepDescription(_ step: String) -> String {
+        switch step {
+        case "load_system_bundle": return "正在加载系统原生处理器…"
+        case "validate_runtime_ABI": return "正在核对原生接口…"
+        case "create_metal_queue": return "正在创建 GPU 队列…"
+        case "initialize_without_isp_session": return "正在初始化原生处理器…"
+        case "get_native_streaming_configuration", "assign_configuration": return "正在设置原生流式配置…"
+        case "native_setup": return "正在建立原生处理资源…"
+        case "verify_setup_resources": return "正在检查 4 项必要资源…"
+        case "native_prepare_type_13": return "正在执行原生处理准备（类型 13）…"
+        case "verify_prepare_resources": return "正在检查渲染器及处理准备资源…"
+        case "release_processor": return "正在释放原生处理器…"
+        default: return "正在验证原生引擎…"
+        }
+    }
+}
+
+// This probe only examines metadata supplied by the target's own public
+// capture graph. No synthetic fields, renderer, photos or pixel data are saved.
+private final class NativeMetadataAudit: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published private(set) var running = false
+    @Published private(set) var status = "只记录原生帧元数据键、类型与长度，不保存图像。"
+    private let queue = DispatchQueue(label: "PaletteCamera.native-metadata-audit")
+    private var session: AVCaptureSession?
+    private var device: AVCaptureDevice?
+    private var frame = 0
+    private var runID = UUID()
+    private static let fieldNames = ["GlobalToneCurveLookUpTable", "LTMRelativeBrightness", "HRGainDownRatio",
+        "LTMDigitalGain", "ispDGain", "ispDGainRangeExpansionFactor", "BrightnessValue", "FaceBasedGlobalExposureBoostRatio",
+        "TransferFunction", "ColorPrimaries", "YCbCrMatrix", "SmartStyle", "SemanticStyle", "LinearMetadata", "PersonMask", "SkinMask", "SkyMask"]
+
+    func start(zoom: CGFloat) {
+        guard !running else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            status = "请先授予相机权限。"; return
+        }
+        running = true
+        status = "正在采样物理主摄 \(Int(zoom))×"
+        queue.async { self.begin(zoom: zoom) }
+    }
+
+    private func begin(zoom: CGFloat) {
+        let id = UUID()
+        runID = id
+        frame = 0
+        do {
+            guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                  !camera.isVirtualDevice else { finish("物理主摄不可用"); return }
+            let graph = AVCaptureSession()
+            let input = try AVCaptureDeviceInput(device: camera)
+            let output = AVCaptureVideoDataOutput()
+            output.videoSettings = [:] // Ask for the native output format.
+            output.alwaysDiscardsLateVideoFrames = true
+            output.setSampleBufferDelegate(self, queue: queue)
+            graph.beginConfiguration()
+            if graph.canSetSessionPreset(.high) { graph.sessionPreset = .high }
+            guard graph.canAddInput(input), graph.canAddOutput(output) else {
+                graph.commitConfiguration(); finish("采集接口不可用"); return
+            }
+            graph.addInput(input)
+            graph.addOutput(output)
+            graph.commitConfiguration()
+            session = graph
+            device = camera
+            try camera.lockForConfiguration()
+            camera.videoZoomFactor = min(camera.maxAvailableVideoZoomFactor, max(camera.minAvailableVideoZoomFactor, zoom))
+            camera.unlockForConfiguration()
+            graph.startRunning()
+            NativeLabLog.write(["stage": "native_metadata_audit_start", "runID": id.uuidString,
+                "requestedZoom": Double(zoom), "actualZoom": Double(camera.videoZoomFactor),
+                "deviceType": camera.deviceType.rawValue, "virtual": camera.isVirtualDevice,
+                "running": graph.isRunning])
+            guard graph.isRunning else { finish("采集会话启动失败"); return }
+            queue.asyncAfter(deadline: .now() + 10) {
+                if self.runID == id, self.session != nil { self.finish("采样超时，检查已记录的帧") }
+            }
+        } catch { finish(error.localizedDescription) }
+    }
+
+    func cancel() { queue.async { if self.session != nil { self.finish("已停止采样") } } }
+
+    private func finish(_ message: String) {
+        if session?.isRunning == true { session?.stopRunning() }
+        session = nil; device = nil
+        NativeLabLog.write(["stage": "native_metadata_audit_end", "runID": runID.uuidString,
+                           "receivedFrames": frame, "result": message])
+        DispatchQueue.main.async { self.running = false; self.status = message }
+    }
+
+    private static func summarize(_ value: Any?) -> [String: Any] {
+        guard let dictionary = value as? [String: Any] else { return ["present": false] }
+        var found: [[String: Any]] = []
+        var visited = 0
+        func scan(_ dict: [String: Any], _ prefix: String, _ depth: Int) {
+            guard depth <= 4 else { return }
+            for key in dict.keys.sorted() {
+                guard visited < 2048, let item = dict[key] else { return }
+                visited += 1
+                let path = prefix + key
+                if Self.fieldNames.contains(where: { key.localizedCaseInsensitiveContains($0) }) {
+                    var entry: [String: Any] = ["path": path, "type": String(describing: type(of: item))]
+                    if let data = item as? Data { entry["bytes"] = data.count }
+                    else if let array = item as? [Any] { entry["count"] = array.count }
+                    else if let nested = item as? [String: Any] { entry["count"] = nested.count }
+                    found.append(entry)
+                }
+                if let child = item as? [String: Any] { scan(child, path + "/", depth + 1) }
+            }
+        }
+        scan(dictionary, "", 0)
+        return ["present": true, "topLevelKeys": dictionary.keys.sorted(), "candidates": found,
+                "visitedKeys": visited, "scanLimit": 2048, "candidateMatch": "case-insensitive symbol-name fragment; absence is not proof of absence in the ISP"]
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard session != nil, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        frame += 1
+        // Record three frames after initial exposure/white-balance settling.
+        guard [30, 45, 60].contains(frame) else { return }
+        NativeLabLog.write(PaletteStyleDiagnostics.inspect(sample: sampleBuffer))
+        let samplePropagated = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,
+                                                             attachmentMode: kCMAttachmentMode_ShouldPropagate)
+        let sampleLocal = CMCopyDictionaryOfAttachments(allocator: kCFAllocatorDefault, target: sampleBuffer,
+                                                        attachmentMode: kCMAttachmentMode_ShouldNotPropagate)
+        let perSample = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]]) ?? []
+        let formatExtensions = CMSampleBufferGetFormatDescription(sampleBuffer).map { CMFormatDescriptionGetExtensions($0) }
+        NativeLabLog.write(["stage": "native_metadata_audit_frame", "runID": runID.uuidString, "frame": frame,
+            "zoom": Double(device?.videoZoomFactor ?? 0), "width": CVPixelBufferGetWidth(pixel), "height": CVPixelBufferGetHeight(pixel),
+            "pixelFormat": String(format: "%08X", CVPixelBufferGetPixelFormatType(pixel)),
+            "samplePropagated": Self.summarize(samplePropagated), "sampleLocal": Self.summarize(sampleLocal),
+            "pixelPropagated": Self.summarize(CVBufferCopyAttachments(pixel, .shouldPropagate)),
+            "pixelLocal": Self.summarize(CVBufferCopyAttachments(pixel, .shouldNotPropagate)),
+            "perSample": perSample.prefix(8).map { Self.summarize($0) },
+            "formatExtensions": Self.summarize(formatExtensions)])
+        if frame == 60 { queue.async { if self.session != nil { self.finish("已采集 3 帧元数据记录，未保存画面") } } }
+    }
+}
+
+enum NativeLabLog {
+    static func write(_ value: [String: Any]) {
+        do {
+            let directory = URL.documentsDirectory.appendingPathComponent("NativeCameraLab", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var event = value
+            event["timestamp"] = ISO8601DateFormatter().string(from: Date())
+            event["appBuild"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+            let data = try JSONSerialization.data(withJSONObject: event, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("json"), options: .atomic)
+        } catch { NSLog("NativeLab log write failed: %@", error.localizedDescription) }
+    }
+}
+
+private struct NativeCameraSurface: UIViewControllerRepresentable {
+    let hostReady: (NativeCameraHost) -> Void
+    let close: () -> Void
+    let captureStatus: (String) -> Void
+    let captureThumbnail: (UIImage, String) -> Void
+    func makeUIViewController(context: Context) -> UIViewController {
+        let host = NativeCameraHost()
+        host.close = close
+        host.captureStatus = captureStatus
+        host.captureThumbnail = captureThumbnail
+        DispatchQueue.main.async { hostReady(host) }
+        return host
+    }
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) { }
+}
+
+private struct ApplePhotoReview: UIViewControllerRepresentable {
+    let viewer: UIViewController
+    let library: PHFetchResult<PHAsset>
+    let returnToCamera: () -> Void
+    let openLibrary: () -> Void
+    let appeared: () -> Void
+
+    // Photos rewrites the navigation items itself as its controls change.
+    // Keep the camera-roll controls in the surrounding navigation view.
+    final class Navigation: UINavigationController {
+        weak var photo: UIViewController?
+        let album = UIButton(type: .system)
+        var roll: CameraRollStrip?
+        private var timer: Timer?
+        func installControls(library: PHFetchResult<PHAsset>, viewer: UIViewController, openLibrary: @escaping () -> Void) {
+            photo = viewer
+            album.setImage(UIImage(systemName: "photo.on.rectangle"), for: .normal)
+            album.accessibilityLabel = "所有照片"
+            album.addAction(UIAction { _ in openLibrary() }, for: .touchUpInside)
+            let strip = CameraRollStrip(library: library, viewer: viewer)
+            roll = strip
+            for control in [album as UIView, strip] {
+                control.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(control)
+            }
+            NSLayoutConstraint.activate([
+                album.trailingAnchor.constraint(equalTo: navigationBar.trailingAnchor, constant: -102),
+                album.centerYAnchor.constraint(equalTo: navigationBar.centerYAnchor),
+                album.widthAnchor.constraint(equalToConstant: 40), album.heightAnchor.constraint(equalToConstant: 44),
+                strip.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+                strip.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -2),
+                strip.heightAnchor.constraint(equalToConstant: 36)
+            ])
+        }
+        private func refreshControls() {
+            guard let photo, let roll else { return }
+            let hidden = topViewController !== photo || presentedViewController != nil ||
+                         photo.presentedViewController != nil || isNavigationBarHidden
+            album.isHidden = hidden
+            roll.isHidden = hidden
+            guard !hidden else { return }
+            if !view.subviews.suffix(2).elementsEqual([album as UIView, roll], by: { $0 === $1 }) {
+                view.bringSubviewToFront(album)
+                view.bringSubviewToFront(roll)
+            }
+            if let current = PaletteNativeBridge.visiblePhotoIdentifier(in: photo) { roll.display(current) }
+        }
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            refreshControls()
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshControls() }
+            }
+        }
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            timer?.invalidate()
+            timer = nil
+        }
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            refreshControls()
+        }
+    }
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate {
+        let parent: ApplePhotoReview
+        let camera = UIViewController()
+        private var shown = false
+        init(_ parent: ApplePhotoReview) { self.parent = parent }
+        func navigationController(_ navigationController: UINavigationController,
+                                  didShow viewController: UIViewController, animated: Bool) {
+            if viewController === parent.viewer {
+                if !shown { shown = true; parent.appeared() }
+            } else if shown && viewController === camera { parent.returnToCamera() }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let coordinator = context.coordinator
+        coordinator.camera.navigationItem.backButtonTitle = "相机"
+        let navigation = Navigation(rootViewController: coordinator.camera)
+        navigation.overrideUserInterfaceStyle = .dark
+        navigation.delegate = coordinator
+        navigation.pushViewController(viewer, animated: false)
+        navigation.installControls(library: library, viewer: viewer, openLibrary: openLibrary)
+        return navigation
+    }
+    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+}
+
+private final class CameraRollStrip: UIStackView {
+    let library: PHFetchResult<PHAsset>
+    weak var viewer: UIViewController?
+    private var selectedID: String?
+    private var index = 0
+    private var requests: [PHImageRequestID] = []
+
+    init(library: PHFetchResult<PHAsset>, viewer: UIViewController) {
+        self.library = library
+        self.viewer = viewer
+        super.init(frame: .zero)
+        axis = .horizontal
+        alignment = .center
+        spacing = 3
+        isAccessibilityElement = true
+        accessibilityLabel = "照片选取器"
+        accessibilityTraits = .adjustable
+    }
+    required init(coder: NSCoder) { fatalError("Use init(library:viewer:)") }
+
+    func display(_ identifier: String) {
+        guard identifier != selectedID,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
+        let position = library.index(of: asset)
+        guard position != NSNotFound else { return }
+        index = position
+        selectedID = identifier
+        accessibilityValue = "照片\(position + 1) / \(library.count)"
+        NativeLabLog.write(["stage":"native_review_current_photo","assetToken":SystemPhotos.token(identifier),
+                            "index":position,"count":library.count])
+        requests.forEach { PHImageManager.default().cancelImageRequest($0) }
+        requests.removeAll()
+        for child in arrangedSubviews { child.removeFromSuperview() }
+        let start = max(0, min(position - 3, library.count - 7))
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .opportunistic
+        for i in start..<min(start + 7, library.count) {
+            let item = UIButton(type: .custom)
+            item.clipsToBounds = true
+            item.layer.cornerRadius = 4
+            item.backgroundColor = .secondarySystemFill
+            item.imageView?.contentMode = .scaleAspectFill
+            item.contentHorizontalAlignment = .fill
+            item.contentVerticalAlignment = .fill
+            item.layer.borderColor = UIColor.white.cgColor
+            item.layer.borderWidth = i == position ? 2 : 0
+            item.addAction(UIAction { [weak self] _ in self?.select(i) }, for: .touchUpInside)
+            addArrangedSubview(item)
+            let size: CGFloat = i == position ? 35 : 27
+            NSLayoutConstraint.activate([item.widthAnchor.constraint(equalToConstant: size),
+                                         item.heightAnchor.constraint(equalToConstant: size)])
+            requests.append(PHImageManager.default().requestImage(for: library.object(at: i),
+                targetSize: CGSize(width: 110, height: 110), contentMode: .aspectFill, options: options) { [weak item] image, _ in
+                    guard let image else { return }
+                    DispatchQueue.main.async { item?.setImage(image.withRenderingMode(.alwaysOriginal), for: .normal) }
+                })
+        }
+    }
+    private func select(_ position: Int) {
+        guard let viewer, position >= 0, position < library.count else { return }
+        PaletteNativeBridge.showPhoto(at: UInt(position), expected: library.object(at: position), in: viewer)
+    }
+    override func accessibilityIncrement() { select(index + 1) }
+    override func accessibilityDecrement() { select(index - 1) }
+}
+
+// Keep the same paging and return behavior when this system version cannot
+// construct the native viewer. Resolve only visible pages and their neighbors.
+private struct CameraRollPages: UIViewControllerRepresentable {
+    let library: PHFetchResult<PHAsset>
+    let start: Int
+    let thumbnail: UIImage?
+
+    final class Page: UIHostingController<NativeGalleryPhoto> {
+        let index: Int
+        init(index: Int, asset: PHAsset, thumbnail: UIImage?) {
+            self.index = index
+            super.init(rootView: NativeGalleryPhoto(identifier: asset.localIdentifier, thumbnail: thumbnail))
+        }
+        @MainActor required dynamic init?(coder: NSCoder) { return nil }
+    }
+
+    final class Coordinator: NSObject, UIPageViewControllerDataSource {
+        let source: CameraRollPages
+        init(_ source: CameraRollPages) { self.source = source }
+        func page(at index: Int) -> Page? {
+            guard index >= 0, index < source.library.count else { return nil }
+            return Page(index: index, asset: source.library.object(at: index),
+                        thumbnail: index == source.start ? source.thumbnail : nil)
+        }
+        func pageViewController(_ controller: UIPageViewController, viewControllerBefore current: UIViewController) -> UIViewController? {
+            (current as? Page).flatMap { page(at: $0.index - 1) }
+        }
+        func pageViewController(_ controller: UIPageViewController, viewControllerAfter current: UIViewController) -> UIViewController? {
+            (current as? Page).flatMap { page(at: $0.index + 1) }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let controller = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        controller.dataSource = context.coordinator
+        if let first = context.coordinator.page(at: start) {
+            controller.setViewControllers([first], direction: .forward, animated: false)
+        }
+        return controller
+    }
+    func updateUIViewController(_ controller: UIPageViewController, context: Context) {}
+}
+
+private struct NativeGalleryPhoto: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let identifier: String?
+    let thumbnail: UIImage?
+    @State private var video: PHAsset?
+    @State private var image: UIImage?
+    @State private var livePhoto: PHLivePhoto?
+    @State private var loaded = false
+
+    var body: some View {
+        Group {
+            if let video {
+                SystemVideoDetail(asset: video)
+            } else if let livePhoto {
+                LivePhotoSurface(photo: livePhoto).accessibilityLabel("实况照片预览")
+            } else if let image = image ?? thumbnail {
+                Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("系统照片预览")
+            } else if loaded {
+                ContentUnavailableView(identifier == nil ? "暂无照片" : "无法读取照片", systemImage: "photo")
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+        .navigationTitle(video != nil ? "视频" : (livePhoto == nil ? "照片" : "实况照片"))
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            guard let identifier, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+                image = nil; livePhoto = nil; video = nil; loaded = true; return
+            }
+            if asset.mediaType == .video { video = asset; loaded = true; return }
+            let current = await SystemPhotos.thumbnail(asset, size: CGSize(width: 1800, height: 1800), fullPreview: true)
+            guard !Task.isCancelled else { return }
+            image = current
+            let motion = asset.mediaSubtypes.contains(.photoLive) ? await SystemPhotos.livePhoto(asset) : nil
+            guard !Task.isCancelled else { return }
+            livePhoto = motion
+            loaded = true
+            NativeLabLog.write(["stage":"native_review_loaded","assetToken":SystemPhotos.token(identifier),
+                                "imageLoaded":image != nil,"liveLoaded":livePhoto != nil])
+        }
+    }
+}
+
+// A UIKit container supplies explicit containment, edge constraints and an exit
+// gesture independently of private control layout. No overlay steals native buttons.
+final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
+    var close: (() -> Void)?
+    var captureStatus: ((String) -> Void)?
+    var captureThumbnail: ((UIImage, String) -> Void)?
+    private var native: UIViewController?
+    private var installed = false
+    private var styleTimer: Timer?
+    private var lastStyleData: Data?
+    private let styledViewfinder = NativeStyleViewfinder()
+    private var previewTimer: Timer?
+    private var bottomShutterConnected = false
+    private var requestedLivePhoto: Bool?
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard let root = native?.viewIfLoaded, let well = NSClassFromString("CAMImageWell") else { return }
+        func hideSystemWell(in view: UIView) {
+            if view.isKind(of: well) {
+                view.isHidden = true
+                view.accessibilityElementsHidden = true
+                return
+            }
+            for child in view.subviews { hideSystemWell(in: child) }
+        }
+        hideSystemWell(in: root)
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        let gesture = UILongPressGestureRecognizer(target: self, action: #selector(exitGesture(_:)))
+        gesture.numberOfTouchesRequired = 2
+        gesture.minimumPressDuration = 0.8
+        gesture.cancelsTouchesInView = false
+        gesture.delegate = self
+        view.addGestureRecognizer(gesture)
+        view.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "关闭原生相机实验", target: self, selector: #selector(accessibleExit))]
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        UIApplication.shared.isIdleTimerDisabled = true
+        if installed { startPreviewUpdates(); return }
+        installed = true
+        snapshot(stage: "host_visible_before_native_init")
+        DispatchQueue.main.async { [weak self] in self?.installNative() }
+    }
+
+    private func installNative() {
+        NativeLabLog.write(["stage": "native_init_started"])
+        let child = PaletteNativeBridge.makeController()
+        native = child
+        NativeLabLog.write(["stage": "native_init_returned", "class": String(describing: type(of: child))])
+        addChild(child)
+        child.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(child.view)
+        NSLayoutConstraint.activate([
+            child.view.leadingAnchor.constraint(equalTo: view.leadingAnchor), child.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            child.view.topAnchor.constraint(equalTo: view.topAnchor), child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        child.didMove(toParent: self)
+        startPreviewUpdates()
+        view.layoutIfNeeded()
+        NativeLabLog.write(PaletteStyleDiagnostics.inventory())
+        inspectStyles()
+        snapshot(stage: "native_embedded")
+        for seconds in [1.0, 3.0, 8.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.snapshot(stage: "native_after_\(Int(seconds))s") }
+        }
+    }
+
+    private func startPreviewUpdates() {
+        guard previewTimer == nil else { return }
+        previewTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            guard let self, let native = self.native,
+                  let layer = PaletteStyleDiagnostics.preview(for: native) else {
+                self?.styledViewfinder.stop()
+                return
+            }
+            self.connectBottomShutter(native)
+            self.openRequestedStylePicker()
+            guard let look = self.selectedLook(native) else {
+                self.styledViewfinder.stop()
+                return
+            }
+            let live = self.requestedLivePhoto ?? (PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native) > 0)
+            self.styledViewfinder.update(layer, selection: look, live: live)
+        }
+    }
+
+    private var pendingPhoto: NativeStylePhoto?
+    private var pendingBracket: NativeBracketAudit?
+    private var bracketTestLook: CameraStyleSelection?
+
+    func setBracketTestLook(_ look: CameraStyleSelection) {
+        guard pendingPhoto == nil, pendingBracket == nil else { return }
+        bracketTestLook = look
+        NativeLabLog.write(["stage": "native_bracket_test_look", "cast": look.cast,
+                            "tone": look.tone, "color": look.color])
+    }
+
+    func selectLivePhoto(_ enabled: Bool) -> Bool {
+        guard pendingPhoto == nil, pendingBracket == nil else { return requestedLivePhoto == true }
+        guard enabled else {
+            requestedLivePhoto = false
+            captureStatus?("实况照片已关闭")
+            return false
+        }
+        guard let native, let session = PaletteStyleDiagnostics.preview(for: native)?.session,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              output.isLivePhotoCaptureSupported else {
+            captureStatus?("当前相机模式不支持实况照片")
+            return false
+        }
+        session.beginConfiguration()
+        if !session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }),
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+           let microphone = AVCaptureDevice.default(for: .audio),
+           let input = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(input) {
+            session.addInput(input)
+        }
+        if !output.isLivePhotoCaptureEnabled { output.isLivePhotoCaptureEnabled = true }
+        if output.isLivePhotoCaptureSuspended { output.isLivePhotoCaptureSuspended = false }
+        session.commitConfiguration()
+        requestedLivePhoto = output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        captureStatus?(requestedLivePhoto == true ? "实况照片已开启" : "当前相机模式不支持实况照片")
+        NativeLabLog.write(["stage":"native_live_mode","enabled":requestedLivePhoto == true,
+                            "audioInput":session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }])
+        return requestedLivePhoto == true
+    }
+
+    func focusCloseOnMainCamera() {
+        guard pendingPhoto == nil, pendingBracket == nil, let native, let preview = PaletteStyleDiagnostics.preview(for: native),
+              let device = preview.session?.inputs.compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
+                .first(where: { $0.hasMediaType(.video) && $0.position == .back }),
+              let main = ([device] + device.constituentDevices).first(where: {
+                  $0.deviceType == .builtInWideAngleCamera && $0.isFocusModeSupported(.continuousAutoFocus)
+              }) else {
+            captureStatus?("请切换到可对焦的后置主摄")
+            return
+        }
+        guard device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) else {
+            captureStatus?("当前后摄配置无法连续对焦")
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.deviceType == .builtInDualWideCamera,
+               let threshold = device.virtualDeviceSwitchOverVideoZoomFactors.first {
+                let firstWide = CGFloat(threshold.doubleValue)
+                device.videoZoomFactor = min(device.maxAvailableVideoZoomFactor,
+                                             max(device.minAvailableVideoZoomFactor, firstWide))
+            }
+            let point = preview.captureDevicePointConverted(fromLayerPoint: CGPoint(x: preview.bounds.midX, y: preview.bounds.midY))
+            device.focusPointOfInterest = point
+            device.focusMode = .continuousAutoFocus
+            captureStatus?(main.minimumFocusDistance > 0 ? "主摄近摄 · 最近约 \(main.minimumFocusDistance) 毫米" : "主摄近摄 · 已请求连续对焦")
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak device] in
+                guard let device else { return }
+                NativeLabLog.write(["stage":"native_close_focus","camera":(device.activePrimaryConstituent ?? device).deviceType.rawValue,
+                                    "minimumFocusDistanceMM":main.minimumFocusDistance,
+                                    "zoomFactor":device.videoZoomFactor,"continuousFocus":device.focusMode == .continuousAutoFocus,
+                                    "adjustingFocus":device.isAdjustingFocus])
+            }
+        } catch { captureStatus?(error.localizedDescription) }
+    }
+
+    private func connectBottomShutter(_ native: UIViewController) {
+        guard !bottomShutterConnected else { return }
+        bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
+            guard let self, let native = self.native else { return false }
+            guard let look = self.captureSelection(native) else {
+                self.captureStatus?("摄影风格尚未就绪")
+                return true
+            }
+            self.captureStyledPhoto(look, source: "bottom") { [weak self] message in self?.captureStatus?(message) }
+            return true
+        }, in: native)
+        if bottomShutterConnected { NativeLabLog.write(["stage":"native_bottom_shutter_connected"]) }
+    }
+
+    private func selectedLook(_ controller: UIViewController) -> CameraStyleSelection? {
+        if let bracketTestLook { return bracketTestLook }
+        guard let values = PaletteStyleDiagnostics.selectedLook(in: controller),
+              let cast = values["name"] as? String, let tone = values["toneBias"] as? Double,
+              let color = values["colorBias"] as? Double, let intensity = values["castIntensity"] as? Double else { return nil }
+        return CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity)
+    }
+
+    private func captureSelection(_ controller: UIViewController) -> CameraStyleSelection? {
+        guard let selection = selectedLook(controller) else { return nil }
+        if bracketTestLook != nil, !selection.isNeutral, styledViewfinder.presentedSelection != selection { return nil }
+        if !selection.isNeutral, let shown = styledViewfinder.presentedSelection, shown != selection { return nil }
+        return selection
+    }
+
+    func takeStylePhoto(status: @escaping (String) -> Void) {
+        guard let native, let look = captureSelection(native) else {
+            status("摄影风格尚未就绪")
+            return
+        }
+        captureStyledPhoto(look, source: "styleButton", status: status)
+    }
+
+    private func captureStyledPhoto(_ look: CameraStyleSelection, source: String, allowsHDRBracket: Bool = true,
+                                    status: @escaping (String) -> Void) {
+        guard pendingPhoto == nil, pendingBracket == nil else { return }
+        guard let native, let preview = PaletteStyleDiagnostics.preview(for: native),
+              let session = preview.session, session.isRunning,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              let connection = output.connection(with: .video), connection.isActive else {
+            status("当前模式未提供照片输出")
+            NativeLabLog.write(["stage":"native_style_shutter_unavailable","source":source])
+            return
+        }
+        let device = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+            .first(where: { $0.hasMediaType(.video) })
+        let physical = device?.activePrimaryConstituent ?? device
+        let mainCamera = physical?.deviceType == .builtInWideAngleCamera && physical?.position == .back
+        let resolvedFlash = PaletteStyleDiagnostics.resolvedCaptureFlashMode(in: native)
+        let requestedFlash = AVCaptureDevice.FlashMode(rawValue: resolvedFlash) ?? .off
+        let flash: AVCaptureDevice.FlashMode = CameraService.supportsFlash(output.supportedFlashModes, requestedFlash) ? requestedFlash : .off
+        let flashScene = output.isFlashScene
+        let sceneMonitoringOff = output.photoSettingsForSceneMonitoring?.flashMode == .off
+        let needsFlash = flash == .on || (flash == .auto && (flashScene || sceneMonitoringOff))
+        let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
+        let wantsLive = requestedLivePhoto ?? (liveMode > 0)
+        let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
+        if requestedLivePhoto == true && !live {
+            status("当前实况拍摄暂不可用")
+            return
+        }
+        if let previewConnection = preview.connection {
+            let rotation = previewConnection.videoRotationAngle
+            if connection.videoRotationAngle != rotation, connection.isVideoRotationAngleSupported(rotation) {
+                connection.videoRotationAngle = rotation
+            }
+            if connection.isVideoMirroringSupported, connection.isVideoMirrored != previewConnection.isVideoMirrored {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = previewConnection.isVideoMirrored
+            }
+        }
+        let portrait = PaletteStyleDiagnostics.portraitEffectSelected(in: native)
+        if #available(iOS 18, *), allowsHDRBracket, source == "bottom", mainCamera, !portrait, !live, !needsFlash, device?.isTorchActive != true,
+           output.maxBracketedCapturePhotoCount >= 3, output.availablePhotoCodecTypes.contains(.jpeg) {
+            captureHDRBracket(with: output, look: look, status: status)
+            return
+        }
+        let root = live ? URL.temporaryDirectory.appending(path: "PaletteNativeCapture-\(UUID())", directoryHint: .isDirectory) : nil
+        if let root {
+            do { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
+            catch { status(error.localizedDescription); return }
+        }
+        let job = NativeStylePhoto { [weak self] data, skin, movie, error in
+            Task { @MainActor in
+                defer {
+                    self?.pendingPhoto = nil
+                    if let root { try? FileManager.default.removeItem(at: root) }
+                }
+                do {
+                    if let error { throw error }
+                    guard let data else { throw StyleRenderError.renderFailed }
+                    guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
+                    let editable = try await Task.detached(priority: .userInitiated) {
+                        NativeLabLog.write(CaptureEvidence.inspect(data))
+                        let renderer = CameraStyleRendering()
+                        guard let movie, let root else {
+                            let rendered = try renderer.still(data, selection: look, nativeCapture: true,
+                                                              mainCamera: mainCamera, skinMatte: skin)
+                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
+                            return (image.data, nil as URL?, image.hdrPreserved, true)
+                        }
+                        let target = root.appending(path: "styled.mov")
+                        let motionSource: URL
+                        var keySkin: LiveSkinProtection?
+                        var skinMasks: [CGImage?] = []
+                        if look.isNeutral {
+                            motionSource = movie.url
+                        } else {
+                            motionSource = root.appending(path: "rendered.mov")
+                            let tracker = LiveSkinTracker()
+                            var nearestDistance = Double.infinity
+                            let references = look.protectsSkin ? await LiveFaceReference.collect(in: movie.url) : []
+                            var protectedFrames = 0, detectedFrames = 0, trackedFrames = 0
+                            var lastStrength: Double?
+                            var maxStrengthStep = 0.0
+                            var frameIndex = 0
+                            let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) {
+                                input, output, pts, track in
+                                let source = CIImage(cvPixelBuffer: input)
+                                let transform = CameraStyleRendering.coreImageDisplayTransform(size: source.extent.size, track: track)
+                                let time = pts.seconds
+                                var liveSkin: LiveSkinProtection?
+                                if look.protectsSkin, time.isFinite {
+                                    let displayed = CIImage(cvPixelBuffer: input).transformed(by: transform)
+                                    let (observation, followed) = renderer.movieSkin(displayed, time: time, references: references)
+                                    liveSkin = tracker.update(observation, at: time)
+                                    if followed { trackedFrames += 1 } else if observation != nil { detectedFrames += 1 }
+                                    let strength = liveSkin?.strength ?? 0
+                                    if strength > 0 { protectedFrames += 1 }
+                                    if let lastStrength { maxStrengthStep = max(maxStrengthStep, abs(strength - lastStrength)) }
+                                    lastStrength = strength
+                                    let distance = abs(time - movie.coverTime.seconds)
+                                    if distance < nearestDistance {
+                                        nearestDistance = distance
+                                        keySkin = liveSkin
+                                    }
+                                }
+                                let storeMask = look.protectsSkin && frameIndex.isMultiple(of: 2)
+                                let mask = try renderer.renderMotionFrame(input, into: output, selection: look,
+                                    displayTransform: transform, liveSkin: liveSkin, exportSkin: storeMask)
+                                if storeMask { skinMasks.append(mask) }
+                                frameIndex += 1
+                            }
+                            NativeLabLog.write(["stage":"native_live_skin_motion","cast":look.cast,
+                                                "opticallyTracked":trackedFrames,"faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
+                                                "maxStrengthStep":maxStrengthStep,"coverStrength":keySkin?.strength ?? 0,
+                                                "coverFrameOffsetSeconds":nearestDistance.isFinite ? nearestDistance : -1])
+                            try renderedMovie.write(to: motionSource, options: .atomic)
+                        }
+                        try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
+                            ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks)
+                        let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
+                        let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
+                        guard try LivePhotoVideo.preservesLivePairTracks(raw, in: finalMovie) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        NativeLabLog.write(["stage":"native_live_tracks_validated","pictureGradesApplied":!look.isNeutral,
+                                            "frameCount":try LivePhotoVideo.frameCount(of:finalMovie),"originalTracksPreserved":true])
+                        let rendered = try renderer.still(data, selection: look, nativeCapture: true,
+                                                          mainCamera: mainCamera, matchLiveMotion: true, liveSkin: keySkin)
+                        let still = root.appending(path: "styled.heic")
+                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
+                            try image.data.write(to: still, options: .atomic)
+                            if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
+                                if !look.isNeutral, movie.coverTime.isNumeric {
+                                    await renderer.auditSavedMotion(source: movie.url, result: target, coverTime: movie.coverTime,
+                                                                    selection: look, liveSkin: keySkin)
+                                }
+                                return (image.data, target, image.hdrPreserved, true)
+                            }
+                        }
+                        guard look.isNeutral else { throw StyleBatchError.invalidOutput }
+                        let compatible = try StyleBatchConversion.convert(data, date: nil, livePhoto: true, preservePhotoGraph: true)
+                        try compatible.data.write(to: still, options: .atomic)
+                        guard await SystemPhotos.acceptsLivePair(still: still, movie: target) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        return (compatible.data, target, compatible.hdrPreserved, false)
+                    }.value
+                    try await self?.saveNativeCapture(editable.0, pair: editable.1, hdr: editable.2, bakedLook: editable.3,
+                                                    look: look, source: source, method: live ? "live" : "single", status: status)
+                } catch {
+                    status(error.localizedDescription)
+                    NativeLabLog.write(["stage":"native_style_shutter_failed","error":error.localizedDescription])
+                }
+            }
+        }
+        let settings = output.availablePhotoCodecTypes.contains(.hevc)
+            ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
+        settings.maxPhotoDimensions = output.maxPhotoDimensions
+        let maximumQuality = output.maxPhotoQualityPrioritization
+        settings.flashMode = flash
+        settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
+        settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
+        settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
+        settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
+        settings.embedsPortraitEffectsMatteInPhoto = settings.isPortraitEffectsMatteDeliveryEnabled
+        if portrait {
+            settings.enabledSemanticSegmentationMatteTypes = output.enabledSemanticSegmentationMatteTypes
+        } else if output.enabledSemanticSegmentationMatteTypes.contains(.skin) {
+            settings.enabledSemanticSegmentationMatteTypes = [.skin]
+        }
+        settings.embedsSemanticSegmentationMattesInPhoto = !settings.enabledSemanticSegmentationMatteTypes.isEmpty
+        if let root {
+            settings.livePhotoMovieFileURL = root.appending(path: "capture.mov")
+            if !look.isNeutral, output.availableLivePhotoVideoCodecTypes.contains(.hevc) {
+                settings.livePhotoVideoCodecType = .hevc
+            }
+        }
+        NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
+                            "resolvedFlashMode":resolvedFlash,"requestedFlashMode":settings.flashMode.rawValue,
+                            "flashScene":flashScene,"portraitEffectSelected":portrait,
+                            "depthRequested":settings.isDepthDataDeliveryEnabled,
+                            "portraitMatteRequested":settings.isPortraitEffectsMatteDeliveryEnabled,
+                            "deviceType":device?.deviceType.rawValue ?? "",
+                            "primaryCamera":physical?.deviceType.rawValue ?? "",
+                            "maxPhotoQuality":output.maxPhotoQualityPrioritization.rawValue,
+                            "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
+                            "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
+        pendingPhoto = job
+        status("正在拍摄")
+        output.capturePhoto(with: settings, delegate: job)
+    }
+
+    private func saveNativeCapture(_ data: Data, pair: URL? = nil, hdr: Bool, bakedLook: Bool,
+                                   look: CameraStyleSelection, source: String, method: String,
+                                   status: (String) -> Void) async throws {
+        let filename = "PaletteStyleCapture-\(UUID()).heic"
+        let identifier = try await SystemPhotos.savePhoto(data, filename: filename, pairedVideo: pair)
+        if let thumbnail = CaptureModel.makeThumbnail(data) { captureThumbnail?(thumbnail, identifier) }
+        status(pair != nil ? (bakedLook ? "已保存可调色 Live Photo" : "已保存可调色 Live Photo · 可在照片中选风格")
+                           : (method == "exposure-bracket" ? "已保存可调色 HDR 照片" : "已保存可调色照片"))
+        NativeLabLog.write(["stage":"native_style_shutter_saved","source":source,"cast":look.cast,
+                            "tone":look.tone,"color":look.color,"intensity":look.intensity,
+                            "live":pair != nil,"hdrPreserved":hdr,"captureLookBakedIntoStill":bakedLook,
+                            "captureMethod":method,"assetToken":SystemPhotos.token(identifier),"filename":filename,"assetsWritten":1])
+    }
+
+    private func captureHDRBracket(with output: AVCapturePhotoOutput, look: CameraStyleSelection,
+                                   status: @escaping (String) -> Void) {
+        let job = NativeBracketAudit { [weak self] frames, failure in
+            Task { @MainActor in
+                guard let self else { return }
+                let editable: Data
+                do {
+                    let captured = try await Task.detached(priority: .userInitiated) {
+                        guard failure == nil, let center = frames.first(where: { $0.bias == 0 }) else {
+                            throw NativeHDRFusion.Failure.incomplete
+                        }
+                        let fusion = try NativeHDRFusion.render(frames)
+                        let fused = try CameraStyleRendering().still(center.data, selection: look, nativeCapture: true,
+                                                                    mainCamera: true, fusion: fusion)
+                        let styled = try StyleBatchConversion.convert(fused, date: nil, preservePhotoGraph: true)
+                        guard styled.hdrPreserved else { throw NativeHDRFusion.Failure.gainMapEncoding }
+                        NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
+                            "frames": frames.map(\.summary), "result": "fused", "headroom": fusion.headroom,
+                            "shortScale": fusion.shortScale, "longScale": fusion.longScale,
+                            "shortInlierRatio": fusion.shortInlierRatio, "longInlierRatio": fusion.longInlierRatio,
+                            "shortContribution": fusion.shortContribution, "longContribution": fusion.longContribution,
+                            "rejectedLongChromaFraction": fusion.rejectedLongChromaFraction,
+                            "mergedHighlight": fusion.mergedHighlight, "highlightRendition": fusion.highlightRendition])
+                        return styled.data
+                    }.value
+                    editable = captured
+                } catch {
+                    self.pendingBracket = nil
+                    NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
+                        "frames": frames.map(\.summary), "result": "single-capture-fallback", "reason": failure ?? error.localizedDescription])
+                    self.captureStyledPhoto(look, source: "bottom", allowsHDRBracket: false, status: status)
+                    return
+                }
+                defer { self.pendingBracket = nil }
+                do {
+                    try await self.saveNativeCapture(editable, hdr: true, bakedLook: true, look: look,
+                                                     source: "bottom", method: "exposure-bracket", status: status)
+                } catch {
+                    status(error.localizedDescription)
+                    NativeLabLog.write(["stage": "native_style_shutter_failed", "error": error.localizedDescription])
+                }
+            }
+        }
+        pendingBracket = job
+        status("正在拍摄 HDR 三档曝光")
+        output.capturePhoto(with: NativeBracketAudit.settings(biases: [-1, 0, 1]), delegate: job)
+    }
+
+    func auditExposureBracket() {
+        guard pendingPhoto == nil, pendingBracket == nil,
+              let native, let session = PaletteStyleDiagnostics.preview(for: native)?.session, session.isRunning,
+              let output = session.outputs.compactMap({ $0 as? AVCapturePhotoOutput }).first,
+              output.connection(with: .video)?.isActive == true else {
+            NativeLabLog.write(["stage": "native_bracket_audit", "result": "photo output unavailable"])
+            return
+        }
+        let limit = output.maxBracketedCapturePhotoCount
+        let count = min(limit, 3)
+        let capabilities: [String: Any] = ["maxBracketCount": limit,
+            "availableRawFormats": output.availableRawPhotoPixelFormatTypes.count,
+            "liveEnabled": output.isLivePhotoCaptureEnabled]
+        guard count >= 2, output.availablePhotoCodecTypes.contains(.jpeg) else {
+            NativeLabLog.write(capabilities.merging(["stage": "native_bracket_audit", "result": "bracket unavailable"], uniquingKeysWith: { _, new in new }))
+            return
+        }
+        let biases: [Float] = count == 3 ? [-1, 0, 1] : [-1, 1]
+        let job = NativeBracketAudit { [weak self] readings, failure in
+            NativeLabLog.write(capabilities.merging(["stage": "native_bracket_audit", "requestedEV": biases,
+                "frames": readings.map(\.summary), "result": failure ?? "completed"], uniquingKeysWith: { _, new in new }))
+            Task { @MainActor in self?.pendingBracket = nil }
+        }
+        pendingBracket = job
+        output.capturePhoto(with: NativeBracketAudit.settings(biases: biases), delegate: job)
+    }
+
+    func snapshot(stage: String) {
+        var event = PaletteNativeBridge.diagnose(controller: native ?? self)
+        event["stage"] = stage
+        event["hostFrame"] = NSCoder.string(for: view.frame)
+        NativeLabLog.write(event)
+    }
+
+    func setAutomaticSession(_ enabled: Bool) {
+        guard let native else { return }
+        NativeLabLog.write(PaletteNativeBridge.setAutomaticSession(enabled, controller: native))
+        snapshot(stage: "after_automatic_session_request")
+    }
+
+    private var stylePickerRequested = false
+
+    func showStylePicker() {
+        stylePickerRequested = true
+        openRequestedStylePicker()
+    }
+
+    private func openRequestedStylePicker() {
+        guard stylePickerRequested, let native, PaletteStyleDiagnostics.stylePickerReady(for: native),
+              PaletteStyleDiagnostics.preview(for: native)?.session?.isRunning == true else { return }
+        stylePickerRequested = false
+        NativeLabLog.write(PaletteNativeBridge.requestStylePicker(controller: native))
+        snapshot(stage: "after_style_picker_request")
+    }
+
+    func inspectStyles(onlyChanges: Bool = false) {
+        guard let native else { return }
+        let report = PaletteStyleDiagnostics.inspect(controller: native)
+        guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
+        if !onlyChanges || data != lastStyleData { NativeLabLog.write(report); lastStyleData = data }
+    }
+
+    func syncStyles() {
+        guard let native else { return }
+        inspectStyles()
+        NativeLabLog.write(PaletteStyleDiagnostics.refresh(controller: native))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectStyles() }
+    }
+
+    func traceStyles(_ enabled: Bool) {
+        styleTimer?.invalidate();styleTimer=nil
+        if enabled, let native {
+            PaletteStyleDiagnostics.startTracing(controller: native)
+            styleTimer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
+                guard UIApplication.shared.applicationState == .active else{return}
+                self?.inspectStyles(onlyChanges:true)
+            }
+        } else { PaletteStyleDiagnostics.stopTracing() }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        previewTimer?.invalidate()
+        previewTimer = nil
+        if let native, bottomShutterConnected {
+            _ = PaletteStyleDiagnostics.setStillShutterHandler(nil, in: native)
+            bottomShutterConnected = false
+        }
+        styledViewfinder.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
+        styleTimer?.invalidate()
+        styleTimer = nil
+        PaletteStyleDiagnostics.stopTracing()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    @objc private func exitGesture(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began { close?() }
+    }
+
+    @objc private func accessibleExit() -> Bool { close?(); return true }
+}
+
+// Mirrors the native picker's selection onto frames from its own capture session.
+private final class NativeStyleViewfinder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private struct SkinGeometry: Equatable {
+        let angle: CGFloat
+        let mirrored: Bool
+        let device: String?
+    }
+
+    private let output = AVCaptureVideoDataOutput()
+    private let queue = DispatchQueue(label: "Palette.native.viewfinder", qos: .userInitiated)
+    private let skinQueue = DispatchQueue(label: "Palette.native.viewfinder.skin", qos: .userInitiated)
+    private let lock = NSLock()
+    private let delivery = DispatchSemaphore(value: 1)
+    private let skinDelivery = DispatchSemaphore(value: 1)
+    private let renderer = CameraStyleRendering()
+    private let skinTracker = LiveSkinTracker()
+    private let previewSkinDetector = LiveSkinDetector()
+    private let overlay = CALayer()
+    private weak var session: AVCaptureSession?
+    private var style: CameraStyleSelection?
+    private var skinGeometry: SkinGeometry?
+    private var skinGeneration = 0
+    private var skinResult: (time: Double, protection: LiveSkinProtection?)?
+    private var analyzedGeneration = -1
+    private var lastSkinAnalysis = 0.0
+    private var skinAuditCast: String?
+    private var skinAuditGeneration = -1
+    private var skinAuditLevel = 0
+    private var audited: CameraStyleSelection?
+    private var lastAudit = 0.0
+    private(set) var presentedSelection: CameraStyleSelection?
+    private var lastFrame = 0.0
+    private var lastAttempt = 0.0
+
+    func update(_ layer: AVCaptureVideoPreviewLayer, selection: CameraStyleSelection, live: Bool) {
+        guard let active = layer.session, active.isRunning, let parent = layer.superlayer else {
+            stop()
+            return
+        }
+        if session !== active { stop() }
+        guard !selection.isNeutral else {
+            if session != nil { stop() }
+            return
+        }
+        if session == nil {
+            let now = CACurrentMediaTime()
+            guard now - lastAttempt > 2 else { return }
+            lastAttempt = now
+            guard active.canAddOutput(output) else { return }
+            output.alwaysDiscardsLateVideoFrames = true
+            active.addOutput(output)
+            if let format = output.availableVideoPixelFormatTypes.first(where: {
+                $0 == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || $0 == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }) { output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format] }
+            output.setSampleBufferDelegate(self, queue: queue)
+            session = active
+            NativeLabLog.write(["stage":"native_viewfinder_attached"])
+        }
+        if let source = layer.connection, let target = output.connection(with: .video) {
+            let angle = source.videoRotationAngle
+            if target.videoRotationAngle != angle, target.isVideoRotationAngleSupported(angle) {
+                target.videoRotationAngle = angle
+            }
+            if target.isVideoMirroringSupported, target.isVideoMirrored != source.isVideoMirrored {
+                target.automaticallyAdjustsVideoMirroring = false
+                target.isVideoMirrored = source.isVideoMirrored
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if overlay.superlayer !== parent { parent.insertSublayer(overlay, above: layer) }
+        overlay.bounds = layer.bounds
+        overlay.position = layer.position
+        overlay.anchorPoint = layer.anchorPoint
+        overlay.transform = layer.transform
+        overlay.masksToBounds = true
+        overlay.contentsGravity = layer.videoGravity == .resizeAspect ? .resizeAspect : .resizeAspectFill
+        CATransaction.commit()
+        var geometry: SkinGeometry?
+        if live, selection.protectsSkin, let connection = output.connection(with: .video) {
+            let device = active.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+                .first(where: { $0.hasMediaType(.video) })
+            geometry = SkinGeometry(angle: connection.videoRotationAngle, mirrored: connection.isVideoMirrored,
+                                    device: (device?.activePrimaryConstituent ?? device)?.uniqueID)
+        }
+        lock.withLock {
+            style = selection
+            if skinGeometry != geometry {
+                skinGeometry = geometry
+                skinGeneration += 1
+                skinResult = nil
+            }
+        }
+    }
+
+    func stop() {
+        lock.withLock {
+            style = nil
+            skinGeometry = nil
+            skinGeneration += 1
+            skinResult = nil
+        }
+        overlay.removeFromSuperlayer()
+        overlay.contents = nil
+        presentedSelection = nil
+        if let session, session.outputs.contains(output) { session.removeOutput(output) }
+        session = nil
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = CACurrentMediaTime()
+        let (selection, skinEnabled, generation, result) = lock.withLock { (style, skinGeometry != nil, skinGeneration, skinResult) }
+        guard now - lastFrame > 0.03, let selection,
+              let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              delivery.wait(timeout: .now()) == .success else { return }
+        lastFrame = now
+        if skinEnabled, now - lastSkinAnalysis >= 0.12 { scheduleSkinAnalysis(buffer, time: now, generation: generation) }
+        let skin = result.flatMap { sample in
+            let fade = max(0, 1 - max(0, now - sample.time - 0.20) / 0.20)
+            return sample.protection?.withStrength((sample.protection?.strength ?? 0) * fade)
+        }
+        let strength = skin?.strength ?? 0
+        let level = strength >= 0.95 ? 2 : (strength > 0 ? 1 : 0)
+        let auditSkin = skinEnabled && (level != skinAuditLevel || generation != skinAuditGeneration || selection.cast != skinAuditCast)
+        do {
+            let audit = audited?.cast != selection.cast || (audited != selection && now - lastAudit >= 0.6)
+            let image = try renderer.preview(buffer, selection: selection, audit: audit, liveSkin: skin)
+            if auditSkin {
+                skinAuditCast = selection.cast
+                skinAuditGeneration = generation
+                skinAuditLevel = level
+            }
+            if audit {
+                audited = selection
+                lastAudit = now
+            }
+            DispatchQueue.main.async { [weak self, delivery] in
+                defer { delivery.signal() }
+                guard let self, self.lock.withLock({ self.style == selection && self.skinGeneration == generation }),
+                      self.overlay.superlayer != nil else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.overlay.contents = image
+                CATransaction.commit()
+                self.presentedSelection = selection
+                if auditSkin {
+                    NativeLabLog.write(["stage":"native_live_skin_preview","cast":selection.cast,
+                                        "strength":strength,"displayed":true])
+                }
+                if audit {
+                    NativeLabLog.write(["stage":"native_viewfinder_presented","cast":selection.cast,
+                                        "tone":selection.tone,"color":selection.color,"intensity":selection.intensity])
+                }
+            }
+        } catch {
+            delivery.signal()
+            if audited != selection {
+                NativeLabLog.write(["stage":"native_viewfinder_render_failed","cast":selection.cast])
+                audited = selection
+            }
+        }
+    }
+
+    private func scheduleSkinAnalysis(_ buffer: CVPixelBuffer, time: Double, generation: Int) {
+        guard skinDelivery.wait(timeout: .now()) == .success else { return }
+        guard let image = renderer.skinAnalysisImage(CIImage(cvPixelBuffer: buffer)) else {
+            skinDelivery.signal()
+            return
+        }
+        lastSkinAnalysis = time
+        skinQueue.async { [weak self, skinDelivery] in
+            defer { skinDelivery.signal() }
+            guard let self, self.lock.withLock({ self.skinGeneration == generation }) else { return }
+            if self.analyzedGeneration != generation {
+                self.skinTracker.reset()
+                self.previewSkinDetector.reset()
+                self.analyzedGeneration = generation
+            }
+            let observation = self.previewSkinDetector.observeStream(image, at: time)
+            let protection = self.skinTracker.update(observation, at: time)
+            self.lock.withLock {
+                if self.skinGeneration == generation { self.skinResult = (time, protection) }
+            }
+        }
+    }
+}
+
+private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
+    struct Motion {
+        let url: URL
+        let coverTime: CMTime
+    }
+    private let finish: (Data?, CIImage?, Motion?, Error?) -> Void
+    private var photoData: Data?
+    private var skin: CIImage?
+    private var movie: Motion?
+    private var processingError: Error?
+
+    init(finish: @escaping (Data?, CIImage?, Motion?, Error?) -> Void) { self.finish = finish }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        photoData = photo.fileDataRepresentation()
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        NativeLabLog.write(["stage":"native_flash_result","captureID":photo.resolvedSettings.uniqueID,
+                            "flashFired":photo.resolvedSettings.isFlashEnabled,
+                            "exifFlash":(exif?[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? -1])
+        if let matte = photo.semanticSegmentationMatte(for: .skin) { skin = CIImage(cvPixelBuffer: matte.mattingImage) }
+        if let error { processingError = error }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+                     duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if let error { processingError = error }
+        else { movie = Motion(url: outputFileURL, coverTime: photoDisplayTime) }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        finish(photoData, skin, movie, error ?? processingError)
+    }
+}
+
+private final class NativeBracketAudit: NSObject, AVCapturePhotoCaptureDelegate {
+    private let finish: ([NativeExposureFrame], String?) -> Void
+    private var frames: [NativeExposureFrame] = []
+    private var failure: String?
+
+    init(finish: @escaping ([NativeExposureFrame], String?) -> Void) { self.finish = finish }
+
+    static func settings(biases: [Float]) -> AVCapturePhotoBracketSettings {
+        let bracket = biases.map { AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0) }
+        let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
+            processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg], bracketedSettings: bracket)
+        settings.flashMode = .off
+        settings.photoQualityPrioritization = .speed
+        return settings
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error { failure = error.localizedDescription; return }
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
+        let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
+        let bias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias
+        guard let iso, let duration, let bias, iso > 0, duration > 0, let data = photo.fileDataRepresentation() else {
+            failure = NativeHDRFusion.Failure.incomplete.localizedDescription
+            return
+        }
+        frames.append(NativeExposureFrame(bias: bias, iso: iso, duration: duration, data: data))
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        finish(frames, error?.localizedDescription ?? failure)
+    }
+}

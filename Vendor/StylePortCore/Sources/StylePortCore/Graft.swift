@@ -79,7 +79,7 @@ enum Graft {
         }
         let old = discovery.locations.items
         for location in old.values where location.constructionMethod == 0 {
-            for extent in location.extents where extent.offset < metaOffset + metaSize {
+            for extent in location.extents where location.baseOffset + extent.offset < metaOffset + metaSize {
                 throw StylePortError.invalidData("An item payload sits before the end of meta.")
             }
         }
@@ -115,7 +115,7 @@ enum Graft {
             } else if let original = old[itemID] {
                 for (extent, oldExtent) in zip(location.extents, original.extents) {
                     try writeBytes(
-                        bigEndianBytes(oldExtent.offset + shift, count: 4),
+                        bigEndianBytes(original.baseOffset + oldExtent.offset + shift - location.baseOffset, count: 4),
                         into: &outputMeta,
                         at: extent.offsetPosition
                     )
@@ -133,10 +133,16 @@ enum Graft {
 
         // Self-check: every untouched payload re-extracts byte-identical, every new one as written.
         let check = try HEIF.discover(result)
-        for (itemID, location) in old where location.constructionMethod == 0 && payloads[itemID] == nil {
-            guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
-                    == HEIF.extractItem(data, locations: discovery.locations, itemID: itemID) else {
-                throw StylePortError.invalidData("Self-check failed: item \(itemID) changed.")
+        for (itemID, location) in old where payloads[itemID] == nil {
+            if location.constructionMethod == 0 {
+                guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
+                        == HEIF.extractItem(data, locations: discovery.locations, itemID: itemID) else {
+                    throw StylePortError.invalidData("Self-check failed: item \(itemID) changed.")
+                }
+            } else if location.constructionMethod == 1, let before = try HEIF.idatItemBytes(data, itemID: itemID) {
+                guard try HEIF.idatItemBytes(result, itemID: itemID) == before else {
+                    throw StylePortError.invalidData("Self-check failed: inline item \(itemID) changed.")
+                }
             }
         }
         for (itemID, payload) in payloads {
@@ -159,7 +165,8 @@ enum Graft {
         linearThumbnail: LinearThumbnail,
         texture: Bool,
         deltaSize: (Int, Int)? = nil,
-        detectPeople: Bool = false
+        detectPeople: Bool = false,
+        normalizeStorage: Bool = false
     ) throws -> (Bytes, [Int], String) {
         let properties = discovery.properties
         let primary = discovery.primary
@@ -175,6 +182,7 @@ enum Graft {
             .map { [($0.index, true)] } ?? []
         let targets = [primary] + HEIF.items(ofType: "tmap", in: discovery.infos).prefix(1)
         var meta = try byteSlice(data, discovery.meta.offset, discovery.meta.size)
+        if normalizeStorage { meta = try HEIF.styleGraphMeta(meta, discovery: discovery) }
         guard try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta")).flags & 1 == 0 else {
             throw StylePortError.invalidData("Wide ipma is not supported.")
         }
@@ -282,3 +290,4 @@ enum Graft {
         )
     }
 }
+

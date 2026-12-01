@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ImageIO
 import Photos
 import UniformTypeIdentifiers
@@ -29,7 +30,7 @@ enum PhotoStoreError: LocalizedError, Sendable {
         case .localStorageFailed:
             return "无法读写 App 内的照片记录，请检查可用存储空间后重试。"
         case .photosAccessDenied:
-            return "请在系统设置中允许此 App 向“照片”添加图片。App 不需要读取整个图库。"
+            return "请在系统设置中允许访问“照片”，以保存拍摄结果或查看图库。"
         case .photosSaveFailed:
             return "无法把这张图片添加到系统“照片”，App 内的原片仍然保留。"
         }
@@ -119,6 +120,29 @@ actor PhotoStore {
         }
     }
 
+    func originalFileURL(for record: CaptureRecord) throws -> URL {
+        try checkedDirectory(for: record).appendingPathComponent(record.originalFilename)
+    }
+
+    func pairedVideoURL(for record: CaptureRecord) throws -> URL? {
+        let url = try checkedDirectory(for: record).appendingPathComponent("paired.mov")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func attachPairedVideo(_ source: URL, to record: CaptureRecord) throws {
+        guard source.isFileURL, source.pathExtension.lowercased() == "mov",
+              let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size <= 256 * 1024 * 1024 else { throw PhotoStoreError.invalidRecord }
+        let directory = try checkedDirectory(for: record)
+        let pending = directory.appendingPathComponent("paired.pending.mov")
+        let destination = directory.appendingPathComponent("paired.mov")
+        guard !FileManager.default.fileExists(atPath: destination.path) else { throw PhotoStoreError.invalidRecord }
+        do {
+            try FileManager.default.copyItem(at: source, to: pending)
+            try FileManager.default.moveItem(at: pending, to: destination)
+        } catch { throw PhotoStoreError.localStorageFailed }
+    }
+
     func recipeData(for record: CaptureRecord) throws -> Data {
         let directory = try checkedDirectory(for: record)
         do {
@@ -142,30 +166,47 @@ actor PhotoStore {
         baseDirectory.appendingPathComponent(record.id.uuidString, isDirectory: true)
     }
 
-    /// Adds exactly the caller's chosen bytes as a new asset; never reads, replaces or deletes assets.
-    static func saveToPhotos(data: Data, filename: String) async throws {
-        let format = try imageFormat(data)
-        var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-        if status == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        }
-        guard status == .authorized || status == .limited else {
-            throw PhotoStoreError.photosAccessDenied
-        }
-        let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-        let safeFilename = (stem.isEmpty ? "PaletteCamera" : stem) + "." + format.fileExtension
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let options = PHAssetResourceCreationOptions()
-                options.originalFilename = safeFilename
-                options.uniformTypeIdentifier = format.identifier
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: data, options: options)
-            }
-        } catch {
-            throw PhotoStoreError.photosSaveFailed
-        }
+    /// Preserve the exact generated container for repeatable local research.
+    func saveStyleExperiment(data: Data, original: Data, record: CaptureRecord,
+                             allowSDR: Bool, seconds: Double, warnings: [String]) throws {
+        let captureDirectory = try checkedDirectory(for: record)
+        let directory = captureDirectory.appendingPathComponent("Experiments", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: directory.appendingPathComponent("apple-styles.heic"), options: .atomic)
+        let hash: (Data) -> String = { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+        let report: [String: Any] = [
+            "createdAt": ISO8601DateFormatter().string(from: Date()),
+            "originalSHA256": hash(original), "outputSHA256": hash(data),
+            "originalBytes": original.count, "outputBytes": data.count,
+            "allowSDR": allowSDR, "conversionSeconds": seconds,
+            "warnings": warnings, "operatingSystem": ProcessInfo.processInfo.operatingSystemVersionString,
+            "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            "scope": "Generated container before Photos import; does not prove Photos rendering equivalence"
+        ]
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: directory.appendingPathComponent("report.json"), options: .atomic)
     }
+
+    /// Exact original bytes and native Live Photo resources enter the system library.
+    @discardableResult
+    static func saveToPhotos(data:Data,filename:String?=nil,pairedVideoURL:URL?=nil) async throws -> String {
+        try await SystemPhotos.savePhoto(data,filename:filename,pairedVideo:pairedVideoURL)
+    }
+
+    func systemAssetIdentifier(for record:CaptureRecord) throws -> String? {
+        let url=try checkedDirectory(for:record).appendingPathComponent("system-photos.json")
+        guard FileManager.default.fileExists(atPath:url.path) else{return nil}
+        let record=try JSONDecoder().decode(SystemAssetLink.self,from:Data(contentsOf:url))
+        guard !record.identifier.isEmpty,record.identifier.count<=512 else{throw PhotoStoreError.invalidRecord}
+        return record.identifier
+    }
+    func linkSystemAsset(_ identifier:String,to record:CaptureRecord) throws {
+        guard !identifier.isEmpty,identifier.count<=512,!identifier.contains("\n") else{throw PhotoStoreError.invalidRecord}
+        let url=try checkedDirectory(for:record).appendingPathComponent("system-photos.json")
+        try JSONEncoder().encode(SystemAssetLink(identifier:identifier)).write(to:url,options:.atomic)
+    }
+    private struct SystemAssetLink:Codable {let identifier:String}
 
     private func checkedDirectory(for record: CaptureRecord) throws -> URL {
         guard Self.isOriginalFilename(record.originalFilename) else {
@@ -189,7 +230,7 @@ actor PhotoStore {
         }
     }
 
-    private static func imageFormat(_ data: Data) throws -> (identifier: String, fileExtension: String) {
+    static func imageFormat(_ data: Data) throws -> (identifier: String, fileExtension: String) {
         guard !data.isEmpty,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String?,

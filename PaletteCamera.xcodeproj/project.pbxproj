@@ -5,6 +5,16 @@
 	};
 	"objectVersion" = 56;
 	"objects" = {
+		"BB8EAC7D22B03F1AB6CBF202" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/CameraFeatureBatchView.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"07D59CD5340DA2880C9724AA" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "BB8EAC7D22B03F1AB6CBF202";
+		};
 		"FD999CAA8E514AC603EC479F" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -14,6 +24,16 @@
 		"D9E430068559DAFE85F8C76E" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "FD999CAA8E514AC603EC479F";
+		};
+		"CB959EEFC7182812EA109EBD" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/CameraOptions.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"3A28EEEE805BC9368D4548D2" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "CB959EEFC7182812EA109EBD";
 		};
 		"222BFC9014D7649CF713C830" = {
 			"isa" = "PBXFileReference";
@@ -35,6 +55,36 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "C145F8D7C53982B9D3C741B0";
 		};
+		"68BA267E253F46F9BFF43BE5" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/CameraStyleControls.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"B26A87E9139B0E39141E9B58" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "68BA267E253F46F9BFF43BE5";
+		};
+		"75188E7139F3C28C3F6FA768" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/CameraStyleRendering.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"85B8D728D0067915C9A3EE61" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "75188E7139F3C28C3F6FA768";
+		};
+		"BB60B226C21E66038B022D43" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/CaptureEvidence.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"8518C4C4FFDF303FCD0EA76C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "BB60B226C21E66038B022D43";
+		};
 		"824995998DEF56DACAF33611" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -45,6 +95,96 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "824995998DEF56DACAF33611";
 		};
+		"555FBEA8D8804A6C450285C2" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/DeviceStyleControls.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"B45E81F5520BFB2DD9AA8AB6" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "555FBEA8D8804A6C450285C2";
+		};
+		"72ED0A31E7986FEE273CC6FE" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/DeviceStylePixelAudit.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"F146B97549D8DE7106A7B00C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "72ED0A31E7986FEE273CC6FE";
+		};
+		"A03AE7C321B9D3804680AD27" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/LivePhotoPreview.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"82D56F3D6E0C740B2CD78892" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "A03AE7C321B9D3804680AD27";
+		};
+		"271AA48EEC48504C65DC9683" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/MovieLibrary.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"95ACAEBB46D4986050B699DE" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "271AA48EEC48504C65DC9683";
+		};
+		"BAC86E58E0D32B26C116CD26" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeCameraLab.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"C6772CC9914D08559B4FCD2F" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "BAC86E58E0D32B26C116CD26";
+		};
+		"93A43DE5671E132A40979148" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeHDRFusion.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"3A5A415348780E06F840BE12" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "93A43DE5671E132A40979148";
+		};
+		"5D56AA302945BF0775953DE2" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeHDRPreview.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"5DA0367DE8AF224D1E74B72B" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "5D56AA302945BF0775953DE2";
+		};
+		"C249370D86FDF1256D8C646A" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeThumbnailLab.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"014D5F9118BE373B9F0F7B7F" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "C249370D86FDF1256D8C646A";
+		};
+		"460033BB39B0BAA264C8EFE0" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/NativeUncompressedInputProbe.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"F05568BD40160964E2027D66" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "460033BB39B0BAA264C8EFE0";
+		};
 		"3E7AA7C97C7C9CD9C0F4DD77" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -54,6 +194,66 @@
 		"C1F39A7E88254D3BCC07BE97" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "3E7AA7C97C7C9CD9C0F4DD77";
+		};
+		"DF25B781B59C941240E8642C" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteDeviceStyleBridge.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"B8A78EFF37E0B2CDF94D5F20" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "DF25B781B59C941240E8642C";
+		};
+		"1B9F86CF3CBE158EE9E0BCC7" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteNativeBridge.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"E99D2AAE5E1D8B3DEC784CBF" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "1B9F86CF3CBE158EE9E0BCC7";
+		};
+		"C3659B12F5FFBBD0A258EB75" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteNativeInputProbe.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"E6191310703AB92B48FB4D8B" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "C3659B12F5FFBBD0A258EB75";
+		};
+		"35F5549F0F10BC61CAED9A06" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteSoftwareRenderer.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"4B5D591CB254104907193A7C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "35F5549F0F10BC61CAED9A06";
+		};
+		"BA065A6180C3FC110D2264D0" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteStyleDiagnostics.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"C9011D206776B1C32BE43082" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "BA065A6180C3FC110D2264D0";
+		};
+		"D399773BC27A8480FF9C4C67" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.objc";
+			"path" = "PaletteCamera/PaletteThumbnailStyleProbe.m";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"7B9F101159FA7FACE31179FD" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "D399773BC27A8480FF9C4C67";
 		};
 		"1317F3627A74DEB3BF94A40B" = {
 			"isa" = "PBXFileReference";
@@ -85,6 +285,56 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "4038FAAE6132A5C94BB7E2E3";
 		};
+		"D8E05B9959229B3937E2DB65" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SoftwareStyleLab.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"7C681224EF770111434C7A77" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "D8E05B9959229B3937E2DB65";
+		};
+		"A7196D1793B97E538FBB2DCD" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SpatialPhotoEncoder.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"6C03F99C7155656B10C5565D" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "A7196D1793B97E538FBB2DCD";
+		};
+		"11F14348353126555B6A00FA" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/StereoPairCapture.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"A6332EC2AC10C847A9BFBEAD" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "11F14348353126555B6A00FA";
+		};
+		"CA59BFB0CDD828C8F66B58C6" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/StereoStillCapture.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"5A51DF285C02F7E9F2C16FAE" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "CA59BFB0CDD828C8F66B58C6";
+		};
+		"4D753549A53AD6463C897F82" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/StyleBatchConversion.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"2505A5CE3EF2A558F7DF4DC6" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "4D753549A53AD6463C897F82";
+		};
 		"99CE1ED4E0B685BAA72313D9" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -115,27 +365,103 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "ED8100B4974FC028F16FA92C";
 		};
+		"F428C47829821B00D2118160" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemPhotos.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"18370CB74745836019F01626" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "F428C47829821B00D2118160";
+		};
+		"CCF050AAB01BCFF20CC383F7" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemPhotosAlbumPlacement.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"06FFB94D6AD0B80506DA9EDC" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "CCF050AAB01BCFF20CC383F7";
+		};
+		"F1B63FA00115C53FB877AF7E" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemPhotosStyleBatch.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"4DCEAA11B4FC1D7CC083231C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "F1B63FA00115C53FB877AF7E";
+		};
+		"F09FDA32B58879CCC2E80A53" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/TimeLapseRecorder.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"225A3497F005150DDBC813A4" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "F09FDA32B58879CCC2E80A53";
+		};
 		"26B218C7DCF93851B877590A" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "text.plist.xml";
 			"path" = "PaletteCamera/Info.plist";
 			"sourceTree" = "SOURCE_ROOT";
 		};
+		"BDC7110A82A8726352455D9A" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.c.h";
+			"path" = "PaletteCamera/PaletteNativeBridge.h";
+			"sourceTree" = "SOURCE_ROOT";
+		};
 		"13C4608B5138EBE9B3A45A55" = {
 			"isa" = "PBXGroup";
 			"children" = (
+				"BB8EAC7D22B03F1AB6CBF202",
 				"FD999CAA8E514AC603EC479F",
+				"CB959EEFC7182812EA109EBD",
 				"222BFC9014D7649CF713C830",
 				"C145F8D7C53982B9D3C741B0",
+				"68BA267E253F46F9BFF43BE5",
+				"75188E7139F3C28C3F6FA768",
+				"BB60B226C21E66038B022D43",
 				"824995998DEF56DACAF33611",
+				"555FBEA8D8804A6C450285C2",
+				"72ED0A31E7986FEE273CC6FE",
+				"A03AE7C321B9D3804680AD27",
+				"271AA48EEC48504C65DC9683",
+				"BAC86E58E0D32B26C116CD26",
+				"93A43DE5671E132A40979148",
+				"5D56AA302945BF0775953DE2",
+				"C249370D86FDF1256D8C646A",
+				"460033BB39B0BAA264C8EFE0",
 				"3E7AA7C97C7C9CD9C0F4DD77",
+				"DF25B781B59C941240E8642C",
+				"1B9F86CF3CBE158EE9E0BCC7",
+				"C3659B12F5FFBBD0A258EB75",
+				"35F5549F0F10BC61CAED9A06",
+				"BA065A6180C3FC110D2264D0",
+				"D399773BC27A8480FF9C4C67",
 				"1317F3627A74DEB3BF94A40B",
 				"1A014F7220C3E13350D1FFC8",
 				"4038FAAE6132A5C94BB7E2E3",
+				"D8E05B9959229B3937E2DB65",
+				"A7196D1793B97E538FBB2DCD",
+				"11F14348353126555B6A00FA",
+				"CA59BFB0CDD828C8F66B58C6",
+				"4D753549A53AD6463C897F82",
 				"99CE1ED4E0B685BAA72313D9",
 				"1282A51B9C7B9A0931C6ECA0",
 				"ED8100B4974FC028F16FA92C",
+				"F428C47829821B00D2118160",
+				"CCF050AAB01BCFF20CC383F7",
+				"F1B63FA00115C53FB877AF7E",
+				"F09FDA32B58879CCC2E80A53",
 				"26B218C7DCF93851B877590A",
+				"BDC7110A82A8726352455D9A",
 			);
 			"name" = "App";
 			"sourceTree" = "<group>";
@@ -144,17 +470,46 @@
 			"isa" = "PBXSourcesBuildPhase";
 			"buildActionMask" = 2147483647;
 			"files" = (
+				"07D59CD5340DA2880C9724AA",
 				"D9E430068559DAFE85F8C76E",
+				"3A28EEEE805BC9368D4548D2",
 				"18D9B61B19796FC23DDD2456",
 				"9810EFD9E15722A8546F61F8",
+				"B26A87E9139B0E39141E9B58",
+				"85B8D728D0067915C9A3EE61",
+				"8518C4C4FFDF303FCD0EA76C",
 				"1896596B151D1F03A7F7A629",
+				"B45E81F5520BFB2DD9AA8AB6",
+				"F146B97549D8DE7106A7B00C",
+				"82D56F3D6E0C740B2CD78892",
+				"95ACAEBB46D4986050B699DE",
+				"C6772CC9914D08559B4FCD2F",
+				"3A5A415348780E06F840BE12",
+				"5DA0367DE8AF224D1E74B72B",
+				"014D5F9118BE373B9F0F7B7F",
+				"F05568BD40160964E2027D66",
 				"C1F39A7E88254D3BCC07BE97",
+				"B8A78EFF37E0B2CDF94D5F20",
+				"E99D2AAE5E1D8B3DEC784CBF",
+				"E6191310703AB92B48FB4D8B",
+				"4B5D591CB254104907193A7C",
+				"C9011D206776B1C32BE43082",
+				"7B9F101159FA7FACE31179FD",
 				"D2D97AF5F4E53702AEA2446A",
 				"2720C2A0EF315DED53DABC23",
 				"E5403FC72D37C5DE3312696C",
+				"7C681224EF770111434C7A77",
+				"6C03F99C7155656B10C5565D",
+				"A6332EC2AC10C847A9BFBEAD",
+				"5A51DF285C02F7E9F2C16FAE",
+				"2505A5CE3EF2A558F7DF4DC6",
 				"F4F3D42FD5469EC3E2080C5E",
 				"886366490DA6EDDEE6AAA7E1",
 				"6CF794F28B4EF5A86985A674",
+				"18370CB74745836019F01626",
+				"06FFB94D6AD0B80506DA9EDC",
+				"4DCEAA11B4FC1D7CC083231C",
+				"225A3497F005150DDBC813A4",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};
@@ -318,16 +673,6 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "86331F970BC84EE6C1956924";
 		};
-		"DDDAD341277B367E7982B2D0" = {
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"path" = "Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift";
-			"sourceTree" = "SOURCE_ROOT";
-		};
-		"0F91D221D1DB701060233FFA" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "DDDAD341277B367E7982B2D0";
-		};
 		"15CD6ED08C04A0DEFE313A8F" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -337,6 +682,16 @@
 		"9628DC0302620539CF6C44B8" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "15CD6ED08C04A0DEFE313A8F";
+		};
+		"DDDAD341277B367E7982B2D0" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"0F91D221D1DB701060233FFA" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "DDDAD341277B367E7982B2D0";
 		};
 		"973DA33887C67DA56256343D" = {
 			"isa" = "PBXFileReference";
@@ -367,8 +722,8 @@
 				"8F7D1DDE8F05884A4CAE0E55",
 				"D4A53D70ACF53EBF871F7AE0",
 				"86331F970BC84EE6C1956924",
-				"DDDAD341277B367E7982B2D0",
 				"15CD6ED08C04A0DEFE313A8F",
+				"DDDAD341277B367E7982B2D0",
 				"973DA33887C67DA56256343D",
 				"A010DA93C36633F4E8CC8449",
 				"8988DBCC4FCCBD24D2841766",
@@ -396,8 +751,8 @@
 				"20FA39A16707C64D584E6332",
 				"725C9A0A04663B7019AAACC4",
 				"0851A9B8883691FF4CA0B501",
-				"0F91D221D1DB701060233FFA",
 				"9628DC0302620539CF6C44B8",
+				"0F91D221D1DB701060233FFA",
 				"F3F4B62261F637FB6F98D19F",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
@@ -416,6 +771,7 @@
 			"isa" = "PBXGroup";
 			"children" = (
 				"AF9ABDDD088FD569EDD84ADB",
+				"92C27985E8EF37A9F99CFA9E",
 			);
 			"name" = "Tests";
 			"sourceTree" = "<group>";
@@ -432,6 +788,12 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "folder";
 			"path" = "Vendor/StylePortCore/Resources/Profiles";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"92C27985E8EF37A9F99CFA9E" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "folder";
+			"path" = "Tests/Fixtures";
 			"sourceTree" = "SOURCE_ROOT";
 		};
 		"8988DBCC4FCCBD24D2841766" = {
@@ -546,12 +908,13 @@
 				"PRODUCT_NAME" = "PaletteCamera";
 				"INFOPLIST_FILE" = "PaletteCamera/Info.plist";
 				"GENERATE_INFOPLIST_FILE" = "NO";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"LD_RUNPATH_SEARCH_PATHS" = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "1";
+				"CURRENT_PROJECT_VERSION" = "71";
 			};
 			"name" = "Debug";
 		};
@@ -562,12 +925,13 @@
 				"PRODUCT_NAME" = "PaletteCamera";
 				"INFOPLIST_FILE" = "PaletteCamera/Info.plist";
 				"GENERATE_INFOPLIST_FILE" = "NO";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"LD_RUNPATH_SEARCH_PATHS" = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "1";
+				"CURRENT_PROJECT_VERSION" = "71";
 			};
 			"name" = "Release";
 		};
@@ -591,6 +955,8 @@
 				"SKIP_INSTALL" = "YES";
 				"MACH_O_TYPE" = "mh_dylib";
 				"INSTALL_PATH" = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				"DYLIB_INSTALL_NAME_BASE" = "@rpath";
+				"LD_DYLIB_INSTALL_NAME" = "@rpath/$(EXECUTABLE_PATH)";
 			};
 			"name" = "Debug";
 		};
@@ -605,6 +971,8 @@
 				"SKIP_INSTALL" = "YES";
 				"MACH_O_TYPE" = "mh_dylib";
 				"INSTALL_PATH" = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				"DYLIB_INSTALL_NAME_BASE" = "@rpath";
+				"LD_DYLIB_INSTALL_NAME" = "@rpath/$(EXECUTABLE_PATH)";
 			};
 			"name" = "Release";
 		};
@@ -620,6 +988,7 @@
 		"4C67363B1901E4E1BCF61001" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.palettecamera.tests";
 				"PRODUCT_NAME" = "PaletteCameraTests";
 				"GENERATE_INFOPLIST_FILE" = "YES";
@@ -636,6 +1005,7 @@
 		"0B29F8094FAC85B3BB079E84" = {
 			"isa" = "XCBuildConfiguration";
 			"buildSettings" = {
+				"SWIFT_OBJC_BRIDGING_HEADER" = "PaletteCamera/PaletteNativeBridge.h";
 				"PRODUCT_BUNDLE_IDENTIFIER" = "local.palettecamera.tests";
 				"PRODUCT_NAME" = "PaletteCameraTests";
 				"GENERATE_INFOPLIST_FILE" = "YES";
@@ -777,10 +1147,15 @@
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};
+		"341AFB83EA418DED134CDA0C" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "92C27985E8EF37A9F99CFA9E";
+		};
 		"28D1CC7033944D069711E8F3" = {
 			"isa" = "PBXResourcesBuildPhase";
 			"buildActionMask" = 2147483647;
 			"files" = (
+				"341AFB83EA418DED134CDA0C",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};

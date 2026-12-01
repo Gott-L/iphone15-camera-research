@@ -6,11 +6,20 @@ import VideoToolbox
 /// video, in stored orientation, at 128x96 as HEVC Main 10 without frame reordering and a key
 /// frame at least every 30 frames, as `mov_style_tracks.py` does with ffmpeg.
 public enum LinearThumbnailEncoder {
+    public typealias FrameTransform = (CVPixelBuffer, CVPixelBuffer, CMTime, CGAffineTransform) throws -> Void
     public static let width = 128
     public static let height = 96
 
-    public static func encode(videoURL: URL) async throws -> LivePhotoVideo.LinearThumbnail {
-        return try await encode(videoURL: videoURL, width: width, height: height, aperture: nil)
+    public static func encode(videoURL: URL, matchingRenderedAperture: Bool = false) async throws -> LivePhotoVideo.LinearThumbnail {
+        let original = try Data(contentsOf: videoURL, options: .mappedIfSafe)
+        let aperture = matchingRenderedAperture ? try LivePhotoVideo.cleanAperture(of: original) : nil
+        let encoded = try await encode(videoURL: videoURL, width: width, height: height, aperture: aperture)
+        guard encoded.samples.count != (try LivePhotoVideo.frameCount(of: original)),
+              let untrimmed = try LivePhotoVideo.untrimmedThumbnailInput(original) else { return encoded }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try untrimmed.write(to: temporary)
+        return try await encode(videoURL: temporary, width: width, height: height, aperture: aperture)
     }
 
     /// Re-encode only cropped main videos; untouched/full-aperture videos remain byte-identical.
@@ -23,8 +32,17 @@ public enum LinearThumbnailEncoder {
         return try LivePhotoVideo.replacingMainVideo(in: original, with: encoded)
     }
 
+    public static func renderMainVideo(videoURL: URL, transform: @escaping FrameTransform) async throws -> Data {
+        let original = try Data(contentsOf: videoURL, options: .mappedIfSafe)
+        let aperture = try LivePhotoVideo.cleanAperture(of: original)
+        let encoded = try await encode(videoURL: videoURL, width: aperture.width, height: aperture.height,
+                                       aperture: aperture, transform: transform)
+        return try LivePhotoVideo.replacingMainVideo(in: original, with: encoded, discardOldPictureSamples: true)
+    }
+
     private static func encode(videoURL: URL, width: Int, height: Int,
-                               aperture: LivePhotoVideo.CleanAperture?) async throws -> LivePhotoVideo.LinearThumbnail {
+                               aperture: LivePhotoVideo.CleanAperture?,
+                               transform: FrameTransform? = nil) async throws -> LivePhotoVideo.LinearThumbnail {
         let asset = AVURLAsset(url: videoURL)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw StylePortError.invalidData("The Live Photo video has no video track.")
@@ -39,7 +57,9 @@ public enum LinearThumbnailEncoder {
         }
         reader.add(output)
 
-        let encoder = try Encoder(width: width, height: height, aperture: aperture)
+        let displayTransform = transform != nil ? try await track.load(.preferredTransform) : .identity
+        let encoder = try Encoder(width: width, height: height, aperture: aperture,
+                                  displayTransform: displayTransform, transform: transform)
         defer { encoder.invalidate() }
         guard reader.startReading() else {
             throw reader.error ?? StylePortError.invalidData("The Live Photo video can't be read.")
@@ -65,6 +85,8 @@ public enum LinearThumbnailEncoder {
         private let session: VTCompressionSession
         private let transfer: VTPixelTransferSession
         private let pool: CVPixelBufferPool
+        private let displayTransform: CGAffineTransform
+        private let transform: FrameTransform?
         private let lock = NSLock()
         /// Frames handed to the encoder, and what came back for each, by input index.
         private var pendingCount = 0
@@ -72,8 +94,11 @@ public enum LinearThumbnailEncoder {
         private var hvcC: Data?
         private var failure: OSStatus = noErr
 
-        init(width: Int, height: Int, aperture: LivePhotoVideo.CleanAperture?) throws {
+        init(width: Int, height: Int, aperture: LivePhotoVideo.CleanAperture?,
+             displayTransform: CGAffineTransform, transform: FrameTransform?) throws {
             self.aperture = aperture
+            self.transform = transform
+            self.displayTransform = displayTransform
             self.outputWidth = width
             self.outputHeight = height
             var session: VTCompressionSession?
@@ -153,13 +178,34 @@ public enum LinearThumbnailEncoder {
                 CVBufferSetAttachment(scaled, kCVImageBufferCleanApertureKey, full as CFDictionary, .shouldPropagate)
             }
             try check(VTPixelTransferSessionTransferImage(transfer, from: image, to: scaled), "scale a frame")
+            let input: CVPixelBuffer
+            if let transform {
+                var other: CVPixelBuffer?
+                try check(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &other), "allocate a styled frame")
+                guard let other else { throw StylePortError.invalidData("No destination for the styled frame.") }
+                CVBufferPropagateAttachments(scaled, other)
+                if pendingCount == 0 {
+                    let colorProperties = [(kCVImageBufferColorPrimariesKey, kVTCompressionPropertyKey_ColorPrimaries),
+                                           (kCVImageBufferTransferFunctionKey, kVTCompressionPropertyKey_TransferFunction),
+                                           (kCVImageBufferYCbCrMatrixKey, kVTCompressionPropertyKey_YCbCrMatrix)]
+                    for (attachment, property) in colorProperties {
+                        if let value = CVBufferCopyAttachment(scaled, attachment, nil) {
+                            try check(VTSessionSetProperty(session, key: property, value: value), "set video color properties")
+                        }
+                    }
+                }
+                try transform(scaled, other, presentationTime, displayTransform)
+                input = other
+            } else {
+                input = scaled
+            }
             let index = lock.withLock {
                 defer { pendingCount += 1 }
                 return pendingCount
             }
             try check(VTCompressionSessionEncodeFrame(
                 session,
-                imageBuffer: scaled,
+                imageBuffer: input,
                 presentationTimeStamp: presentationTime,
                 duration: duration,
                 frameProperties: nil,

@@ -12,6 +12,94 @@ public enum RasterImport {
     static let maxTiles = 48
     static let thumbnailEdge = 416
 
+    /// Re-encode the JPEG base with system ImageIO and supply its original HDR auxiliary data.
+    /// Reattach the JPEG's own Apple metadata so a Live Photo keeps its content identifier.
+    public static func hdrJPEGForPort(_ data: Data, captureDate: Date?, decodeBase: Bool = false) throws -> Data {
+        guard let input = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(input) as String? == UTType.jpeg.identifier else {
+            throw StylePortError.invalidData("Input is not an HDR JPEG.")
+        }
+        let gainType: CFString
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(input, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            gainType = kCGImageAuxiliaryDataTypeHDRGainMap
+        } else if #available(iOS 18, macOS 15, *) {
+            gainType = kCGImageAuxiliaryDataTypeISOGainMap
+        } else {
+            throw StylePortError.invalidData("No supported HDR JPEG gain map.")
+        }
+        guard let gainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(input, 0, gainType) else {
+            throw StylePortError.invalidData("No supported HDR JPEG gain map.")
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.heic.identifier as CFString, 1, nil) else {
+            throw StylePortError.invalidData("The system HEIC encoder is unavailable.")
+        }
+        var options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 1.0,
+            kCGImageDestinationEmbedThumbnail: true
+        ]
+        if decodeBase {
+            guard let image = CGImageSourceCreateImageAtIndex(input, 0, nil) else {
+                throw StylePortError.invalidData("The HDR JPEG base could not be decoded.")
+            }
+            let properties = CGImageSourceCopyPropertiesAtIndex(input, 0, nil) as? [CFString: Any]
+            options[kCGImagePropertyOrientation] = properties?[kCGImagePropertyOrientation]
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        } else {
+            CGImageDestinationAddImageFromSource(destination, input, 0, options as CFDictionary)
+        }
+        CGImageDestinationAddAuxiliaryDataInfo(destination, gainType, gainMap)
+        guard CGImageDestinationFinalize(destination) else {
+            throw StylePortError.invalidData("HDR JPEG could not be encoded as HEIC.")
+        }
+        return try attachCameraExif(to: output as Data, from: data, captureDate: captureDate)
+    }
+
+    /// Restore the original capture metadata on an encoded HEIF without encoding its pixels again.
+    /// The existing primary image geometry remains authoritative.
+    public static func attachCameraExif(to heic: Data, from data: Data, captureDate: Date?) throws -> Data {
+        guard let encodedSource = CGImageSourceCreateWithData(heic as CFData, nil),
+              let encodedProperties = CGImageSourceCopyPropertiesAtIndex(encodedSource, 0, nil) as? [CFString: Any] else {
+            throw StylePortError.invalidData("ImageIO output could not be decoded as HEIC.")
+        }
+        let bytes = heic.stylePortBytes
+        let discovery = try HEIF.discover(bytes)
+        guard let width = HEIF.dimensions(discovery.properties, itemID: discovery.primary).0,
+              let height = HEIF.dimensions(discovery.properties, itemID: discovery.primary).1 else {
+            throw StylePortError.invalidData("Encoded HEIC has no image dimensions.")
+        }
+        let originalExif = sourceTIFF(in: data.stylePortBytes)
+        let orientationFromHEIC = encodedProperties[kCGImagePropertyOrientation] as? Int ?? 1
+        let hasItemTransform = HEIF.property(discovery.properties, itemID: discovery.primary, type: "irot") != nil
+            || HEIF.property(discovery.properties, itemID: discovery.primary, type: "imir") != nil
+        let exif = originalExif.flatMap {
+            carryExif(tiff: $0, width: width, height: height, orientation: hasItemTransform ? 1 : orientationFromHEIC)
+        } ?? appleExif(width: width, height: height, date: captureDate)
+        if let existingID = discovery.exifItem,
+           let existingExif = try? HEIF.extractItem(bytes, locations: discovery.locations, itemID: existingID),
+           let existingMaker = try? AppleExif.makerNoteBlob(from: existingExif),
+           let requiredMaker = try? AppleExif.makerNoteBlob(from: exif),
+           existingMaker == requiredMaker {
+            return heic
+        }
+        var meta = try HEIF.styleGraphMeta(byteSlice(bytes, discovery.meta.offset, discovery.meta.size),
+                                         discovery: discovery, needsInlineItems: false)
+        let exifItem: Int
+        if let existing = discovery.exifItem {
+            exifItem = existing
+        } else {
+            let added = try HEIF.addItems(to: meta, specs: [
+                HEIF.ItemSpec(key: "exif", uri: nil, itemType: "Exif", referenceType: "cdsc", referenceTargets: [discovery.primary])
+            ])
+            meta = added.0
+            guard let addedID = added.1["exif"] else { throw StylePortError.invalidData("No HEIC Exif item.") }
+            exifItem = addedID
+        }
+        let fileType = try topBox(bytes, type: "ftyp")
+        return try Graft.rebuild(bytes, discovery: discovery, ftyp: byteSlice(bytes, 0, fileType.size),
+                                 meta: meta, payloads: [exifItem: exif]).stylePortData
+    }
+
     /// A picture the porter can't take as it is (JPEG, PNG, a screenshot, a HEIC from another
     /// phone) converted to an iPhone-shaped HEIC; nil when it is already a HEIC the porter takes.
     /// Shared by the app and the Share extension, each deciding itself whether Any Image is on.
@@ -169,6 +257,25 @@ public enum RasterImport {
         )
     }
 
+    /// Derive only the style thumbnail. Keep the source's coded orientation and image items.
+    static func styleThumbnail(_ data: Data) throws -> Graft.LinearThumbnail {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: thumbnailEdge
+              ] as CFDictionary),
+              let canvas = drawSRGB(image, width: image.width, height: image.height) else {
+            throw StylePortError.invalidData("Cannot derive the style thumbnail.")
+        }
+        let encoded = try encode(canvas)
+        guard let pixi = encoded.pixi else {
+            throw StylePortError.invalidData("Style thumbnail has no pixel format description.")
+        }
+        return Graft.LinearThumbnail(sample: encoded.sample, hvcC: encoded.hvcC,
+            ispe: HEIF.dimensionsBox(width: canvas.width, height: canvas.height), pixi: pixi)
+    }
+
     static let emptyAppleMakerNote: Bytes = Bytes("Apple iOS".utf8) + [0, 0, 1] + Bytes("MM".utf8) + [0, 0, 0, 0, 0, 0]
 
     /// The TIFF block of a JPEG (APP1 Exif), PNG (eXIf), WebP (EXIF) or HEIF (Exif item) file.
@@ -228,7 +335,7 @@ public enum RasterImport {
     /// The source's own Exif for the converted HEIC, as the CLI does: everything stays byte for
     /// byte where it is, and a rewritten IFD0 and ExifIFD are appended (upright orientation,
     /// the new pixel size, an empty Apple MakerNote when there is none). nil when unreadable.
-    static func carryExif(tiff: Bytes, width: Int, height: Int) -> Bytes? {
+    static func carryExif(tiff: Bytes, width: Int, height: Int, orientation: Int = 1) -> Bytes? {
         guard tiff.count >= 8 else { return nil }
         let little: Bool
         switch (tiff[0], tiff[1]) {
@@ -288,7 +395,7 @@ public enum RasterImport {
         }
         exif[0xA002] = entry(0xA002, 4, 1, write(width, 4))
         exif[0xA003] = entry(0xA003, 4, 1, write(height, 4))
-        ifd0[0x0112] = entry(0x0112, 3, 1, write(1, 2) + [0, 0])   // the pixels are upright now
+        ifd0[0x0112] = entry(0x0112, 3, 1, write(orientation, 2) + [0, 0])
         for (tag, value) in [(0x0100, width), (0x0101, height)] where ifd0[tag] != nil {
             ifd0[tag] = entry(tag, 4, 1, write(value, 4))
         }
@@ -319,8 +426,12 @@ public enum RasterImport {
         let exifIFD = ifd0 + 2 + 12 + 4
         let dataStart = exifIFD + 2 + 12 * entries.count + 4
         var tiff: Bytes = Bytes("MM".utf8) + [0, 42] + bigEndianBytes(ifd0, count: 4)
-        tiff += bigEndianBytes(1, count: 2) + bigEndianBytes(0x8769, count: 2) + bigEndianBytes(4, count: 2)
-            + bigEndianBytes(1, count: 4) + bigEndianBytes(exifIFD, count: 4) + [0, 0, 0, 0]
+        tiff += bigEndianBytes(1, count: 2)
+        tiff += bigEndianBytes(0x8769, count: 2)
+        tiff += bigEndianBytes(4, count: 2)
+        tiff += bigEndianBytes(1, count: 4)
+        tiff += bigEndianBytes(exifIFD, count: 4)
+        tiff += [0, 0, 0, 0]
         var table: Bytes = []
         var area: Bytes = []
         for entry in entries {

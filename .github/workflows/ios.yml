@@ -1,0 +1,66 @@
+name: Build iOS prototype
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify generated project and Xcode
+        run: |
+          python3 scripts/generate_project.py --check
+          python3 scripts/validate_project.py
+          xcodebuild -version
+      - name: Select available iPhone simulator
+        run: |
+          mkdir -p work
+          xcrun simctl list devices available --json > work/simulators.json
+          python3 - <<'PY'
+          import json, os
+          devices = json.load(open('work/simulators.json'))['devices']
+          candidates = [d for runtime in sorted(devices, reverse=True) if '.iOS-' in runtime for d in devices[runtime] if d.get('isAvailable') and d['name'].startswith('iPhone')]
+          if not candidates:
+              raise SystemExit('No available iPhone simulator')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('SIMULATOR_ID=' + candidates[0]['udid'] + '\n')
+          PY
+      - name: Compile and run simulator unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project PaletteCamera.xcodeproj -scheme PaletteCamera -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath work/Simulator -resultBundlePath work/Tests.xcresult CODE_SIGNING_ALLOWED=NO | tee work/test.log
+      - name: Build unsigned device application
+        run: |
+          set -o pipefail
+          xcodebuild build -project PaletteCamera.xcodeproj -scheme PaletteCamera -configuration Release -destination 'generic/platform=iOS' -derivedDataPath work/Device CODE_SIGNING_ALLOWED=NO | tee work/device-build.log
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p work/Package/Payload
+          ditto work/Device/Build/Products/Release-iphoneos/PaletteCamera.app work/Package/Payload/PaletteCamera.app
+          ditto -c -k --sequesterRsrc --keepParent work/Package/Payload work/PaletteCamera-unsigned.ipa
+      - name: Verify device IPA runtime dependency paths
+        run: python3 scripts/validate_ipa.py work/PaletteCamera-unsigned.ipa
+      - name: Capture simulator layout for visual review
+        run: |
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          xcrun simctl install "$SIMULATOR_ID" work/Simulator/Build/Products/Debug-iphonesimulator/PaletteCamera.app
+          SIMCTL_CHILD_PALETTE_LAYOUT_PREVIEW=1 xcrun simctl launch --terminate-running-process "$SIMULATOR_ID" local.palettecamera.prototype
+          sleep 2
+          xcrun simctl io "$SIMULATOR_ID" screenshot work/Camera-layout-simulator.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PaletteCamera-build-results
+          path: |
+            work/PaletteCamera-unsigned.ipa
+            work/*.log
+            work/*.png
+            work/Tests.xcresult
+          if-no-files-found: warn
