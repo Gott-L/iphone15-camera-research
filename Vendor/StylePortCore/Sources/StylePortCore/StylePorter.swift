@@ -1,6 +1,43 @@
 import Foundation
 
+/// Capture fields in Apple's version 1 Smart Style MakerNote (iOS 26.2, 23C55).
+public struct CapturedPhotoStyle: Sendable {
+    private let cast: Int
+    private let tone, color, intensity: Double
+
+    public init?(name: String, tone: Double, color: Double, intensity: Double) {
+        // CMISmartStyleUtilitiesV1 uses one plus the index in the V1 cast array.
+        let names = ["Standard", "Neutral", "BlushWarm", "TanWarm", "Cool", "NoFilter",
+                     "WarmAuthentic", "Colorful", "Earthy", "CloudCover", "UrbanCool",
+                     "DreamyHues", "StarkBW", "GoldWarm", "LongGray", "BrightPop"]
+        guard let index = names.firstIndex(of: name), (-1...1).contains(tone),
+              (-1...1).contains(color), (0...1).contains(intensity) else { return nil }
+        self.cast = index + 1
+        self.tone = tone
+        self.color = color
+        self.intensity = intensity
+    }
+
+    public func applying(to original: Data) throws -> Data {
+        guard var fields = try PropertyListSerialization.propertyList(from: original, format: nil) as? [String: Any],
+              (fields["0"] as? NSNumber)?.intValue == 1 else {
+            throw StylePortError.invalidData("Unsupported capture style record version.")
+        }
+        fields["4"] = cast
+        fields["1"] = Float(tone)
+        fields["2"] = Float(color)
+        fields["3"] = Float(intensity)
+        return try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+    }
+}
+
 public struct StylePortOptions: Sendable {
+    public var captureStyle: CapturedPhotoStyle? = nil
+
+    fileprivate func makerNote(for profile: DonorProfile) throws -> Bytes {
+        guard let captureStyle else { return profile.makerNote54 }
+        return Array(try captureStyle.applying(to: Data(profile.makerNote54)))
+    }
     /// Measure the photo for target scene statistics and light maps instead of keeping the
     /// donor statistics and flat maps.
     public var analyzePhoto: Bool
@@ -244,7 +281,7 @@ extension StylePorter {
             targetBytes,
             discovery: target,
             styles: styles,
-            makerNote54: profile.makerNote54,
+            makerNote54: try options.makerNote(for: profile),
             makerNoteType: profile.manifest.smartStyleMakerNoteType,
             linearThumbnail: linearThumbnail,
             texture: options.texture,
@@ -386,7 +423,7 @@ extension StylePorter {
         )
         payloads[manifest.donorExifItem] = try AppleExif.injectMakerNoteTag(
             into: targetExif,
-            payload: profile.makerNote54,
+            payload: try options.makerNote(for: profile),
             type: manifest.smartStyleMakerNoteType
         )
 

@@ -11,6 +11,23 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testCaptureStyleChangesOnlyCastAndControls() throws {
+        let source: [String: Any] = ["0": 1, "1": 0, "2": 0, "3": 1, "4": 1, "5": 1, "6": 4, "7": 0,
+                                     "extra": Data([10, 20])]
+        let data = try PropertyListSerialization.data(fromPropertyList: source, format: .binary, options: 0)
+        for (name, tag) in [("Colorful", 8), ("Neutral", 2), ("DreamyHues", 12)] {
+            let look = try XCTUnwrap(CapturedPhotoStyle(name: name, tone: -0.3, color: 0.33, intensity: 0.8))
+            let record = try look.applying(to: data)
+            let fields = try XCTUnwrap(PropertyListSerialization.propertyList(from: record, format: nil) as? [String: Any])
+            XCTAssertEqual(fields["4"] as? Int, tag)
+            for (key, value) in [("1", -0.3), ("2", 0.33), ("3", 0.8)] {
+                XCTAssertEqual(try XCTUnwrap(fields[key] as? NSNumber).doubleValue, value, accuracy: 0.00001)
+            }
+            for key in ["0", "5", "6", "7"] { XCTAssertEqual(fields[key] as? Int, source[key] as? Int) }
+            XCTAssertEqual(fields["extra"] as? Data, Data([10, 20]))
+        }
+        XCTAssertNil(CapturedPhotoStyle(name: "Dreamy", tone: 0, color: 0, intensity: 1))
+    }
     func testLiveFaceRoundTripRejectsDriftAndDisjointRegions() {
         let face = CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.3)
         XCTAssertEqual(LiveFaceReference.overlap(face, face), 1, accuracy: 0.0001)

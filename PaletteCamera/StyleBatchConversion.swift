@@ -124,7 +124,7 @@ enum StyleBatchConversion {
         }
     }
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
-                        preservePhotoGraph:Bool=false) throws -> StyleBatchOutput {
+                        preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil) throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -167,9 +167,11 @@ enum StyleBatchConversion {
                 }
             }
             let baseline=try pixelSignature(input)
-            let result=try StylePorter().patch(input,options:StylePortOptions(analyzePhoto:true,texture:false,
+            var options=StylePortOptions(analyzePhoto:true,texture:false,
                 livePhoto:livePhoto,sdr:true,converted:raster,detectPeople:false,livePhotoSchema:schema,
-                preservePhotoGraph:extendedGraph))
+                preservePhotoGraph:extendedGraph)
+            options.captureStyle=captureStyle
+            let result=try StylePorter().patch(input,options:options)
             let check=StylePorter.eligibility(of:result.data,allowSDR:true)
             guard check == .addTexture || check == .alreadyStyled,
                   try pixelSignature(result.data)==baseline else{throw StyleBatchError.invalidOutput}

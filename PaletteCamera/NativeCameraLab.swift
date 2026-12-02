@@ -397,7 +397,7 @@ struct NativeCameraLab: View {
         case "compareA16Capture":
             if let host, let key = command["assetKey"], let id = UUID(uuidString: key),
                let mode = command["engine"], ["native-first", "build71", "standalone-native"].contains(mode),
-               let cast = command["cast"], ["Standard", "Colorful", "Neutral", "Dreamy"].contains(cast),
+               let cast = command["cast"], ["Standard", "Colorful", "Neutral", "Dreamy", "DreamyHues"].contains(cast),
                let tone = command["tone"].flatMap(Double.init), (-1...1).contains(tone),
                let color = command["color"].flatMap(Double.init), (-1...1).contains(color),
                let intensity = command["intensity"].flatMap(Double.init), (0...1).contains(intensity) {
@@ -406,7 +406,7 @@ struct NativeCameraLab: View {
                     nativeLiveEnabled = host.selectLivePhoto(true)
                 }
                 host.compareA16Capture(id: id, mode: mode,
-                    look: CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: intensity),
+                    look: CameraStyleSelection(cast: cast == "Dreamy" ? "DreamyHues" : cast, tone: tone, color: color, intensity: intensity),
                     live: live, saveStyled: command["save"] == "1")
             }
         case "nativeBracketAudit": host?.auditExposureBracket()
@@ -1323,11 +1323,13 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             if sample.nativeOnly { return (data, movie?.url, false, false) }
                         }
                         let renderer = CameraStyleRendering()
+                        let captureStyle = nativeFirst ? CapturedPhotoStyle(name: look.cast, tone: look.tone,
+                            color: look.color, intensity: look.intensity) : nil
                         guard let movie, let root else {
                             let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
                                 data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
                                 reuseNativeProcessing: nativeFirst)
-                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true)
+                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true, captureStyle: captureStyle)
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
                         let target = root.appending(path: "styled.mov")
@@ -1391,7 +1393,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             data, selection: look, nativeCapture: true, mainCamera: mainCamera, matchLiveMotion: true,
                             liveSkin: keySkin, reuseNativeProcessing: nativeFirst)
                         let still = root.appending(path: "styled.heic")
-                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true) {
+                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true, captureStyle: captureStyle) {
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
                                 if !look.isNeutral, movie.coverTime.isNumeric {
@@ -1402,7 +1404,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             }
                         }
                         guard look.isNeutral else { throw StyleBatchError.invalidOutput }
-                        let compatible = try StyleBatchConversion.convert(data, date: nil, livePhoto: true, preservePhotoGraph: true)
+                        let compatible = try StyleBatchConversion.convert(data, date: nil, livePhoto: true, preservePhotoGraph: true, captureStyle: captureStyle)
                         try compatible.data.write(to: still, options: .atomic)
                         guard await SystemPhotos.acceptsLivePair(still: still, movie: target) else {
                             throw StyleBatchError.invalidOutput
