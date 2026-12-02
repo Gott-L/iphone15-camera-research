@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PaletteNativeInputProbe : NSObject
 + (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(run(log:));
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(render(log:));
++ (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture NS_SWIFT_NAME(verifyStyleDelta(fixture:));
 @end
 
 @interface PaletteNativeBridge : NSObject

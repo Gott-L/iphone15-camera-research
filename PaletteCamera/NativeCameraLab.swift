@@ -469,6 +469,24 @@ struct NativeCameraLab: View {
                let key = command["assetKey"], let sample = UUID(uuidString: key) {
                 Task { await verifyA16LiveStyle(sample, command: command, id: id) }
             }
+        case "verifyA16StyleDelta":
+            let bundle = Bundle.main.bundleIdentifier ?? ""
+            if onCameraExit == nil,
+               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+               let key = command["assetKey"], let sample = UUID(uuidString: key) {
+                Task.detached(priority: .utility) {
+                    let fixtureURL = URL.documentsDirectory.appending(path: "NativeInputLab")
+                        .appending(path: "StyleDelta-\(sample.uuidString).plist")
+                    let context = ["stage": "a16_style_delta_probe", "commandID": id, "sample": sample.uuidString]
+                    guard let size = try? fixtureURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8 * 1024 * 1024,
+                          let fixture = try? Data(contentsOf: fixtureURL), SystemPhotos.hash(fixture) == command["sha256"] else {
+                        NativeLabLog.write(context.merging(["reason": "Missing or changed fixture"]) { current, _ in current })
+                        return
+                    }
+                    let result = PaletteNativeInputProbe.verifyStyleDelta(fixture: fixture)
+                    NativeLabLog.write(result.merging(context) { _, current in current })
+                }
+            }
         case "nativeBracketAudit": host?.auditExposureBracket()
         case "nativeBracketTestLook":
             if let host, let cast = command["cast"], ["Standard", "Colorful"].contains(cast) {

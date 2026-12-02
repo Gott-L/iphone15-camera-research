@@ -346,7 +346,147 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
 }
 
 
+// The ABI below was checked against CMImaging in iOS 26.2 (23C55).
+@interface NSObject (PaletteStyleDeltaABI)
+- (instancetype)initWithOptionalMetalCommandQueue:(id<MTLCommandQueue>)queue useCase:(NSInteger)useCase
+                                     processingType:(NSInteger)type optionalExternalMemoryResource:(id)resource;
++ (id)configurationForUseCase:(NSInteger)useCase;
++ (CGSize)coefficientPixelBufferSizeForConfiguration:(id)configuration float16:(BOOL)half;
+- (int)setCoefficientsPixelBufferPixelFormat:(OSType)format;
+- (int)learnTransformFrom:(CVPixelBufferRef)from to:(CVPixelBufferRef)to
+       outputCoefficients:(CVPixelBufferRef)coefficients outputIntegratedCoefficients:(id __autoreleasing *)integrated;
+- (int)computeDeltaMapForSourcePixelBuffer:(CVPixelBufferRef)original targetPixelBuffer:(CVPixelBufferRef)styled
+                            coefficients:(CVPixelBufferRef)coefficients outputDeltaMapPixelBuffer:(CVPixelBufferRef)delta;
+- (int)computeOriginalUnstyledPixelBufferFrom:(CVPixelBufferRef)styled inputDeltaMapPixelBuffer:(CVPixelBufferRef)delta
+                inputCoefficientsPixelBuffer:(CVPixelBufferRef)coefficients outputUnstyledPixelBuffer:(CVPixelBufferRef)output;
+@end
+
+static CVPixelBufferRef PNIStyleBuffer(size_t width, size_t height, OSType format) {
+    NSDictionary *attrs = @{(id)kCVPixelBufferMetalCompatibilityKey:@YES, (id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+    CVPixelBufferRef result = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, (__bridge CFDictionaryRef)attrs, &result);
+    return result;
+}
+
+static BOOL PNILoadNV12(CVPixelBufferRef buffer, NSData *data) {
+    if (!buffer || ![data isKindOfClass:NSData.class] || CVPixelBufferGetPlaneCount(buffer) != 2) return NO;
+    size_t width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer);
+    if (data.length != width * height * 3 / 2 || CVPixelBufferLockBaseAddress(buffer, 0)) return NO;
+    for (size_t plane = 0; plane < 2; plane++) {
+        const uint8_t *src = (const uint8_t *)data.bytes + (plane ? width * height : 0);
+        uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+        for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(buffer, plane); y++) {
+            memcpy(dst + y * stride, src + y * width, width);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    return YES;
+}
+
+static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
+    if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly)) return @[];
+    size_t w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+    const uint8_t *target = reference.bytes;
+    uint64_t errors[3] = {0, 0, 0};
+    for (size_t plane = 0; plane < 2; plane++) {
+        const uint8_t *pixels = CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+        for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(buffer, plane); y++) {
+            for (size_t x = 0; x < w; x++) {
+                size_t channel = plane ? 1 + x % 2 : 0;
+                errors[channel] += abs((int)*target++ - (int)pixels[y * stride + x]);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return @[@(errors[0] / (double)(w * h)), @(errors[1] / (double)(w * h / 4)), @(errors[2] / (double)(w * h / 4))];
+}
+
 @implementation PaletteNativeInputProbe
++ (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture {
+    NSDictionary *inputs = [NSPropertyListSerialization propertyListWithData:fixture options:0 format:NULL error:NULL];
+    if (![inputs isKindOfClass:NSDictionary.class] ||
+        ![inputs[@"width"] isKindOfClass:NSNumber.class] || ![inputs[@"height"] isKindOfClass:NSNumber.class]) {
+        return @{@"reason":@"Invalid style delta fixture"};
+    }
+    size_t width = [inputs[@"width"] unsignedIntegerValue], height = [inputs[@"height"] unsignedIntegerValue];
+    if (width < 128 || width > 1280 || height < 128 || height > 1280 || width % 4 || height % 4) {
+        return @{@"reason":@"Invalid style delta frame dimensions"};
+    }
+    static void *handle;
+    if (!handle) handle = dlopen("/System/Library/PrivateFrameworks/CMImaging.framework/CMImaging", RTLD_LAZY | RTLD_LOCAL);
+    Class utilities = NSClassFromString(@"CMISmartStyleUtilitiesV1");
+    Class settings = NSClassFromString(@"CMIStyleEngineCommonSettings");
+    Class processor = NSClassFromString(@"CMIStyleEngineProcessor");
+    id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+    if (!handle || !queue || ![settings respondsToSelector:@selector(configurationForUseCase:)] ||
+        ![processor respondsToSelector:@selector(coefficientPixelBufferSizeForConfiguration:float16:)] ||
+        ![utilities instancesRespondToSelector:@selector(initWithOptionalMetalCommandQueue:useCase:processingType:optionalExternalMemoryResource:)] ||
+        ![utilities instancesRespondToSelector:@selector(setCoefficientsPixelBufferPixelFormat:)] ||
+        ![utilities instancesRespondToSelector:@selector(learnTransformFrom:to:outputCoefficients:outputIntegratedCoefficients:)] ||
+        ![utilities instancesRespondToSelector:@selector(computeDeltaMapForSourcePixelBuffer:targetPixelBuffer:coefficients:outputDeltaMapPixelBuffer:)] ||
+        ![utilities instancesRespondToSelector:@selector(computeOriginalUnstyledPixelBufferFrom:inputDeltaMapPixelBuffer:inputCoefficientsPixelBuffer:outputUnstyledPixelBuffer:)]) {
+        return @{@"reason":@"CMImaging style delta interface unavailable"};
+    }
+    OSType pixels = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    CVPixelBufferRef original = PNIStyleBuffer(width, height, pixels);
+    CVPixelBufferRef styled = PNIStyleBuffer(width, height, pixels);
+    CVPixelBufferRef restored = PNIStyleBuffer(width, height, pixels);
+    CVPixelBufferRef delta = PNIStyleBuffer(width, height, pixels);
+    // Utility use case 0 selects engine configuration 6 for still photographs.
+    const NSInteger stillUseCase = 0, stillConfig = 6;
+    NSMutableDictionary *result = [@{@"width":@(width), @"height":@(height), @"useCase":@(stillUseCase)} mutableCopy];
+    id config = [settings configurationForUseCase:stillConfig];
+    CGSize grid = config ? [processor coefficientPixelBufferSizeForConfiguration:config float16:YES] : CGSizeZero;
+    CVPixelBufferRef coefficients = NULL;
+    const OSType half = kCVPixelFormatType_OneComponent16Half;
+    if (grid.width >= 1 && grid.width <= 512 && grid.height >= 1 && grid.height <= 512) {
+        coefficients = PNIStyleBuffer((size_t)grid.width, (size_t)grid.height, half);
+    }
+    @try {
+        if (!restored || !delta || !coefficients || !PNILoadNV12(original, inputs[@"original"]) ||
+            !PNILoadNV12(styled, inputs[@"styled"])) {
+            result[@"reason"] = @"Failed to allocate or populate style buffers";
+            return result;
+        }
+        CVBufferPropagateAttachments(original, restored);
+        CVBufferPropagateAttachments(original, delta);
+        result[@"coefficientGrid"] = @[@(grid.width), @(grid.height)];
+        result[@"styledYCbCrError"] = PNINV12Error(styled, inputs[@"original"]);
+        id learner = [[utilities alloc] initWithOptionalMetalCommandQueue:queue useCase:stillUseCase processingType:1 optionalExternalMemoryResource:nil];
+        id reverser = [[utilities alloc] initWithOptionalMetalCommandQueue:queue useCase:stillUseCase processingType:0 optionalExternalMemoryResource:nil];
+        if (!learner || !reverser) { result[@"reason"] = @"Style utilities did not initialize"; return result; }
+        int learnFormat = [learner setCoefficientsPixelBufferPixelFormat:half];
+        int reverseFormat = [reverser setCoefficientsPixelBufferPixelFormat:half];
+        result[@"coefficientFormatStatus"] = @[@(learnFormat), @(reverseFormat)];
+        if (learnFormat || reverseFormat) return result;
+        int learned = [learner learnTransformFrom:styled to:original outputCoefficients:coefficients outputIntegratedCoefficients:NULL];
+        result[@"learnStatus"] = @(learned);
+        if (learned) return result;
+        int computed = [reverser computeDeltaMapForSourcePixelBuffer:original targetPixelBuffer:styled coefficients:coefficients outputDeltaMapPixelBuffer:delta];
+        result[@"deltaStatus"] = @(computed);
+        if (computed) return result;
+        result[@"delta"] = PNIPixelDescription(delta);
+        int reversed = [reverser computeOriginalUnstyledPixelBufferFrom:styled inputDeltaMapPixelBuffer:delta
+                                            inputCoefficientsPixelBuffer:coefficients outputUnstyledPixelBuffer:restored];
+        result[@"reverseStatus"] = @(reversed);
+        if (!reversed) result[@"restoredYCbCrError"] = PNINV12Error(restored, inputs[@"original"]);
+    } @catch (NSException *exception) {
+        result[@"reason"] = exception.reason ?: exception.name;
+    } @finally {
+        if (original) CVPixelBufferRelease(original);
+        if (styled) CVPixelBufferRelease(styled);
+        if (restored) CVPixelBufferRelease(restored);
+        if (delta) CVPixelBufferRelease(delta);
+        if (coefficients) CVPixelBufferRelease(coefficients);
+    }
+    return result;
+}
+
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger {
     NSString *runID = NSUUID.UUID.UUIDString;
     NSMutableDictionary *result = [@{@"stage": @"native_render_result", @"runID": runID,
