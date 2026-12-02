@@ -124,7 +124,8 @@ enum StyleBatchConversion {
         }
     }
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
-                        preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil) throws -> StyleBatchOutput {
+                        preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil,
+                        unstyledCapture:Data?=nil, sample:String="") throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -171,7 +172,35 @@ enum StyleBatchConversion {
                 livePhoto:livePhoto,sdr:true,converted:raster,detectPeople:false,livePhotoSchema:schema,
                 preservePhotoGraph:extendedGraph)
             options.captureStyle=captureStyle
-            let result=try StylePorter().patch(input,options:options)
+            var reversalEvent: [String: Any] = ["stage":"a16_capture_reversal", "sample":sample]
+            if let unstyledCapture {
+                let started = Date()
+                if let src = CGImageSourceCreateWithData(input as CFData, nil),
+                   let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                   let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 {
+                    let size = StylePorter.captureDeltaSize(width: width, height: height)
+                    let generated = PaletteNativeInputProbe.captureReversal(original: unstyledCapture, styled: input,
+                        mapSize: CGSize(width: size.0, height: size.1), orientation: properties[kCGImagePropertyOrientation] as? Int ?? 1)
+                    if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {
+                        options.captureReversal = (coeff, delta)
+                        reversalEvent["coefficientSHA256"] = SystemPhotos.hash(coeff)
+                        reversalEvent["deltaHEIFBytes"] = delta.count
+                        reversalEvent["mapSize"] = [size.0, size.1]
+                    } else {
+                        reversalEvent["reason"] = generated["reason"] ?? "Capture reversal produced no encoded map"
+                    }
+                } else { reversalEvent["reason"] = "Missing stored image dimensions" }
+                reversalEvent["generationSeconds"] = Date().timeIntervalSince(started)
+            }
+            let result: StylePortResult
+            do {
+                result = try StylePorter().patch(input, options: options)
+            } catch where options.captureReversal != nil {
+                reversalEvent["reason"] = String(describing: error)
+                options.captureReversal = nil
+                result = try StylePorter().patch(input, options: options)
+            }
             let check=StylePorter.eligibility(of:result.data,allowSDR:true)
             guard check == .addTexture || check == .alreadyStyled,
                   try pixelSignature(result.data)==baseline else{throw StyleBatchError.invalidOutput}
@@ -179,6 +208,11 @@ enum StyleBatchConversion {
                 guard let after = hdrGainMap(result.data), equivalentGainMap(gainMap, after, tolerance: 0) else {
                     throw StyleBatchError.hdrGainMapChanged
                 }
+            }
+            if unstyledCapture != nil {
+                reversalEvent["written"] = options.captureReversal != nil
+                reversalEvent["outputSHA256"] = SystemPhotos.hash(result.data)
+                NativeLabLog.write(reversalEvent)
             }
             return StyleBatchOutput(data:result.data,rasterConverted:raster,hdrPreserved:gainMap != nil,
                 warnings:result.report.warnings)

@@ -33,6 +33,7 @@ public struct CapturedPhotoStyle: Sendable {
 
 public struct StylePortOptions: Sendable {
     public var captureStyle: CapturedPhotoStyle? = nil
+    public var captureReversal: (coefficients: Data, deltaHEIF: Data)? = nil
 
     fileprivate func makerNote(for profile: DonorProfile) throws -> Bytes {
         guard let captureStyle else { return profile.makerNote54 }
@@ -145,6 +146,9 @@ public struct StylePortResult: Sendable {
 }
 
 public struct StylePorter: Sendable {
+    public static func captureDeltaSize(width: Int, height: Int) -> (Int, Int) {
+        Graft.styleDeltaSize(width: width, height: height) ?? Graft.fittedStyleDeltaSize(width: width, height: height)
+    }
     public static let version = "0.7.5-swift"
     /// Styles key `0` of native iOS 27 Live Photos (phone-tested 2026-10-10); the donors carry 14.
     public static let livePhotoStylesSchema: Int64 = 16
@@ -262,13 +266,22 @@ extension StylePorter {
         let hasMattes = target.infos.keys.contains {
             HEIF.auxiliaryURI(target.properties, itemID: $0).map(HEIF.matteURISet.contains) ?? false
         }
-        let styles = try applyStyleEdits(
+        var styles = try applyStyleEdits(
             to: donorStyles,
             targetBytes: targetBytes,
             hasMattes: hasMattes,
             options: options,
             report: &report
         )
+        if let reversal = options.captureReversal {
+            guard var fields = try PropertyListSerialization.propertyList(from: Data(styles), format: nil) as? [String: Any],
+                  (fields["2"] as? Bool) == true, let previous = fields["1"] as? Data,
+                  previous.count == reversal.coefficients.count, !previous.isEmpty else {
+                throw StylePortError.invalidData("Capture coefficients do not fit the HEIF style record")
+            }
+            fields["1"] = reversal.coefficients
+            styles = Array(try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0))
+        }
         // Keep the photo's own auxiliary images and derive only the new style items.
         for itemID in target.infos.keys.sorted() {
             guard let uri = HEIF.auxiliaryURI(target.properties, itemID: itemID) else { continue }
@@ -286,6 +299,7 @@ extension StylePorter {
             linearThumbnail: linearThumbnail,
             texture: options.texture,
             deltaSize: size,
+            encodedDelta: options.captureReversal?.deltaHEIF,
             detectPeople: options.detectPeople,
             normalizeStorage: options.preservePhotoGraph
         )

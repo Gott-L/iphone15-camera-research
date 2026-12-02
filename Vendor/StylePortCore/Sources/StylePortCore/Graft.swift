@@ -25,6 +25,38 @@ enum Graft {
         let pixi: Bytes
     }
 
+    struct EncodedDelta {
+        let tileWidth: Int, tileHeight: Int
+        let hvcC: Bytes
+        let samples: [Bytes]
+
+        init(_ data: Data, size: (Int, Int)) throws {
+            let bytes = data.stylePortBytes
+            let map = try HEIF.discover(bytes)
+            let table = map.properties
+            let ids = map.primaryTiles.isEmpty ? [map.primary] : map.primaryTiles
+            let actual = HEIF.dimensions(table, itemID: map.primary)
+            guard actual.0 == size.0, actual.1 == size.1, let first = ids.first,
+                  let w = HEIF.dimensions(table, itemID: first).0, let h = HEIF.dimensions(table, itemID: first).1,
+                  w > 0, h > 0, ids.count == ((size.0 + w - 1) / w) * ((size.1 + h - 1) / h),
+                  let config = try HEIF.propertyBytes(bytes, table: table, itemID: first, type: "hvcC"),
+                  config.count > 26, config[25] & 7 == 2, config[26] & 7 == 2 else {
+                throw StylePortError.invalidData("Unexpected 10-bit style delta layout")
+            }
+            let rotation = try HEIF.propertyBytes(bytes, table: table, itemID: map.primary, type: "irot")
+            guard (rotation?.last ?? 0) & 3 == 0 else { throw StylePortError.invalidData("Rotated style delta tiles") }
+            tileWidth = w; tileHeight = h; hvcC = config
+            samples = try ids.map { item in
+                let dims = HEIF.dimensions(table, itemID: item)
+                guard dims.0 == w, dims.1 == h, map.infos[item]?.type == "hvc1",
+                      try HEIF.propertyBytes(bytes, table: table, itemID: item, type: "hvcC") == config else {
+                    throw StylePortError.invalidData("Inconsistent style delta tiles")
+                }
+                return try HEIF.extractItem(bytes, locations: map.locations, itemID: item)
+            }
+        }
+    }
+
     /// StyleDeltaMap size for a primary of this stored size, or nil when none is known.
     /// For a converted picture of any size (RasterImport): the native 2880x2160 map (2160x2880
     /// upright) fitted to its aspect ratio and never larger than it, as PR #4 does. Native files
@@ -165,6 +197,7 @@ enum Graft {
         linearThumbnail: LinearThumbnail,
         texture: Bool,
         deltaSize: (Int, Int)? = nil,
+        encodedDelta: Data? = nil,
         detectPeople: Bool = false,
         normalizeStorage: Bool = false
     ) throws -> (Bytes, [Int], String) {
@@ -176,8 +209,11 @@ enum Graft {
             throw StylePortError.unsupportedPhoto
         }
         let (deltaWidth, deltaHeight) = size
-        let columns = (deltaWidth + 511) / 512
-        let rows = (deltaHeight + 511) / 512
+        let generated = try encodedDelta.map { try EncodedDelta($0, size: size) }
+        let tileWidth = generated?.tileWidth ?? 512, tileHeight = generated?.tileHeight ?? 512
+        let columns = (deltaWidth + tileWidth - 1) / tileWidth
+        let rows = (deltaHeight + tileHeight - 1) / tileHeight
+        guard rows <= 256, columns <= 256 else { throw StylePortError.invalidData("Style map grid too large") }
         let rotation = HEIF.property(properties, itemID: primary, type: "irot")
             .map { [($0.index, true)] } ?? []
         let targets = [primary] + HEIF.items(ofType: "tmap", in: discovery.infos).prefix(1)
@@ -197,8 +233,8 @@ enum Graft {
         let pixiIndex = try append(AppleBytes.stylePixi10bit)
         let deltaISPE = try append(HEIF.dimensionsBox(width: deltaWidth, height: deltaHeight))
         let deltaAuxC = try append(HEIF.auxiliaryTypeBox(HEIF.styleDeltaURI))
-        let tileISPE = try append(HEIF.dimensionsBox(width: 512, height: 512))
-        let tileHVCC = try append(AppleBytes.neutralDeltaHvcc)
+        let tileISPE = try append(HEIF.dimensionsBox(width: tileWidth, height: tileHeight))
+        let tileHVCC = try append(generated?.hvcC ?? AppleBytes.neutralDeltaHvcc)
         let linearISPE = try append(linearThumbnail.ispe)
         var linearPixi = pixiIndex
         if linearThumbnail.pixi != AppleBytes.stylePixi10bit {
@@ -267,7 +303,9 @@ enum Graft {
                 type: makerNoteType
             )
         ]
-        for tile in tileIDs { payloads[tile] = AppleBytes.neutralDeltaSample }
+        for (index, tile) in tileIDs.enumerated() {
+            payloads[tile] = generated?.samples[index] ?? AppleBytes.neutralDeltaSample
+        }
         var textureSummary = "off"
         if texture {
             var skippedReason: String?

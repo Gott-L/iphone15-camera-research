@@ -1416,7 +1416,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
                                 data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
                                 reuseNativeProcessing: nativeFirst)
-                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true, captureStyle: captureStyle)
+                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true,
+                                captureStyle: captureStyle, unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
+                                sample: sample?.directory.lastPathComponent ?? "")
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
                         let target = root.appending(path: "styled.mov")
@@ -1480,7 +1482,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             data, selection: look, nativeCapture: true, mainCamera: mainCamera, matchLiveMotion: true,
                             liveSkin: keySkin, reuseNativeProcessing: nativeFirst)
                         let still = root.appending(path: "styled.heic")
-                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true, captureStyle: captureStyle) {
+                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true,
+                            captureStyle: captureStyle, unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
+                            sample: sample?.directory.lastPathComponent ?? "") {
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
                                 if !look.isNeutral, movie.coverTime.isNumeric {
