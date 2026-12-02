@@ -483,7 +483,16 @@ struct NativeCameraLab: View {
                         NativeLabLog.write(context.merging(["reason": "Missing or changed fixture"]) { current, _ in current })
                         return
                     }
-                    let result = PaletteNativeInputProbe.verifyStyleDelta(fixture: fixture)
+                    var result = PaletteNativeInputProbe.verifyStyleDelta(fixture: fixture)
+                    do {
+                        for (field, suffix) in [("exportImage", "png"), ("exportCoefficients", "bin")] {
+                            if let data = result.removeValue(forKey: field) as? Data {
+                                try data.write(to: fixtureURL.deletingPathExtension().appendingPathExtension(suffix), options: .atomic)
+                            }
+                        }
+                    } catch {
+                        result["reason"] = error.localizedDescription
+                    }
                     NativeLabLog.write(result.merging(context) { _, current in current })
                 }
             }

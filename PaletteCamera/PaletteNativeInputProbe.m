@@ -361,6 +361,118 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
                 inputCoefficientsPixelBuffer:(CVPixelBufferRef)coefficients outputUnstyledPixelBuffer:(CVPixelBufferRef)output;
 @end
 
+@interface NSObject (PalettePhotoStyleABI)
++ (NSDictionary *)_reverseImageConfiguration_0_1;
++ (NSDictionary *)_reverseImageConfiguration_0_1_alt;
++ (NSDictionary *)_reverseImageTuningParameters_0_1;
+- (instancetype)initWithConfigurationDictionary:(NSDictionary *)dictionary;
+- (CGSize)coefficientTextureSize;
+- (CGSize)thumbnailSize;
++ (id)sRGBColorSpace;
++ (CIImage *)learnStyleFromInputThumbnail:(CIImage *)input targetThumbnail:(CIImage *)target colorSpace:(id)space
+                           configuration:(NSDictionary *)config tuningParameters:(NSDictionary *)tuning error:(NSError **)error;
++ (CIImage *)applyStyle:(CIImage *)coefficients toImage:(CIImage *)input thumbnail:(CIImage *)thumbnail
+                 target:(CIImage *)target deltaMap:(CIImage *)delta colorSpace:(id)space configuration:(NSDictionary *)config
+       tuningParameters:(NSDictionary *)tuning noiseModel:(id)noise error:(NSError **)error;
+@end
+
+// Compare and export exactly the coefficient texture layout that Photos reads from HEIF field 1.
+static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
+    static void *framework;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        framework = dlopen("/System/Library/PrivateFrameworks/NeutrinoCore.framework/NeutrinoCore", RTLD_LAZY | RTLD_LOCAL);
+    });
+    Class node = NSClassFromString(@"NUStyleTransferReverseNode");
+    Class descriptor = NSClassFromString(@"_NUStyleEngineConfiguration");
+    Class spaces = NSClassFromString(@"NUColorSpace");
+    Class learner = NSClassFromString(@"_NUStyleTransferLearnProcessor");
+    Class apply = NSClassFromString(@"_NUStyleTransferApplyProcessor");
+    if (!framework || ![node respondsToSelector:@selector(_reverseImageConfiguration_0_1)] ||
+        ![node respondsToSelector:@selector(_reverseImageConfiguration_0_1_alt)] ||
+        ![node respondsToSelector:@selector(_reverseImageTuningParameters_0_1)] ||
+        ![descriptor instancesRespondToSelector:@selector(initWithConfigurationDictionary:)] ||
+        ![descriptor instancesRespondToSelector:@selector(coefficientTextureSize)] ||
+        ![descriptor instancesRespondToSelector:@selector(thumbnailSize)] ||
+        ![spaces respondsToSelector:@selector(sRGBColorSpace)] ||
+        ![learner respondsToSelector:@selector(learnStyleFromInputThumbnail:targetThumbnail:colorSpace:configuration:tuningParameters:error:)] ||
+        ![apply respondsToSelector:@selector(applyStyle:toImage:thumbnail:target:deltaMap:colorSpace:configuration:tuningParameters:noiseModel:error:)])
+        return @{@"reason":@"Photos still processing interfaces unavailable"};
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    @try {
+        NSMutableDictionary *images = [NSMutableDictionary dictionary];
+        for (NSString *role in @[@"originalImage", @"styledImage", @"referenceThumbnail", @"encodedDelta"]) {
+            NSData *data = inputs[role];
+            if (![data isKindOfClass:NSData.class] || data.length == 0) return @{@"reason":@"Missing photo component", @"role":role};
+            CIImage *image = [CIImage imageWithData:data];
+            if (!image || CGRectIsEmpty(image.extent) || image.extent.size.width > 4096 || image.extent.size.height > 4096)
+                return @{@"reason":@"Invalid photo component", @"role":role};
+            images[role] = image;
+        }
+        CIImage *original = images[@"originalImage"], *styled = images[@"styledImage"];
+        CGRect bounds = styled.extent;
+        if (!CGRectEqualToRect(original.extent, bounds)) return @{@"reason":@"Original and styled extents differ"};
+        NSMutableDictionary *config = [(bounds.size.height > bounds.size.width ? [node _reverseImageConfiguration_0_1_alt] :
+            [node _reverseImageConfiguration_0_1]) mutableCopy];
+        config[@"useFloat16"] = @YES;
+        NSDictionary *tuning = [node _reverseImageTuningParameters_0_1];
+        id description = [[descriptor alloc] initWithConfigurationDictionary:config];
+        CGSize grid = [description coefficientTextureSize], thumb = [description thumbnailSize];
+        result[@"grid"] = @[@(grid.width), @(grid.height)];
+        result[@"thumbnailSize"] = @[@(thumb.width), @(thumb.height)];
+        NSData *existing = inputs[@"storedCoefficients"];
+        if (!description || !tuning || grid.width < 1 || grid.height < 1 || grid.width > 1024 || grid.height > 1024 ||
+            thumb.width < 1 || thumb.height < 1 || thumb.width > 2048 || thumb.height > 2048 ||
+            ![existing isKindOfClass:NSData.class] || existing.length != (size_t)grid.width * (size_t)grid.height * 2) {
+            result[@"reason"] = @"Stored coefficient length and Photos configuration must match";
+            return result;
+        }
+        CIContext *context = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()];
+        id space = [spaces sRGBColorSpace];
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        @try {
+            CGRect small = (CGRect){CGPointZero, thumb};
+            CIImage *thumbStyled = PNIScaled(styled, small), *thumbOriginal = PNIScaled(original, small);
+            CIImage *reference = PNIScaled(images[@"referenceThumbnail"], small);
+            CIImage *delta = PNIScaled(images[@"encodedDelta"], bounds);
+            NSError *error = nil;
+            NSData *coefficients = existing;
+            if ([inputs[@"learn"] boolValue]) {
+                CIImage *learned = [learner learnStyleFromInputThumbnail:thumbStyled targetThumbnail:thumbOriginal
+                    colorSpace:space configuration:config tuningParameters:tuning error:&error];
+                if (!learned || !CGSizeEqualToSize(learned.extent.size, grid)) {
+                    result[@"reason"] = error.localizedDescription ?: @"Photos coefficient learning failed"; return result;
+                }
+                NSMutableData *data = [NSMutableData dataWithLength:existing.length];
+                CIRenderDestination *destination = [[CIRenderDestination alloc] initWithBitmapData:data.mutableBytes
+                    width:(size_t)grid.width height:(size_t)grid.height bytesPerRow:(size_t)grid.width * 2 format:kCIFormatRh];
+                destination.colorSpace = nil;
+                destination.flipped = YES;
+                CIRenderTask *task = [context startTaskToRender:learned toDestination:destination error:&error];
+                if (!task || ![task waitUntilCompletedAndReturnError:&error]) {
+                    result[@"reason"] = error.localizedDescription ?: @"Photos coefficient render failed"; return result;
+                }
+                result[@"exportCoefficients"] = data;
+                coefficients = data;
+            }
+            CIImage *texture = [CIImage imageWithBitmapData:coefficients bytesPerRow:(size_t)grid.width * 2
+                size:grid format:kCIFormatRh colorSpace:nil];
+            CIImage *restored = [apply applyStyle:texture toImage:styled thumbnail:reference target:nil deltaMap:delta
+                colorSpace:space configuration:config tuningParameters:tuning noiseModel:nil error:&error];
+            if (!restored) { result[@"reason"] = error.localizedDescription ?: @"Photos reverse returned no image"; return result; }
+            NSData *output = [context PNGRepresentationOfImage:[restored imageByCroppingToRect:bounds] format:kCIFormatRGBA8
+                colorSpace:rgb options:@{}];
+            if (!output) { result[@"reason"] = @"Photos reverse image did not render"; return result; }
+            result[@"exportImage"] = output;
+            result[@"coefficientSHA256"] = PNISHA(coefficients);
+            result[@"outputSHA256"] = PNISHA(output);
+        } @finally {
+            if (rgb) CGColorSpaceRelease(rgb);
+        }
+    } @catch (NSException *exception) { result[@"reason"] = exception.reason ?: exception.name; }
+    return result;
+}
+
 static CVPixelBufferRef PNIStyleBuffer(size_t width, size_t height, OSType format) {
     NSDictionary *attrs = @{(id)kCVPixelBufferMetalCompatibilityKey:@YES, (id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
     CVPixelBufferRef result = NULL;
@@ -409,6 +521,8 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 @implementation PaletteNativeInputProbe
 + (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture {
     NSDictionary *inputs = [NSPropertyListSerialization propertyListWithData:fixture options:0 format:NULL error:NULL];
+    if ([inputs isKindOfClass:NSDictionary.class] && [inputs[@"experiment"] isEqual:@"photosStillReverse"])
+        return PNIPhotoReverse(inputs);
     if (![inputs isKindOfClass:NSDictionary.class] ||
         ![inputs[@"width"] isKindOfClass:NSNumber.class] || ![inputs[@"height"] isKindOfClass:NSNumber.class]) {
         return @{@"reason":@"Invalid style delta fixture"};
