@@ -182,6 +182,8 @@ enum StyleBatchConversion {
                     let size = StylePorter.captureDeltaSize(width: width, height: height)
                     let generated = PaletteNativeInputProbe.captureReversal(original: unstyledCapture, styled: input,
                         mapSize: CGSize(width: size.0, height: size.1), orientation: properties[kCGImagePropertyOrientation] as? Int ?? 1)
+                    reversalEvent["sourceErrorRGB8"] = generated["sourceErrorRGB8"]
+                    reversalEvent["reversalErrorRGB8"] = generated["reversalErrorRGB8"]
                     if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {
                         options.captureReversal = (coeff, delta)
                         reversalEvent["coefficientSHA256"] = SystemPhotos.hash(coeff)

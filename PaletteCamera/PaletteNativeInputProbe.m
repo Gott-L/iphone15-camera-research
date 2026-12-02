@@ -365,6 +365,9 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
 + (NSDictionary *)_reverseImageConfiguration_0_1;
 + (NSDictionary *)_reverseImageConfiguration_0_1_alt;
 + (NSDictionary *)_reverseImageTuningParameters_0_1;
++ (NSDictionary *)_reverseVideoConfiguration_0_10;
++ (NSDictionary *)_reverseVideoConfiguration_0_10_alt;
++ (NSDictionary *)_reverseVideoTuningParameters_0_10;
 - (instancetype)initWithConfigurationDictionary:(NSDictionary *)dictionary;
 - (CGSize)coefficientTextureSize;
 - (CGSize)thumbnailSize;
@@ -377,12 +380,40 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
        tuningParameters:(NSDictionary *)tuning noiseModel:(id)noise error:(NSError **)error;
 @end
 
-static CIImage *PNIResidualTerm(CIImage *image, CGFloat factor, CGFloat bias) {
-    return [image imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
-        @"inputRVector":[CIVector vectorWithX:factor Y:0 Z:0 W:0],
-        @"inputGVector":[CIVector vectorWithX:0 Y:factor Z:0 W:0],
-        @"inputBVector":[CIVector vectorWithX:0 Y:0 Z:factor W:0],
-        @"inputBiasVector":[CIVector vectorWithX:bias Y:bias Z:bias W:0]}];
+static NSMutableData *PNIComponents(CIContext *context, CIImage *image, CGSize size, CGColorSpaceRef space) {
+    size_t w = size.width, h = size.height;
+    CGRect rect = (CGRect){CGPointZero, size};
+    NSMutableData *data = [NSMutableData dataWithLength:w*h*8];
+    [context render:PNIScaled(image, rect) toBitmap:data.mutableBytes rowBytes:w*8 bounds:rect
+             format:kCIFormatRGBA16 colorSpace:space];
+    return data;
+}
+
+static CIImage *PNIResidualMap(CIContext *context, CIImage *source, CIImage *predicted,
+                               CGRect bounds, CGColorSpaceRef display, CGColorSpaceRef linear) {
+    CGFloat scale = MIN(1.0, 1280.0 / MAX(bounds.size.width, bounds.size.height));
+    CGSize size = CGSizeMake(round(bounds.size.width*scale), round(bounds.size.height*scale));
+    NSMutableData *base = PNIComponents(context, source, size, display);
+    NSData *other = PNIComponents(context, predicted, size, display);
+    uint16_t *output = base.mutableBytes;
+    const uint16_t *prediction = other.bytes;
+    for (size_t p = 0; p < base.length / sizeof(uint16_t); p += 4) {
+        for (size_t c = p; c < p+3; ++c)
+            output[c] = (uint16_t)((65536 + (int32_t)output[c] - (int32_t)prediction[c]) / 2);
+        output[p+3] = UINT16_MAX;
+    }
+    CIImage *map = [CIImage imageWithBitmapData:base bytesPerRow:(size_t)size.width*8 size:size
+                                        format:kCIFormatRGBA16 colorSpace:linear];
+    return PNIScaled(map, bounds);
+}
+
+static double PNIComparisonError(NSData *left, NSData *right) {
+    const uint16_t *a = left.bytes, *b = right.bytes;
+    double error = 0;
+    size_t count = left.length / sizeof(uint16_t);
+    for (size_t p=0; p<count; p+=4)
+        for (size_t c=p; c<p+3; ++c) error += abs((int)a[c] - (int)b[c]);
+    return error / (count*0.75*257.0);
 }
 
 // Compare and export exactly the coefficient texture layout that Photos reads from HEIF field 1.
@@ -410,6 +441,7 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     @try {
         BOOL capture = [inputs[@"capture"] boolValue];
+        BOOL video = [inputs[@"experiment"] isEqual:@"photosVideoReverse16"];
         NSMutableDictionary *images = [NSMutableDictionary dictionary];
         NSArray *roles = capture ? @[@"originalImage", @"styledImage"] :
             @[@"originalImage", @"styledImage", @"referenceThumbnail", @"encodedDelta"];
@@ -437,8 +469,17 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
         }
         NSMutableDictionary *config = [(bounds.size.height > bounds.size.width ? [node _reverseImageConfiguration_0_1_alt] :
             [node _reverseImageConfiguration_0_1]) mutableCopy];
-        config[@"useFloat16"] = @YES;
         NSDictionary *tuning = [node _reverseImageTuningParameters_0_1];
+        if (video) {
+            if (![node respondsToSelector:@selector(_reverseVideoConfiguration_0_10)] ||
+                ![node respondsToSelector:@selector(_reverseVideoConfiguration_0_10_alt)] ||
+                ![node respondsToSelector:@selector(_reverseVideoTuningParameters_0_10)])
+                return @{@"reason":@"Video reversal configuration unavailable"};
+            config = [(bounds.size.height > bounds.size.width ? [node _reverseVideoConfiguration_0_10_alt] :
+                       [node _reverseVideoConfiguration_0_10]) mutableCopy];
+            tuning = [node _reverseVideoTuningParameters_0_10];
+        }
+        config[@"useFloat16"] = @YES;
         id description = [[descriptor alloc] initWithConfigurationDictionary:config];
         CGSize grid = [description coefficientTextureSize], thumb = [description thumbnailSize];
         result[@"grid"] = @[@(grid.width), @(grid.height)];
@@ -446,7 +487,8 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
         NSData *existing = inputs[@"storedCoefficients"];
         if (!description || !tuning || grid.width < 1 || grid.height < 1 || grid.width > 1024 || grid.height > 1024 ||
             thumb.width < 1 || thumb.height < 1 || thumb.width > 2048 || thumb.height > 2048 ||
-            (!capture && (![existing isKindOfClass:NSData.class] || existing.length != (size_t)grid.width * (size_t)grid.height * 2))) {
+            (!capture && !(video && [inputs[@"learn"] boolValue]) &&
+             (![existing isKindOfClass:NSData.class] || existing.length != (size_t)grid.width * (size_t)grid.height * 2))) {
             result[@"reason"] = @"Stored coefficient length and Photos configuration must match";
             return result;
         }
@@ -495,10 +537,7 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
             if (!restored) { result[@"reason"] = error.localizedDescription ?: @"Photos reverse returned no image"; return result; }
             if (capture) {
                 // The reverse kernel adds twice the centered residual to perceptual RGB.
-                CIImage *sourceTerm = PNIResidualTerm([original imageByColorMatchingWorkingSpaceToColorSpace:rgb], 0.5, 0);
-                CIImage *baseTerm = PNIResidualTerm([restored imageByColorMatchingWorkingSpaceToColorSpace:rgb], -0.5, 0.5);
-                CIImage *map = [[sourceTerm imageByApplyingFilter:@"CIAdditionCompositing"
-                    withInputParameters:@{kCIInputBackgroundImageKey:baseTerm}] imageByCroppingToRect:bounds];
+                CIImage *map = PNIResidualMap(context, original, [restored imageByCroppingToRect:bounds], bounds, rgb, linear);
                 if (orientation > 1) {
                     int inverse = orientation == 6 ? 8 : (orientation == 8 ? 6 : orientation);
                     map = [map imageByApplyingOrientation:inverse];
@@ -506,6 +545,22 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
                 NSData *encoded = [context HEIF10RepresentationOfImage:map colorSpace:linear
                     options:@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@0.98} error:&error];
                 if (!encoded) { result[@"reason"] = error.localizedDescription ?: @"10-bit delta encoding failed"; return result; }
+                CIImage *readback = [CIImage imageWithData:encoded options:@{kCIImageApplyOrientationProperty:@NO}];
+                if (readback && orientation > 1) readback = [readback imageByApplyingOrientation:orientation];
+                if (!readback) { result[@"reason"] = @"Cannot decode newly encoded delta"; return result; }
+                CIImage *check = [apply applyStyle:texture toImage:styled thumbnail:reference target:nil
+                    deltaMap:PNIScaled(readback, bounds) colorSpace:space configuration:config tuningParameters:tuning
+                    noiseModel:nil error:&error];
+                if (!check) { result[@"reason"] = @"Cannot verify stored delta against this exposure"; return result; }
+                CGSize checkSize = CGSizeMake(96, MAX(1, round(96*bounds.size.height/bounds.size.width)));
+                NSData *referenceRGB = PNIComponents(context, original, checkSize, rgb);
+                double before = PNIComparisonError(referenceRGB, PNIComponents(context, styled, checkSize, rgb));
+                double after = PNIComparisonError(referenceRGB, PNIComponents(context, [check imageByCroppingToRect:bounds], checkSize, rgb));
+                result[@"sourceErrorRGB8"] = @(before);
+                result[@"reversalErrorRGB8"] = @(after);
+                if (after > before+1.0 || after > 8.0) {
+                    result[@"reason"] = @"Encoded reversal did not recover the camera image"; return result;
+                }
                 result[@"deltaHEIF"] = encoded;
                 return result;
             }
@@ -575,7 +630,8 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 }
 + (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture {
     NSDictionary *inputs = [NSPropertyListSerialization propertyListWithData:fixture options:0 format:NULL error:NULL];
-    if ([inputs isKindOfClass:NSDictionary.class] && [inputs[@"experiment"] isEqual:@"photosStillReverse"])
+    if ([inputs isKindOfClass:NSDictionary.class] && ([inputs[@"experiment"] isEqual:@"photosStillReverse"] ||
+        [inputs[@"experiment"] isEqual:@"photosVideoReverse16"]))
         return PNIPhotoReverse(inputs);
     if (![inputs isKindOfClass:NSDictionary.class] ||
         ![inputs[@"width"] isKindOfClass:NSNumber.class] || ![inputs[@"height"] isKindOfClass:NSNumber.class]) {
