@@ -91,6 +91,26 @@ final class PaletteCameraTests: XCTestCase {
         }
     }
 
+    func testMovieStyleUpdateKeepsMetadataWidthAndCanBeReversed() throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
+            withExtension: "mov", subdirectory: "Fixtures"))
+        let input = try Data(contentsOf: fixture)
+        let bundle = try XCTUnwrap(Bundle(identifier: "local.palettecamera.StylePortCore"))
+        let template = try XCTUnwrap(bundle.url(forResource: "template", withExtension: "mov",
+                                                subdirectory: "Profiles/live-photo-video"))
+        let styled = try Data(contentsOf: template)
+        let colorful = try XCTUnwrap(CapturedPhotoStyle(name: "Colorful", tone: -0.3, color: 0.33, intensity: 1))
+        let standard = try XCTUnwrap(CapturedPhotoStyle(name: "Standard", tone: 0, color: 0, intensity: 1))
+        XCTAssertThrowsError(try LivePhotoVideo.settingCaptureStyle(colorful, bypassed: true, in: input))
+        let updated = try LivePhotoVideo.settingCaptureStyle(colorful, bypassed: true, in: styled)
+        let unbypassed = try LivePhotoVideo.settingCaptureStyle(colorful, bypassed: false, in: styled)
+        XCTAssertNotEqual(updated, styled)
+        XCTAssertEqual(updated.count, styled.count)
+        XCTAssertEqual(zip(updated, unbypassed).filter { $0.0 != $0.1 }.count, 1)
+        XCTAssertEqual(try LivePhotoVideo.parts(of: styled), try LivePhotoVideo.parts(of: updated))
+        XCTAssertEqual(try LivePhotoVideo.settingCaptureStyle(standard, bypassed: true, in: updated), styled)
+    }
+
     func testSpatialHEICRoundTripsTwoEyesAndGroup() throws {
         guard #available(iOS 18, *) else { throw XCTSkip("Spatial HEIC encoding needs iOS 18") }
         let size = CGRect(x: 0, y: 0, width: 256, height: 192)

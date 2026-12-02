@@ -345,6 +345,59 @@ struct NativeCameraLab: View {
         NativeLabLog.write(value)
     }
 
+    private func verifyA16LiveStyle(_ sample: UUID, command: [String: String], id: String) async {
+        let context: [String: Any] = ["commandID": id, "sample": sample.uuidString]
+        do {
+            let directory = URL.documentsDirectory.appending(path: "NativeCameraLab/A16Samples")
+                .appending(path: sample.uuidString, directoryHint: .isDirectory)
+            let still = directory.appending(path: "C.image")
+            let source = directory.appending(path: "C.mov")
+            let photo = try Data(contentsOf: still, options: .mappedIfSafe)
+            let movie = try Data(contentsOf: source, options: .mappedIfSafe)
+            guard SystemPhotos.hash(photo) == command["photoSHA256"],
+                  SystemPhotos.hash(movie) == command["movieSHA256"],
+                  let name = command["cast"], let tone = command["tone"].flatMap(Double.init),
+                  let color = command["color"].flatMap(Double.init),
+                  let intensity = command["intensity"].flatMap(Double.init),
+                  let style = CapturedPhotoStyle(name: name, tone: tone, color: color, intensity: intensity) else {
+                throw StyleBatchError.invalidOutput
+            }
+            let pairDirectory = directory.appending(path: "LiveStyleTest", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: pairDirectory, withIntermediateDirectories: true)
+            let cover = pairDirectory.appending(path: "cover.heic")
+            try photo.write(to: cover, options: .atomic)
+            let variants: [(name: String, data: Data)] = [
+                ("baseline", movie),
+                ("bypass-on", try LivePhotoVideo.settingCaptureStyle(style, bypassed: true, in: movie)),
+                ("bypass-off", try LivePhotoVideo.settingCaptureStyle(style, bypassed: false, in: movie))
+            ]
+            for variant in variants {
+                let output = pairDirectory.appending(path: variant.name + ".mov")
+                guard try LivePhotoVideo.preservesOriginalMedia(movie, in: variant.data),
+                      try LivePhotoVideo.preservesLivePairTracks(movie, in: variant.data) else {
+                    throw StyleBatchError.invalidOutput
+                }
+                try variant.data.write(to: output, options: .atomic)
+                let accepted = await SystemPhotos.acceptsLivePair(still: cover, movie: output)
+                var result = context.merging(["stage": "a16_live_style_variant", "variant": variant.name,
+                    "movieSHA256": SystemPhotos.hash(variant.data), "pairAccepted": accepted]) { old, _ in old }
+                if accepted, command["saveVariant"] == variant.name {
+                    let filename = "PaletteLiveStyle-\(sample.uuidString)-\(variant.name).heic"
+                    let identifier = try await SystemPhotos.savePhoto(photo, filename: filename, pairedVideo: output)
+                    result["filename"] = filename
+                    if let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+                        result["isLiveInPhotos"] = asset.mediaSubtypes.contains(.photoLive)
+                        result["playableFromPhotos"] = await SystemPhotos.livePhoto(asset) != nil
+                    }
+                }
+                log(result)
+            }
+            log(context.merging(["stage": "a16_live_style_complete"]) { old, _ in old })
+        } catch {
+            log(context.merging(["stage": "a16_live_style_failed", "reason": error.localizedDescription]) { old, _ in old })
+        }
+    }
+
     private func probeNativeProcessor(preparing: Bool = false) {
         guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
         nativeProcessor.start(preparing: preparing)
@@ -408,6 +461,13 @@ struct NativeCameraLab: View {
                 host.compareA16Capture(id: id, mode: mode,
                     look: CameraStyleSelection(cast: cast == "Dreamy" ? "DreamyHues" : cast, tone: tone, color: color, intensity: intensity),
                     live: live, saveStyled: command["save"] == "1")
+            }
+        case "verifyA16LiveStyle":
+            let bundle = Bundle.main.bundleIdentifier ?? ""
+            if onCameraExit == nil,
+               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+               let key = command["assetKey"], let sample = UUID(uuidString: key) {
+                Task { await verifyA16LiveStyle(sample, command: command, id: id) }
             }
         case "nativeBracketAudit": host?.auditExposureBracket()
         case "nativeBracketTestLook":

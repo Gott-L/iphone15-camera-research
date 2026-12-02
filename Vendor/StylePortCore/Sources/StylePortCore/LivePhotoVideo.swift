@@ -56,6 +56,58 @@ public enum LivePhotoVideo {
     static let styleKeyPrefix = "com.apple.quicktime.smartstyle."
     static let textureKeyPrefix = "com.apple.quicktime.texturestyle."
 
+    /// Updates only the existing V1 movie-level fields. All track data and offsets stay intact.
+    public static func settingCaptureStyle(
+        _ style: CapturedPhotoStyle, bypassed: Bool, in video: Data
+    ) throws -> Data {
+        let movie = try Movie(video.stylePortBytes)
+        guard let meta = try movie.moovChild("meta"),
+              let itemList = try movie.child(meta, "ilst") else {
+            throw StylePortError.invalidData("The Live Photo video has no movie metadata.")
+        }
+        let (keys, _) = try metaItems(movie, meta)
+        let fields: [String: (type: Int, value: Bytes)] = [
+            "cast": (21, bigEndianBytes(style.cast, count: 8)),
+            "tone": (23, bigEndianBytes(Int(Float(style.tone).bitPattern), count: 4)),
+            "color": (23, bigEndianBytes(Int(Float(style.color).bitPattern), count: 4)),
+            "intensity": (23, bigEndianBytes(Int(Float(style.intensity).bitPattern), count: 4)),
+            "bypassed": (21, [bypassed ? 1 : 0]),
+            "rendering-version": (21, bigEndianBytes(1, count: 4))
+        ]
+        var updated = movie.data
+        var encountered: Set<String> = []
+        for item in try movie.children(itemList) {
+            let index = try readUInt(movie.data, item.offset + 4, 4)
+            guard index >= 1, index <= keys.count,
+                  let key = String(bytes: keys[index-1].dropFirst(8), encoding: .utf8),
+                  key.hasPrefix(styleKeyPrefix) else { continue }
+            let suffix = String(key.dropFirst(styleKeyPrefix.count))
+            guard let field = fields[suffix] else { continue }
+            let children = try movie.children(item)
+            guard children.count == 1, let entry = children.first, entry.type == "data",
+                  entry.size - entry.headerSize == 8 + field.value.count,
+                  encountered.insert(suffix).inserted else {
+                throw StylePortError.invalidData("Unsupported Live Photo movie metadata for \(key).")
+            }
+            let body = entry.offset + entry.headerSize
+            let offset = body + 8
+            guard try readUInt(movie.data, body, 4) == field.type else {
+                throw StylePortError.invalidData("Unsupported Live Photo movie format for \(key).")
+            }
+            if suffix == "rendering-version" {
+                guard try readUInt(movie.data, offset, 4) == 1 else {
+                    throw StylePortError.invalidData("Unsupported Live Photo style version.")
+                }
+            } else {
+                try writeBytes(field.value, into: &updated, at: offset)
+            }
+        }
+        guard encountered.count == fields.count else {
+            throw StylePortError.invalidData("The Live Photo video is missing capture style fields.")
+        }
+        return Data(updated)
+    }
+
     /// The parts a video has, read from its track names.
     public static func parts(of video: Data) throws -> Parts {
         let movie = try Movie(video.stylePortBytes)

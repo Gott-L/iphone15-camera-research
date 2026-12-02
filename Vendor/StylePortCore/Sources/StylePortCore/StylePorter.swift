@@ -2,8 +2,8 @@ import Foundation
 
 /// Capture fields in Apple's version 1 Smart Style MakerNote (iOS 26.2, 23C55).
 public struct CapturedPhotoStyle: Sendable {
-    private let cast: Int
-    private let tone, color, intensity: Double
+    let cast: Int
+    let tone, color, intensity: Double
 
     public init?(name: String, tone: Double, color: Double, intensity: Double) {
         // CMISmartStyleUtilitiesV1 uses one plus the index in the V1 cast array.
