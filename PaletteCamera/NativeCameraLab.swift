@@ -1425,6 +1425,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let bundle = Bundle.main.bundleIdentifier ?? ""
         let lab = bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
         let nativeFirst = sample.map { !$0.useBuild71 } ?? lab
+        let auditCapture = sample != nil || ProcessInfo.processInfo.arguments.contains("--native-camera-lab")
         if (sample?.live ?? requestedLivePhoto) == true && !live {
             status("当前实况拍摄暂不可用")
             if let sample { NativeLabLog.write(["stage":"a16_failed","sample":sample.directory.lastPathComponent,
@@ -1463,7 +1464,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     guard let data else { throw StyleRenderError.renderFailed }
                     guard !live || movie != nil else { throw StyleBatchError.missingPhoto }
                     let editable = try await Task.detached(priority: .userInitiated) {
-                        NativeLabLog.write(CaptureEvidence.inspect(data))
+                        if auditCapture { NativeLabLog.write(CaptureEvidence.inspect(data)) }
                         if let sample, nativeFirst {
                             try sample.store(data, movie: movie?.url, as: "A")
                             if sample.nativeOnly { return (data, movie?.url, false, false) }
@@ -1496,6 +1497,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             var lastStrength: Double?
                             var maxStrengthStep = 0.0
                             var frameIndex = 0
+                            let motionStarted = ProcessInfo.processInfo.systemUptime
                             let renderedMovie = try await LinearThumbnailEncoder.renderMainVideo(videoURL: movie.url) {
                                 input, output, pts, track in
                                 let source = CIImage(cvPixelBuffer: input)
@@ -1536,15 +1538,18 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             NativeLabLog.write(["stage":"native_live_skin_motion","cast":look.cast,
                                                 "opticallyTracked":trackedFrames,"faceDetectionFrames":detectedFrames,"protectedFrames":protectedFrames,
                                                 "maxStrengthStep":maxStrengthStep,"coverStrength":keySkin?.strength ?? 0,
+                                                "motionSeconds":ProcessInfo.processInfo.systemUptime-motionStarted,
                                                 "coverFrameOffsetSeconds":nearestDistance.isFinite ? nearestDistance : -1])
                             try renderedMovie.write(to: motionSource, options: .atomic)
                         }
+                        let packagingStarted = ProcessInfo.processInfo.systemUptime
                         try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
                             ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks,
                             captureStyle:captureStyle, frameCoefficients:frameCoefficients)
                         if let frameCoefficients {
                             NativeLabLog.write(["stage":"a16_live_reversal_written","sample":sample?.directory.lastPathComponent ?? "",
-                                                "frames":frameCoefficients.count,"componentBytes":2304])
+                                                "frames":frameCoefficients.count,"componentBytes":2304,
+                                                "moviePackagingSeconds":ProcessInfo.processInfo.systemUptime-packagingStarted])
                         }
                         let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
                         let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
@@ -1562,7 +1567,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             sample: sample?.directory.lastPathComponent ?? "") {
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
-                                if !look.isNeutral, movie.coverTime.isNumeric {
+                                if auditCapture, !look.isNeutral, movie.coverTime.isNumeric {
                                     await renderer.auditSavedMotion(source: movie.url, result: target, coverTime: movie.coverTime,
                                                                     selection: look, liveSkin: keySkin)
                                 }
