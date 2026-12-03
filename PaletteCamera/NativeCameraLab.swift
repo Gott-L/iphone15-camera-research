@@ -1425,6 +1425,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let motionSource: URL
                         var keySkin: LiveSkinProtection?
                         var skinMasks: [CGImage?] = []
+                        var frameCoefficients: [Data]? = lab && nativeFirst && !look.isNeutral ? [] : nil
                         if look.isNeutral {
                             motionSource = movie.url
                         } else {
@@ -1460,6 +1461,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                                 let storeMask = look.protectsSkin && frameIndex.isMultiple(of: 2)
                                 let mask = try renderer.renderMotionFrame(input, into: output, selection: look,
                                     displayTransform: transform, liveSkin: liveSkin, exportSkin: storeMask)
+                                if frameCoefficients != nil {
+                                    let learned = PaletteNativeInputProbe.learnMovieFrame(original:input, styled:output)
+                                    if let data = learned["exportCoefficients"] as? Data {
+                                        frameCoefficients?.append(data)
+                                    } else {
+                                        frameCoefficients = nil
+                                        NativeLabLog.write(["stage":"a16_live_reversal_unavailable","frame":frameIndex,
+                                                            "reason":learned["reason"] ?? "No video coefficients"])
+                                    }
+                                }
                                 if storeMask { skinMasks.append(mask) }
                                 frameIndex += 1
                             }
@@ -1470,7 +1481,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             try renderedMovie.write(to: motionSource, options: .atomic)
                         }
                         try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
-                            ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks)
+                            ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks,
+                            captureStyle:captureStyle, frameCoefficients:frameCoefficients)
+                        if let frameCoefficients {
+                            NativeLabLog.write(["stage":"a16_live_reversal_written","sample":sample?.directory.lastPathComponent ?? "",
+                                                "frames":frameCoefficients.count,"componentBytes":2304])
+                        }
                         let raw = try Data(contentsOf: movie.url, options: .mappedIfSafe)
                         let finalMovie = try Data(contentsOf: target, options: .mappedIfSafe)
                         guard try LivePhotoVideo.preservesLivePairTracks(raw, in: finalMovie) else {

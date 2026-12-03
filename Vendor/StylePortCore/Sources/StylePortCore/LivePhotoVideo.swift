@@ -129,6 +129,20 @@ public enum LivePhotoVideo {
         try Movie(video.stylePortBytes).track(tagged: skinTag) != nil
     }
 
+    public static func containsFrameCoefficients(_ expected: [Data], in video: Data) throws -> Bool {
+        let movie = try Movie(video.stylePortBytes)
+        guard let track = movie.track(tagged: styleInfoTag),
+              try movie.sampleDeltas(track) == movie.sampleDeltas(movie.mainVideo()) else { return false }
+        let samples = try movie.samples(track)
+        guard samples.count == expected.count else { return false }
+        for (sample, data) in zip(samples, expected) {
+            guard sample.count > 8, try readUInt(sample, 0, 4) == sample.count, try readUInt(sample, 4, 4) == 1,
+                  let fields = try PropertyListSerialization.propertyList(from: Data(sample.dropFirst(8)), format:nil) as? [String:Any],
+                  fields["1"] as? Data == data, fields["2"] as? Bool == false else { return false }
+        }
+        return true
+    }
+
     public static func containsSkinMatte(_ expected: SkinMatteTrack, in video: Data) throws -> Bool {
         let movie = try Movie(video.stylePortBytes)
         guard let track = movie.track(tagged: skinTag) else { return false }
@@ -215,12 +229,16 @@ public enum LivePhotoVideo {
         _ wanted: Parts,
         to video: Data,
         linearThumbnail: LinearThumbnail?,
-        skinMatte: SkinMatteTrack? = nil
+        skinMatte: SkinMatteTrack? = nil,
+        frameCoefficients: [Data]? = nil
     ) throws -> (Data, Parts) {
         let target = try Movie(video.stylePortBytes)
         let template = try Movie(LivePhotoVideoTemplate.bytes())
         let have = try parts(of: video)
         let adding = wanted.subtracting(have)
+        if frameCoefficients != nil && !adding.contains(.styleInfo) {
+            throw StylePortError.invalidData("Expected a new timed style metadata track.")
+        }
         guard !adding.isEmpty else { return (video, []) }
         guard target.boxes.last?.type == "moov" else {
             throw StylePortError.invalidData("The Live Photo video's moov box is not last.")
@@ -229,6 +247,9 @@ public enum LivePhotoVideo {
         let mainVideo = try target.mainVideo()
         let deltas = try target.sampleDeltas(mainVideo)
         let frames = deltas.count
+        if let frameCoefficients, frameCoefficients.count != frames {
+            throw StylePortError.invalidData("The measured video frames and metadata times must match.")
+        }
         var nextID = try target.nextTrackID()
         var auxTracks: [PendingTrack] = []
         var metadataTracks: [PendingTrack] = []
@@ -286,9 +307,24 @@ public enum LivePhotoVideo {
             guard !native.isEmpty else {
                 throw StylePortError.missingResource("live-photo-video template \(tag) samples")
             }
+            let samples: [Bytes] = try (0..<frames).map { frame in
+                let sample = native[min(native.count - 1, frame * native.count / frames)]
+                guard part == .styleInfo, let frameCoefficients else { return sample }
+                let coefficients = frameCoefficients[frame]
+                guard coefficients.count == 2304, sample.count > 8,
+                      try readUInt(sample, 0, 4) == sample.count, try readUInt(sample, 4, 4) == 1,
+                      var fields = try PropertyListSerialization.propertyList(from: Data(sample.dropFirst(8)), format: nil)
+                        as? [String: Any], (fields["0"] as? NSNumber)?.intValue == 16 else {
+                    throw StylePortError.invalidData("Unexpected Live style metadata layout.")
+                }
+                fields["1"] = coefficients
+                fields["2"] = false
+                let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+                return uint32(data.count + 8) + uint32(1) + data.stylePortBytes
+            }
             metadataTracks.append(PendingTrack(
                 template: track,
-                samples: (0..<frames).map { native[min(native.count - 1, $0 * native.count / frames)] },
+                samples: samples,
                 deltas: deltas,
                 hvcC: nil,
                 syncSamples: nil

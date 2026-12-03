@@ -442,10 +442,15 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
     @try {
         BOOL capture = [inputs[@"capture"] boolValue];
         BOOL video = [inputs[@"experiment"] isEqual:@"photosVideoReverse16"];
+        BOOL frame = video && [inputs[@"cameraFrame"] boolValue];
         NSMutableDictionary *images = [NSMutableDictionary dictionary];
-        NSArray *roles = capture ? @[@"originalImage", @"styledImage"] :
+        NSArray *roles = (capture || frame) ? @[@"originalImage", @"styledImage"] :
             @[@"originalImage", @"styledImage", @"referenceThumbnail", @"encodedDelta"];
         for (NSString *role in roles) {
+            if (frame && [inputs[role] isKindOfClass:CIImage.class]) {
+                images[role] = inputs[role];
+                continue;
+            }
             NSData *data = inputs[role];
             if (![data isKindOfClass:NSData.class] || data.length == 0) return @{@"reason":@"Missing photo component", @"role":role};
             CIImage *image = [CIImage imageWithData:data options:@{kCIImageApplyOrientationProperty:@YES}];
@@ -495,14 +500,19 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
         CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearDisplayP3);
         CGColorSpaceRef rgb = CGColorSpaceCreateWithName(capture ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
         @try {
-            CIContext *context = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()
+            static CIContext *filmContext;
+            static dispatch_once_t filmOnce;
+            if (frame) dispatch_once(&filmOnce, ^{
+                filmContext = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice() options:@{kCIContextCacheIntermediates:@NO}];
+            });
+            CIContext *context = frame ? filmContext : [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()
                 options:capture ? @{kCIContextWorkingColorSpace:(__bridge id)linear, kCIContextCacheIntermediates:@NO} : @{}];
             id space = capture ? [spaces displayP3ColorSpace] : [spaces sRGBColorSpace];
             CGRect small = (CGRect){CGPointZero, thumb};
             CIImage *thumbStyled = PNIScaled(styled, small), *thumbOriginal = PNIScaled(original, small);
-            CIImage *reference = capture ? thumbStyled : PNIScaled(images[@"referenceThumbnail"], small);
+            CIImage *reference = capture || frame ? thumbStyled : PNIScaled(images[@"referenceThumbnail"], small);
             CIImage *delta;
-            if (capture) {
+            if (capture || frame) {
                 float gray[4] = {0.5f, 0.5f, 0.5f, 1.0f};
                 CIImage *pixel = [CIImage imageWithBitmapData:[NSData dataWithBytes:gray length:sizeof(gray)]
                     bytesPerRow:sizeof(gray) size:CGSizeMake(1,1) format:kCIFormatRGBAf colorSpace:linear];
@@ -518,9 +528,11 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
                 if (!learned || !CGSizeEqualToSize(learned.extent.size, grid)) {
                     result[@"reason"] = error.localizedDescription ?: @"Photos coefficient learning failed"; return result;
                 }
-                NSMutableData *data = [NSMutableData dataWithLength:(size_t)grid.width * (size_t)grid.height * 2];
+                size_t componentSize = frame ? sizeof(float) : 2;
+                NSMutableData *data = [NSMutableData dataWithLength:(size_t)grid.width * (size_t)grid.height * componentSize];
                 CIRenderDestination *destination = [[CIRenderDestination alloc] initWithBitmapData:data.mutableBytes
-                    width:(size_t)grid.width height:(size_t)grid.height bytesPerRow:(size_t)grid.width * 2 format:kCIFormatRh];
+                    width:(size_t)grid.width height:(size_t)grid.height bytesPerRow:(size_t)grid.width * componentSize
+                    format:(frame ? kCIFormatRf : kCIFormatRh)];
                 destination.colorSpace = nil;
                 destination.flipped = YES;
                 CIRenderTask *task = [context startTaskToRender:learned toDestination:destination error:&error];
@@ -528,6 +540,13 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
                     result[@"reason"] = error.localizedDescription ?: @"Photos coefficient render failed"; return result;
                 }
                 result[@"exportCoefficients"] = data;
+                if (frame) {
+                    if (data.length != 2304) return @{@"reason":@"Unexpected video coefficient grid"};
+                    const float *values = data.bytes;
+                    for (size_t i = 0; i < data.length/sizeof(float); i++)
+                        if (!isfinite(values[i])) return @{@"reason":@"Invalid video coefficients"};
+                    return result;
+                }
                 coefficients = data;
             }
             CIImage *texture = [CIImage imageWithBitmapData:coefficients bytesPerRow:(size_t)grid.width * 2
@@ -627,6 +646,12 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 + (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size orientation:(NSInteger)orientation {
     return PNIPhotoReverse(@{@"capture":@YES, @"learn":@YES, @"mapSize":[NSValue valueWithCGSize:size],
         @"orientation":@(orientation), @"originalImage":original, @"styledImage":styled});
+}
++ (NSDictionary<NSString *, id> *)learnMovieFrameFrom:(CVPixelBufferRef)source styled:(CVPixelBufferRef)styled {
+    @autoreleasepool {
+        return PNIPhotoReverse(@{@"experiment":@"photosVideoReverse16", @"cameraFrame":@YES, @"learn":@YES,
+            @"originalImage":[CIImage imageWithCVPixelBuffer:source], @"styledImage":[CIImage imageWithCVPixelBuffer:styled]});
+    }
 }
 + (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture {
     NSDictionary *inputs = [NSPropertyListSerialization propertyListWithData:fixture options:0 format:NULL error:NULL];

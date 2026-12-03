@@ -42,7 +42,8 @@ enum SystemPhotos {
         NativeLabLog.write(["stage":"system_photos_write","assetToken":token(identifier),"photoSHA256":hash(data),"photoBytes":data.count,"pairedVideo":pairedVideo != nil,"destination":"PHPhotoLibrary"])
         return identifier
     }
-    static func prepareStyledLiveMovie(source:URL,target:URL, ungradedSource:URL? = nil, skinMasks: [CGImage?] = []) async throws {
+    static func prepareStyledLiveMovie(source:URL,target:URL, ungradedSource:URL? = nil, skinMasks: [CGImage?] = [],
+                                       captureStyle: CapturedPhotoStyle? = nil, frameCoefficients: [Data]? = nil) async throws {
         let original=try Data(contentsOf:source,options:.mappedIfSafe)
         let existing = try LivePhotoVideo.parts(of: original)
         var thumbnail: LivePhotoVideo.LinearThumbnail?
@@ -54,7 +55,12 @@ enum SystemPhotos {
         if !skinMasks.isEmpty, try !LivePhotoVideo.hasSkinMatte(in: original) {
             skin = try PortraitSkinMask.encodeLiveTrack(skinMasks)
         }
-        let patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail,skinMatte:skin).0
+        var patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail,skinMatte:skin,
+                                           frameCoefficients:frameCoefficients).0
+        if let frameCoefficients, let captureStyle {
+            patched = try LivePhotoVideo.settingCaptureStyle(captureStyle, bypassed:false, in:patched)
+            guard try LivePhotoVideo.containsFrameCoefficients(frameCoefficients,in:patched) else { throw StyleBatchError.invalidOutput }
+        }
         if let skin {
             guard try LivePhotoVideo.containsSkinMatte(skin, in: patched) else { throw StyleBatchError.invalidOutput }
             NativeLabLog.write(["stage":"native_live_edit_skin_matte","sampleCount":skinMasks.count,

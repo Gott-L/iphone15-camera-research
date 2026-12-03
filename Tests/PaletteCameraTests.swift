@@ -44,6 +44,19 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(CameraStyleRendering.coreImageDisplayTransform(size: size, track: .identity), .identity)
     }
 
+    func testLiveStyleCoefficientsFollowTheTargetFrames() throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource:"landscape-motion",
+            withExtension:"mov", subdirectory:"Fixtures"))
+        let original = try Data(contentsOf:fixture)
+        let coefficients = (1...4).map { Data(repeating:UInt8($0), count:2304) }
+        let patched = try LivePhotoVideo.add(.styleInfo, to:original, linearThumbnail:nil, frameCoefficients:coefficients).0
+        XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(original,in:patched))
+        XCTAssertTrue(try LivePhotoVideo.containsFrameCoefficients(coefficients,in:patched))
+        XCTAssertFalse(try LivePhotoVideo.containsFrameCoefficients(Array(coefficients.reversed()),in:patched))
+        XCTAssertThrowsError(try LivePhotoVideo.add(.styleInfo,to:original,linearThumbnail:nil,
+                                                      frameCoefficients:Array(coefficients.dropLast())))
+    }
+
     func testLiveSkinTrackKeepsMovingMasksAndOriginalMedia() throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
             withExtension: "mov", subdirectory: "Fixtures"))
