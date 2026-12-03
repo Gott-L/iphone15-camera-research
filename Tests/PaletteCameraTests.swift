@@ -11,6 +11,29 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testStyledHDRKeepsNativeDifferencesBeyondWhite() throws {
+        let space = try XCTUnwrap(CGColorSpace(name:CGColorSpace.extendedLinearSRGB))
+        let size = CGSize(width:2,height:1)
+        let bounds = CGRect(origin:.zero,size:size)
+        func image(_ rgba: [Float]) -> CIImage {
+            let data = rgba.withUnsafeBytes { Data($0) }
+            return CIImage(bitmapData:data, bytesPerRow:32, size:size, format:.RGBAf, colorSpace:space)
+        }
+        let base = image([1,1,1,1, 1,1,1,1])
+        let nativeHDR = image([3.8,3.8,3.8,1, 4.2,4.2,4.2,1])
+        let styled = image([0.8,0.72,0.64,1, 0.8,0.72,0.64,1])
+        let result = try XCTUnwrap(CameraStyleRendering.inheritCaptureGain(styled, cameraBase:base, cameraHDR:nativeHDR))
+        let context = CIContext(options:[.workingColorSpace:space])
+        var values = Array(repeating:Float.zero,count:8)
+        values.withUnsafeMutableBytes { storage in
+            context.render(result,toBitmap:storage.baseAddress!,rowBytes:32,bounds:bounds,format:.RGBAf,colorSpace:space)
+        }
+        XCTAssertEqual(values[0],3.04,accuracy:0.012)
+        XCTAssertEqual(values[4],3.36,accuracy:0.012)
+        XCTAssertEqual(values[6],2.688,accuracy:0.012)
+        XCTAssertEqual(values[7],1,accuracy:0.001)
+    }
+
     func testCaptureStyleChangesOnlyCastAndControls() throws {
         let source: [String: Any] = ["0": 1, "1": 0, "2": 0, "3": 1, "4": 1, "5": 1, "6": 4, "7": 0,
                                      "extra": Data([10, 20])]

@@ -235,6 +235,19 @@ final class CameraStyleRendering {
     private var cachedSelection: CameraStyleSelection?
     private var cachedCube: Data?
 
+    private static let captureGainKernel = CIColorKernel(source: """
+        float peak(vec3 color) { return max(0.0, max(color.r, max(color.g, color.b))); }
+        kernel vec4 inheritCaptureGain(__sample styled, __sample cameraBase, __sample cameraHDR) {
+            float boost = (peak(cameraHDR.rgb) + 0.001) / (peak(cameraBase.rgb) + 0.001);
+            return vec4(styled.rgb * boost, styled.a);
+        }
+        """)
+
+    static func inheritCaptureGain(_ styled: CIImage, cameraBase: CIImage, cameraHDR: CIImage) -> CIImage? {
+        guard styled.extent == cameraBase.extent, styled.extent == cameraHDR.extent else { return nil }
+        return captureGainKernel?.apply(extent:styled.extent, arguments:[styled, cameraBase, cameraHDR])
+    }
+
     func styled(_ image: CIImage, with selection: CameraStyleSelection, preserveHighlights: Bool = false) throws -> CIImage {
         if selection.isNeutral { return image }
         if selection.cast == "Standard" { return try Self.applyAxes(to: image, selection: selection) }
@@ -463,7 +476,11 @@ final class CameraStyleRendering {
             }
             if let source = fusion?.hdr ?? (originalHeadroom > 1.01 && hdrMethod == "sdr" ? expanded : nil) {
                 let targetHeadroom = fusion?.headroom ?? originalHeadroom
-                let gradedHDR = try adjusted(source, preserveHighlights: true)
+                // The SDR cube has a bounded domain. Preserve the camera's expansion
+                // across that boundary while retaining the selected grade and skin mask.
+                let inherited = reuseNativeProcessing && fusion == nil
+                    ? Self.inheritCaptureGain(output, cameraBase:image, cameraHDR:source) : nil
+                let gradedHDR = try inherited ?? adjusted(source, preserveHighlights: true)
                 let hdrSpace = CGColorSpace(name: destinationSpace == wideDisplaySpace
                     ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.extendedLinearSRGB)!
                 guard let hdrRaster = context.createCGImage(gradedHDR, from: output.extent, format: .RGBAh, colorSpace: hdrSpace),
@@ -479,9 +496,10 @@ final class CameraStyleRendering {
                 let savedGain = candidate.flatMap(StyleBatchConversion.hdrGainMap) != nil
                 var diagnostic: [String: Any] = ["stage": "native_hdr_gain_encoding", "cast": selection.cast,
                     "fusion": fusion != nil, "inputHeadroom": source.contentHeadroom,
+                    "inheritedCaptureGain": inherited != nil,
                     "headroomAfterFilters": gradedHDR.contentHeadroom, "headroomAtEncoder": taggedHDR.contentHeadroom,
                     "encodedHeadroom": savedHeadroom, "encodedGainMap": savedGain, "encoded": candidate != nil]
-                if fusion == nil, !matchLiveMotion, !selection.isNeutral {
+                if fusion == nil, !reuseNativeProcessing, !matchLiveMotion, !selection.isNeutral {
                     let scale = min(1, 512 / max(output.extent.width, output.extent.height))
                     let transform = CGAffineTransform(scaleX: scale, y: scale)
                     let smallSDR = taggedSDR.transformed(by: transform)
@@ -503,7 +521,11 @@ final class CameraStyleRendering {
                 NativeLabLog.write(diagnostic)
                 if savedHeadroom > 1.01, savedGain {
                     encoded = candidate
-                    hdrMethod = fusion == nil ? "recomputed-gain-map" : "bracket-gain-map"
+                    if inherited != nil {
+                        hdrMethod = "styled-with-capture-gain"
+                    } else {
+                        hdrMethod = fusion == nil ? "recomputed-gain-map" : "bracket-gain-map"
+                    }
                 } else if fusion != nil {
                     throw NativeHDRFusion.Failure.gainMapEncoding
                 } else if let originalGain {
