@@ -178,12 +178,9 @@ struct LiveFaceReference {
                 for neighbor in [index - 1, index + 1] where frames.indices.contains(neighbor) && references[neighbor] == nil {
                     let frame = frames[neighbor]
                     guard abs(frame.time - anchor.seconds) < 0.27,
-                          let box = anchor.follow(into: frame.image) else { continue }
-                    let candidate = Self(image: frame.image, box: box, direction: anchor.direction,
-                                         seconds: frame.time, isTracked: true)
-                    guard let returned = candidate.follow(into: anchor.image),
-                          Self.overlap(anchor.box, returned) >= 0.65,
-                          detector.analyze(frame.image, facing: anchor.direction, trackedFace: box) != nil else { continue }
+                          let candidate = anchor.confirmedTrack(into: frame.image, at: frame.time),
+                          detector.analyze(frame.image, facing: anchor.direction, trackedFace: candidate.box) != nil
+                    else { continue }
                     references[neighbor] = candidate
                     next.append(neighbor)
                 }
@@ -191,6 +188,13 @@ struct LiveFaceReference {
             frontier = next
         }
         return references.values.sorted { $0.seconds < $1.seconds }
+    }
+
+    func confirmedTrack(into target: CGImage, at time: Double) -> Self? {
+        guard let currentBox = follow(into: target) else { return nil }
+        let tracked = Self(image: target, box: currentBox, direction: direction, seconds: time, isTracked: true)
+        guard let returned = tracked.follow(into: image), Self.overlap(box, returned) >= 0.65 else { return nil }
+        return tracked
     }
 
     static func overlap(_ first: CGRect, _ second: CGRect) -> CGFloat {
@@ -311,11 +315,20 @@ final class CameraStyleRendering {
         if let detected = skinDetector.observe(frame) { return (detected, false) }
         let nearby = references.filter { abs($0.seconds - time) <= ($0.isTracked ? 0.20 : 0.85) }
             .sorted { abs($0.seconds - time) < abs($1.seconds - time) }
-        for reference in nearby.prefix(2) {
+        let closest = nearby.prefix(2)
+        for reference in closest {
             if let face = reference.follow(into: frame),
                let observation = skinDetector.analyze(frame, facing: reference.direction, trackedFace: face) {
                 return (observation, true)
             }
+        }
+        // Nearby propagated boxes can drift in the same direction. Try a directly
+        // observed face when both nearer attempts failed and tracking agrees both ways.
+        if let anchor = nearby.first(where: { !$0.isTracked }),
+           !closest.contains(where: { $0.seconds == anchor.seconds }),
+           let tracked = anchor.confirmedTrack(into: frame, at: time),
+           let observation = skinDetector.analyze(frame, facing: anchor.direction, trackedFace: tracked.box) {
+            return (observation, true)
         }
         return (nil, false)
     }
@@ -676,6 +689,8 @@ final class CameraStyleRendering {
         }
         return ["stage":"native_live_skin_replay", "frames":times.count, "detected":detections,
                 "keyMaskSHA256":keyMaskDigest, "references":references.count, "opticallyTracked":recovered, "protected":strengths.filter { $0 > 0 }.count, "keyIndex":index, "keyTime":times[index],
+                "frameTimes":times, "directReferenceTimes":references.filter { !$0.isTracked }.map(\.seconds),
+                "trackedReferenceTimes":references.filter(\.isTracked).map(\.seconds),
                 "strengths":strengths, "matteSamples":track == nil ? 0 : masks.count]
     }
 
