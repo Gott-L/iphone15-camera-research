@@ -381,7 +381,7 @@ final class CameraStyleRendering {
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
                liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil,
-               reuseNativeProcessing: Bool = false) throws -> Data {
+               reuseNativeProcessing: Bool = false, tryCaptureGainMap: Bool = false) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -472,6 +472,23 @@ final class CameraStyleRendering {
                 if selection.isNeutral, fusion == nil, let originalGain {
                     options[.hdrGainMapImage] = originalGain
                     hdrMethod = "capture-gain-map"
+                }
+                if tryCaptureGainMap, reuseNativeProcessing, fusion == nil, !selection.isNeutral, let originalGain,
+                   let sdrRaster = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: destinationSpace) {
+                    let taggedSDR = CIImage(cgImage: sdrRaster, options: [.contentHeadroom: 1, .properties: metadata])
+                    var compactOptions = options
+                    compactOptions[.hdrGainMapImage] = originalGain
+                    let compact = context.heifRepresentation(of: taggedSDR, format: .RGBA8,
+                                                             colorSpace: destinationSpace, options: compactOptions)
+                    let compactHeadroom = compact.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
+                    if let compact, compactHeadroom >= originalHeadroom * 0.95,
+                       StyleBatchConversion.hdrGainMap(compact) != nil {
+                        encoded = compact
+                        hdrMethod = "styled-with-original-gain-map"
+                    }
+                    NativeLabLog.write(["stage":"a16_capture_gain_map_trial", "candidateBytes":compact?.count ?? 0,
+                                        "sourceHeadroom":originalHeadroom,"candidateHeadroom":compactHeadroom,
+                                        "encodedWithOriginalMap":encoded != nil])
                 }
             }
             if let source = fusion?.hdr ?? (originalHeadroom > 1.01 && hdrMethod == "sdr" ? expanded : nil) {
