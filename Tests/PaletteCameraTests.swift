@@ -32,6 +32,12 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(values[4],3.36,accuracy:0.012)
         XCTAssertEqual(values[6],2.688,accuracy:0.012)
         XCTAssertEqual(values[7],1,accuracy:0.001)
+        let renderer = CameraStyleRendering()
+        let same = try XCTUnwrap(renderer.captureGainReadbackError(result, expected: result))
+        XCTAssertLessThanOrEqual(same, 1)
+        let clipped = image([1,1,1,1, 3.36,3.02,2.69,1])
+        let clippedError = try XCTUnwrap(renderer.captureGainReadbackError(clipped, expected: result))
+        XCTAssertGreaterThan(clippedError, 1)
     }
 
     func testCaptureStyleChangesOnlyCastAndControls() throws {

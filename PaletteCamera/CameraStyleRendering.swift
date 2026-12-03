@@ -248,6 +248,38 @@ final class CameraStyleRendering {
         return captureGainKernel?.apply(extent:styled.extent, arguments:[styled, cameraBase, cameraHDR])
     }
 
+    func captureGainReadbackError(_ candidate: CIImage, expected: CIImage) -> Float? {
+        let extent = expected.extent
+        guard candidate.extent == extent, !extent.isEmpty, !extent.isInfinite,
+              let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else { return nil }
+        let scale = min(1, 256 / max(extent.width, extent.height))
+        let scaled = CGAffineTransform(scaleX: scale, y: scale)
+        let bounds = extent.applying(scaled).integral
+        let width = Int(bounds.width), height = Int(bounds.height)
+        func samples(_ image: CIImage) -> [Float]? {
+            let filter = CIFilter.lanczosScaleTransform()
+            filter.inputImage = image
+            filter.scale = Float(scale)
+            guard let resized = filter.outputImage else { return nil }
+            var result = [Float](repeating: 0, count: width * height * 4)
+            result.withUnsafeMutableBytes { buffer in
+                context.render(resized, toBitmap: buffer.baseAddress!, rowBytes: width * 16,
+                               bounds: bounds, format: .RGBAf, colorSpace: linear)
+            }
+            return result
+        }
+        guard let reference = samples(expected), let actual = samples(candidate) else { return nil }
+        var worst: Float = 0
+        for (index, values) in zip(reference, actual).enumerated() where index % 4 != 3 {
+            let (target, saved) = values
+            guard target.isFinite, saved.isFinite else { return nil }
+            // Account for compressed RGB rounding while detecting localized loss of HDR expansion.
+            let tolerance = 0.05 + 0.04 * max(abs(target), abs(saved))
+            worst = max(worst, abs(target - saved) / tolerance)
+        }
+        return worst
+    }
+
     func styled(_ image: CIImage, with selection: CameraStyleSelection, preserveHighlights: Bool = false) throws -> CIImage {
         if selection.isNeutral { return image }
         if selection.cast == "Standard" { return try Self.applyAxes(to: image, selection: selection) }
@@ -480,14 +512,22 @@ final class CameraStyleRendering {
                     compactOptions[.hdrGainMapImage] = originalGain
                     let compact = context.heifRepresentation(of: taggedSDR, format: .RGBA8,
                                                              colorSpace: destinationSpace, options: compactOptions)
-                    let compactHeadroom = compact.flatMap { CIImage(data: $0, options: [.expandToHDR: true]) }?.contentHeadroom ?? 0
-                    if let compact, compactHeadroom >= originalHeadroom * 0.95,
-                       StyleBatchConversion.hdrGainMap(compact) != nil {
+                    let compactHDR = compact.flatMap { CIImage(data: $0, options: [.applyOrientationProperty: true, .expandToHDR: true]) }
+                    let compactHeadroom = compactHDR?.contentHeadroom ?? 0
+                    var readbackError: Float?
+                    if let compact, let compactHDR, let expanded, compactHeadroom >= originalHeadroom * 0.95,
+                       StyleBatchConversion.hdrGainMap(compact) != nil,
+                       let compactSDR = CIImage(data: compact, options: [.applyOrientationProperty: true]),
+                       let expected = Self.inheritCaptureGain(compactSDR, cameraBase: image, cameraHDR: expanded) {
+                        readbackError = captureGainReadbackError(compactHDR, expected: expected)
+                    }
+                    if let compact, let readbackError, readbackError <= 1 {
                         encoded = compact
                         hdrMethod = "styled-with-original-gain-map"
                     }
                     NativeLabLog.write(["stage":"a16_capture_gain_map_trial", "candidateBytes":compact?.count ?? 0,
                                         "sourceHeadroom":originalHeadroom,"candidateHeadroom":compactHeadroom,
+                                        "readbackError":readbackError.map { $0 as Any } ?? NSNull(),
                                         "encodedWithOriginalMap":encoded != nil])
                 }
             }

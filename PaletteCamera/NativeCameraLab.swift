@@ -512,7 +512,8 @@ struct NativeCameraLab: View {
                 }
                 host.compareA16Capture(id: id, mode: mode,
                     look: CameraStyleSelection(cast: cast == "Dreamy" ? "DreamyHues" : cast, tone: tone, color: color, intensity: intensity),
-                    live: live, saveStyled: command["save"] == "1", tryCaptureGainMap: command["tryCaptureGainMap"] == "1")
+                    live: live, saveStyled: command["save"] == "1",
+                    tryCaptureGainMap: command["tryCaptureGainMap"].map { $0 == "1" })
             }
         case "verifyA16LiveStyle":
             let bundle = Bundle.main.bundleIdentifier ?? ""
@@ -1353,7 +1354,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let mode: String
         let live: Bool
         let saveStyled: Bool
-        let tryCaptureGainMap: Bool
+        let tryCaptureGainMap: Bool?
         var useBuild71: Bool { mode == "build71" }
         var nativeOnly: Bool { mode == "standalone-native" }
         func store(_ data: Data, movie: URL?, as variant: String) throws {
@@ -1378,7 +1379,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func compareA16Capture(id: UUID, mode: String, look: CameraStyleSelection, live: Bool, saveStyled: Bool,
-                           tryCaptureGainMap: Bool) {
+                           tryCaptureGainMap: Bool?) {
         guard pendingPhoto == nil, pendingBracket == nil else { return }
         do {
             let folder = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
@@ -1388,7 +1389,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             let directory = folder.appending(path: id.uuidString, directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let sample = A16Sample(directory: directory, mode: mode, live: live, saveStyled: saveStyled,
-                                   tryCaptureGainMap: tryCaptureGainMap && mode == "native-first")
+                                   tryCaptureGainMap: mode == "native-first" ? tryCaptureGainMap : false)
             NativeLabLog.write(["stage":"a16_requested","sample":id.uuidString, "mode":mode,
                                 "live":live, "cast":look.cast, "tone":look.tone, "color":look.color])
             captureStyledPhoto(look, source: "bottom", sample: sample) { [weak self] message in
@@ -1428,6 +1429,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let bundle = Bundle.main.bundleIdentifier ?? ""
         let lab = bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
         let nativeFirst = sample.map { !$0.useBuild71 } ?? lab
+        let prefersCaptureGainMap = lab && (sample?.tryCaptureGainMap ?? true) && !look.isNeutral
         let auditCapture = sample != nil || ProcessInfo.processInfo.arguments.contains("--native-camera-lab")
         if (sample?.live ?? requestedLivePhoto) == true && !live {
             status("当前实况拍摄暂不可用")
@@ -1475,13 +1477,24 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let renderer = CameraStyleRendering()
                         let captureStyle = nativeFirst ? CapturedPhotoStyle(name: look.cast, tone: look.tone,
                             color: look.color, intensity: look.intensity) : nil
-                        guard let movie, let root else {
+                        func prepareStill(forLive: Bool, keySkin: LiveSkinProtection? = nil,
+                                          useCaptureGainMap: Bool) throws -> StyleBatchOutput {
                             let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
                                 data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
-                                reuseNativeProcessing: nativeFirst, tryCaptureGainMap: lab && sample?.tryCaptureGainMap == true)
-                            let image = try StyleBatchConversion.convert(rendered, date: nil, preservePhotoGraph: true,
-                                captureStyle: captureStyle, unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
+                                matchLiveMotion: forLive, liveSkin: keySkin, reuseNativeProcessing: nativeFirst,
+                                tryCaptureGainMap: useCaptureGainMap)
+                            return try StyleBatchConversion.convert(rendered, date: nil, livePhoto: forLive,
+                                preservePhotoGraph: true, captureStyle: captureStyle,
+                                unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
                                 sample: sample?.directory.lastPathComponent ?? "")
+                        }
+                        guard let movie, let root else {
+                            let image: StyleBatchOutput
+                            do {
+                                image = try prepareStill(forLive: false, useCaptureGainMap: prefersCaptureGainMap)
+                            } catch where prefersCaptureGainMap {
+                                image = try prepareStill(forLive: false, useCaptureGainMap: false)
+                            }
                             return (image.data, nil as URL?, image.hdrPreserved, true)
                         }
                         let target = root.appending(path: "styled.mov")
@@ -1561,14 +1574,11 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         }
                         NativeLabLog.write(["stage":"native_live_tracks_validated","pictureGradesApplied":!look.isNeutral,
                                             "frameCount":try LivePhotoVideo.frameCount(of:finalMovie),"originalTracksPreserved":true])
-                        let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
-                            data, selection: look, nativeCapture: true, mainCamera: mainCamera, matchLiveMotion: true,
-                            liveSkin: keySkin, reuseNativeProcessing: nativeFirst,
-                            tryCaptureGainMap: lab && sample?.tryCaptureGainMap == true)
                         let still = root.appending(path: "styled.heic")
-                        if let image = try? StyleBatchConversion.convert(rendered, date: nil, livePhoto: true, preservePhotoGraph: true,
-                            captureStyle: captureStyle, unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
-                            sample: sample?.directory.lastPathComponent ?? "") {
+                        let gainMapAttempts = prefersCaptureGainMap ? [true, false] : [false]
+                        for useCaptureGainMap in gainMapAttempts {
+                            guard let image = try? prepareStill(forLive: true, keySkin: keySkin,
+                                useCaptureGainMap: useCaptureGainMap) else { continue }
                             try image.data.write(to: still, options: .atomic)
                             if await SystemPhotos.acceptsLivePair(still: still, movie: target) {
                                 if auditCapture, !look.isNeutral, movie.coverTime.isNumeric {
