@@ -150,8 +150,10 @@ final class PaletteCameraTests: XCTestCase {
     func testUnstyledLiveMotionRetainsZeroIntensityCaptureRecipe() async throws {
         let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
             withExtension: "mov", subdirectory: "Fixtures"))
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-        defer { try? FileManager.default.removeItem(at: output) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appending(path: "styled.mov", directoryHint: .notDirectory)
         let style = try XCTUnwrap(CapturedPhotoStyle(name: "Colorful", tone: -0.3, color: 0.33, intensity: 0))
         let defaultStyle = try XCTUnwrap(CapturedPhotoStyle(name: "Standard", tone: 0, color: 0, intensity: 1))
         try await SystemPhotos.prepareStyledLiveMovie(source: source, target: output,
