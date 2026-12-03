@@ -334,6 +334,12 @@ public enum LivePhotoVideo {
         var prefixes: [String] = []
         if wanted.contains(.styleInfo) { prefixes.append(styleKeyPrefix) }
         if wanted.contains(.textureInfo) { prefixes.append(textureKeyPrefix) }
+        let targetMeta = try target.moovChild("meta")
+        var styleMeta: Bytes? = nil
+        if !prefixes.isEmpty, let templateMeta = try template.moovChild("meta") {
+            styleMeta = try mergedMeta(target: target, meta: targetMeta, template: template,
+                                       templateMeta: templateMeta, prefixes: prefixes)
+        }
         let pending = auxTracks + metadataTracks
         for index in pending.indices { pending[index].trackID = nextID; nextID += 1 }
 
@@ -351,13 +357,13 @@ public enum LivePhotoVideo {
                 var chunk = try byteSlice(target.data, child.offset, child.size)
                 if child.type == "mvhd" {
                     try writeBytes(bigEndianBytes(nextID, count: 4), into: &chunk, at: chunk.count - 4)
-                } else if child.type == "meta", let templateMeta = try template.moovChild("meta") {
-                    chunk = try mergedMeta(target: target, meta: child, template: template,
-                                           templateMeta: templateMeta, prefixes: prefixes)
+                } else if child == targetMeta, let styleMeta {
+                    chunk = styleMeta
                 }
                 parts.append(chunk)
                 if child == mainVideo { parts += built.prefix(auxTracks.count) }
             }
+            if targetMeta == nil, let styleMeta { parts.append(styleMeta) }
             parts += built.suffix(metadataTracks.count)
             return makeBox("moov", payload: concatenated(parts))
         }
@@ -725,15 +731,15 @@ private func metaItems(_ movie: Movie, _ meta: ISOBox) throws -> (keys: [Bytes],
     return (keys, items)
 }
 
-/// The target's moov `meta` with the template's keys under `prefixes` that it lacks.
+/// The target's moov `meta` with only the missing template keys under `prefixes`.
 private func mergedMeta(
     target: Movie,
-    meta: ISOBox,
+    meta: ISOBox?,
     template: Movie,
     templateMeta: ISOBox,
     prefixes: [String]
 ) throws -> Bytes {
-    var (keys, items) = try metaItems(target, meta)
+    var (keys, items) = try meta.map { try metaItems(target, $0) } ?? ([], [])
     let (templateKeys, templateItems) = try metaItems(template, templateMeta)
     // A keys entry is size (4) + namespace (4) + name.
     let name = { (entry: Bytes) in Array(entry.dropFirst(8)) }
@@ -747,7 +753,8 @@ private func mergedMeta(
         items.append((keys.count, body))
     }
     var parts: [Bytes] = []
-    for box in try target.children(meta) {
+    let owner = meta == nil ? template : target
+    for box in try owner.children(meta ?? templateMeta) {
         switch box.type {
         case "keys":
             parts.append(makeBox("keys", payload: concatenated(
@@ -758,7 +765,9 @@ private func mergedMeta(
                 items.map { uint32(8 + $0.1.count) + uint32($0.0) + $0.1 }
             )))
         default:
-            parts.append(try byteSlice(target.data, box.offset, box.size))
+            if meta != nil || box.type == "hdlr" {
+                parts.append(try byteSlice(owner.data, box.offset, box.size))
+            }
         }
     }
     return makeBox("meta", payload: concatenated(parts))
