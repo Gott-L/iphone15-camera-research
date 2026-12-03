@@ -137,6 +137,7 @@ final class LiveSkinDetector {
 
 /// A saved Live clip can use a later clear view of a face to recover an earlier occluded view.
 struct LiveFaceReference {
+    static let maximumAdjacentSampleGap = 0.27
     let image: CGImage
     let box: CGRect
     let direction: CGImagePropertyOrientation
@@ -177,7 +178,7 @@ struct LiveFaceReference {
                 guard let anchor = references[index] else { continue }
                 for neighbor in [index - 1, index + 1] where frames.indices.contains(neighbor) && references[neighbor] == nil {
                     let frame = frames[neighbor]
-                    guard abs(frame.time - anchor.seconds) < 0.27,
+                    guard abs(frame.time - anchor.seconds) < Self.maximumAdjacentSampleGap,
                           let candidate = anchor.confirmedTrack(into: frame.image, at: frame.time),
                           detector.analyze(frame.image, facing: anchor.direction, trackedFace: candidate.box) != nil
                     else { continue }
@@ -322,13 +323,19 @@ final class CameraStyleRendering {
                 return (observation, true)
             }
         }
-        // Nearby propagated boxes can drift in the same direction. Try a directly
-        // observed face when both nearer attempts failed and tracking agrees both ways.
-        if let anchor = nearby.first(where: { !$0.isTracked }),
-           !closest.contains(where: { $0.seconds == anchor.seconds }),
-           let tracked = anchor.confirmedTrack(into: frame, at: time),
-           let observation = skinDetector.analyze(frame, facing: anchor.direction, trackedFace: tracked.box) {
-            return (observation, true)
+        // The prepass already confirms adjacent sparse samples over this interval.
+        // Apply that same round-trip check to a nearby sample just outside the fast pass.
+        let propagated = references.filter {
+            $0.isTracked && (0.20..<LiveFaceReference.maximumAdjacentSampleGap).contains(abs($0.seconds - time))
+        }.min { abs($0.seconds - time) < abs($1.seconds - time) }
+        let direct = nearby.first { reference in
+            !reference.isTracked && !closest.contains(where: { $0.seconds == reference.seconds })
+        }
+        for anchor in [propagated, direct].compactMap({ $0 }) {
+            if let tracked = anchor.confirmedTrack(into: frame, at: time),
+               let observation = skinDetector.analyze(frame, facing: anchor.direction, trackedFace: tracked.box) {
+                return (observation, true)
+            }
         }
         return (nil, false)
     }
