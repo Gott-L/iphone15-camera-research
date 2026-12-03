@@ -403,6 +403,58 @@ struct NativeCameraLab: View {
         nativeProcessor.start(preparing: preparing)
     }
 
+    private func exportEditedA16Live(_ sample: UUID, command: [String: String], id: String) async {
+        let context: [String:Any] = ["stage":"a16_photos_edit_export", "sample":sample.uuidString, "commandID":id]
+        do {
+            guard let stamp = command["capturedAt"].flatMap(ISO8601DateFormatter().date(from:)),
+                  let token = command["assetToken"], let capture = command["filename"],
+                  capture.hasPrefix("PaletteStyleCapture-"), URL(fileURLWithPath:capture).lastPathComponent == capture
+            else { throw StyleBatchError.invalidOutput }
+            let query = PHFetchOptions()
+            query.predicate = NSPredicate(format:"creationDate >= %@ AND creationDate <= %@",
+                stamp.addingTimeInterval(-180) as NSDate, stamp.addingTimeInterval(180) as NSDate)
+            let matches = PHAsset.fetchAssets(with:.image, options:query)
+            var asset: PHAsset?
+            matches.enumerateObjects { candidate, _, stop in
+                if SystemPhotos.token(candidate.localIdentifier) == token {
+                    asset = candidate
+                    stop.pointee = true
+                }
+            }
+            guard let asset, asset.mediaSubtypes.contains(.photoLive) else { throw StyleBatchError.missingPhoto }
+            let resources = PHAssetResource.assetResources(for:asset)
+            guard let original = resources.first(where: { $0.type == .photo && $0.originalFilename == capture }),
+                  let video = resources.first(where: { $0.type == .pairedVideo })
+            else { throw StyleBatchError.missingPhoto }
+            let root = URL.documentsDirectory.appending(path:"NativeCameraLab/EditedA16Live")
+                .appending(path:sample.uuidString, directoryHint:.isDirectory)
+            guard !FileManager.default.fileExists(atPath:root.path) else { throw StyleBatchError.invalidOutput }
+            try FileManager.default.createDirectory(at:root, withIntermediateDirectories:true)
+            do {
+                var digests: [String:String] = [:]
+                let files: [(String,PHAssetResource?)] = [
+                    ("original.image", original), ("original.mov", video),
+                    ("edited.image", resources.first { $0.type == .fullSizePhoto }),
+                    ("edited.mov", resources.first { $0.type == .fullSizePairedVideo })
+                ]
+                for (name, resource) in files {
+                    guard let resource else { continue }
+                    let path = root.appending(path:name)
+                    try await SystemPhotos.writeResource(resource,to:path,allowNetwork:false)
+                    let digest = SystemPhotos.hash(try Data(contentsOf:path, options:.mappedIfSafe))
+                    if name.hasPrefix("original."), digest != command[name] { throw StyleBatchError.invalidOutput }
+                    digests[name] = digest
+                }
+                log(context.merging(["files":digests, "hasAdjustment":resources.contains { $0.type == .adjustmentData }]) { first, _ in first })
+            } catch {
+                try? FileManager.default.removeItem(at:root)
+                throw error
+            }
+        } catch {
+            log(context.merging(["reason":error.localizedDescription]) { first, _ in first })
+        }
+    }
+
     private func probeNativeInputs(rendering: Bool = false) {
         guard !metadataAudit.running, !showNative, !showSoftware, !nativeProcessor.running else { return }
         nativeProcessor.startInputs(rendering: rendering)
@@ -468,6 +520,13 @@ struct NativeCameraLab: View {
                bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
                let key = command["assetKey"], let sample = UUID(uuidString: key) {
                 Task { await verifyA16LiveStyle(sample, command: command, id: id) }
+            }
+        case "exportEditedA16Live":
+            let bundle = Bundle.main.bundleIdentifier ?? ""
+            if onCameraExit == nil,
+               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+               let key = command["assetKey"], let sample = UUID(uuidString:key) {
+                Task { await exportEditedA16Live(sample, command:command, id:id) }
             }
         case "verifyA16StyleDelta":
             let bundle = Bundle.main.bundleIdentifier ?? ""

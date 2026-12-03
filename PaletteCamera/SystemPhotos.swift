@@ -121,8 +121,8 @@ enum SystemPhotos {
             return image
         }.value
     }
-    static func writeResource(_ resource:PHAssetResource,to url:URL) async throws {
-        let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
+    static func writeResource(_ resource:PHAssetResource,to url:URL, allowNetwork:Bool = true) async throws {
+        let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=allowNetwork
         try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
             PHAssetResourceManager.default().writeData(for:resource,toFile:url,options:options) { error in
                 if let error {continuation.resume(throwing:error)} else{continuation.resume()}
