@@ -1545,7 +1545,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let packagingStarted = ProcessInfo.processInfo.systemUptime
                         try await SystemPhotos.prepareStyledLiveMovie(source: motionSource, target: target,
                             ungradedSource: look.isNeutral ? nil : movie.url, skinMasks: skinMasks,
-                            captureStyle:captureStyle, frameCoefficients:frameCoefficients)
+                            captureStyle:captureStyle, bypassed:look.isNeutral, frameCoefficients:frameCoefficients)
                         if let frameCoefficients {
                             NativeLabLog.write(["stage":"a16_live_reversal_written","sample":sample?.directory.lastPathComponent ?? "",
                                                 "frames":frameCoefficients.count,"componentBytes":2304,

@@ -147,6 +147,21 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertEqual(try LivePhotoVideo.settingCaptureStyle(standard, bypassed: true, in: updated), styled)
     }
 
+    func testUnstyledLiveMotionRetainsZeroIntensityCaptureRecipe() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "landscape-motion",
+            withExtension: "mov", subdirectory: "Fixtures"))
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let style = try XCTUnwrap(CapturedPhotoStyle(name: "Colorful", tone: -0.3, color: 0.33, intensity: 0))
+        let defaultStyle = try XCTUnwrap(CapturedPhotoStyle(name: "Standard", tone: 0, color: 0, intensity: 1))
+        try await SystemPhotos.prepareStyledLiveMovie(source: source, target: output,
+                                                      captureStyle: style, bypassed: true)
+        let movie = try Data(contentsOf: output)
+        XCTAssertEqual(movie, try LivePhotoVideo.settingCaptureStyle(style, bypassed: true, in: movie))
+        XCTAssertNotEqual(movie, try LivePhotoVideo.settingCaptureStyle(defaultStyle, bypassed: true, in: movie))
+        XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(Data(contentsOf: source), in: movie))
+    }
+
     func testSpatialHEICRoundTripsTwoEyesAndGroup() throws {
         guard #available(iOS 18, *) else { throw XCTSkip("Spatial HEIC encoding needs iOS 18") }
         let size = CGRect(x: 0, y: 0, width: 256, height: 192)

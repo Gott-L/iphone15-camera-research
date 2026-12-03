@@ -43,7 +43,8 @@ enum SystemPhotos {
         return identifier
     }
     static func prepareStyledLiveMovie(source:URL,target:URL, ungradedSource:URL? = nil, skinMasks: [CGImage?] = [],
-                                       captureStyle: CapturedPhotoStyle? = nil, frameCoefficients: [Data]? = nil) async throws {
+                                       captureStyle: CapturedPhotoStyle? = nil, bypassed: Bool = false,
+                                       frameCoefficients: [Data]? = nil) async throws {
         let original=try Data(contentsOf:source,options:.mappedIfSafe)
         let existing = try LivePhotoVideo.parts(of: original)
         var thumbnail: LivePhotoVideo.LinearThumbnail?
@@ -57,8 +58,10 @@ enum SystemPhotos {
         }
         var patched=try LivePhotoVideo.add(.style,to:original,linearThumbnail:thumbnail,skinMatte:skin,
                                            frameCoefficients:frameCoefficients).0
-        if let frameCoefficients, let captureStyle {
-            patched = try LivePhotoVideo.settingCaptureStyle(captureStyle, bypassed:false, in:patched)
+        if let captureStyle, bypassed || frameCoefficients != nil {
+            patched = try LivePhotoVideo.settingCaptureStyle(captureStyle, bypassed:bypassed, in:patched)
+        }
+        if let frameCoefficients {
             guard try LivePhotoVideo.containsFrameCoefficients(frameCoefficients,in:patched) else { throw StyleBatchError.invalidOutput }
         }
         if let skin {
