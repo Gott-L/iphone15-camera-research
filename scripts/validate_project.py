@@ -24,6 +24,7 @@ for key, item in objects.items():
     if item["isa"] == "PBXFileReference" and item.get("sourceTree") == "SOURCE_ROOT":
         assert (ROOT / item["path"]).exists(), "Missing file: " + item["path"]
 info = plistlib.loads((ROOT / "PaletteCamera/Info.plist").read_bytes())
+assert info["CFBundleVersion"] == "$(CURRENT_PROJECT_VERSION)", "Use the Xcode build setting for the app version"
 assert info["NSCameraUsageDescription"]
 assert info["NSPhotoLibraryAddUsageDescription"]
 assert info["NSPhotoLibraryUsageDescription"], "System Photos browsing requires a declared read-purpose string"
