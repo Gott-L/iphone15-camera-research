@@ -405,6 +405,7 @@ struct NativeCameraLab: View {
 
     private func exportEditedA16Live(_ sample: UUID, command: [String: String], id: String) async {
         let context: [String:Any] = ["stage":"a16_photos_edit_export", "sample":sample.uuidString, "commandID":id]
+        let replay = command["replay"]
         do {
             guard let stamp = command["capturedAt"].flatMap(ISO8601DateFormatter().date(from:)),
                   let token = command["assetToken"], let capture = command["filename"],
@@ -438,7 +439,7 @@ struct NativeCameraLab: View {
                     ("edited.image", resources.first { $0.type == .fullSizePhoto }),
                     ("edited.mov", resources.first { $0.type == .fullSizePairedVideo })
                 ]
-                if command["includeAdjustment"] == "1" {
+                if command["includeAdjustment"] == "1" || replay != nil {
                     files.append(("adjustment.data", adjustment))
                 }
                 for (name, resource) in files {
@@ -450,8 +451,30 @@ struct NativeCameraLab: View {
                     digests[name] = digest
                 }
                 var details: [String:Any] = ["files":digests, "hasAdjustment":adjustment != nil]
-                if command["includeAdjustment"] == "1", let adjustment {
+                if files.contains(where: { $0.0 == "adjustment.data" }), let adjustment {
                     details["adjustmentType"] = adjustment.uniformTypeIdentifier
+                }
+                if let replay {
+                    guard ["still-sdr", "still-hdr", "live-sdr", "live-hdr"].contains(replay),
+                          let adjustmentDigest = digests["adjustment.data"], adjustmentDigest == command["adjustment.data"],
+                          let editedDigest = digests["edited.image"], editedDigest == command["edited.image"]
+                    else { throw StyleBatchError.invalidOutput }
+                    var result = await Task.detached(priority: .utility) {
+                        PaletteNativeInputProbe.replayPhotosEdit(directory:root,
+                            live:replay.hasPrefix("live-"), hdr:replay.hasSuffix("-hdr"))
+                    }.value
+                    let renders = [("preview.png", result["previewWritten"] as? Bool == true),
+                                   ("replayed.heic", result["exportResult"] is String)]
+                    for (name, finished) in renders where finished {
+                        let location = root.appending(path:name)
+                        if let size = try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+                           size > 0, size < 64 * 1024 * 1024, let data = try? Data(contentsOf:location, options:.mappedIfSafe) {
+                            digests[name] = SystemPhotos.hash(data)
+                        }
+                    }
+                    result["configuration"] = replay
+                    details["files"] = digests
+                    details["replay"] = result
                 }
                 log(context.merging(details) { first, _ in first })
             } catch {

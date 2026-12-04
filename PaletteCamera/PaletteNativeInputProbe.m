@@ -380,6 +380,121 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
        tuningParameters:(NSDictionary *)tuning noiseModel:(id)noise error:(NSError **)error;
 @end
 
+// PhotoImaging and NeutrinoCore signatures checked against the device's 23C55 firmware.
+@interface NSObject (PalettePhotosReplayABI)
++ (id)deserializeCompositionFromData:(NSData *)data formatIdentifier:(NSString *)identifier
+                      formatVersion:(NSString *)version error:(NSError **)error;
++ (id)newCompositionControllerWithComposition:(id)composition;
++ (id)imageSourceWithURL:(NSURL *)url type:(NSString *)type useEmbeddedPreview:(BOOL)usePreview;
++ (id)videoSourceWithURL:(NSURL *)url;
++ (id)livePhotoSourceWithPhotoSource:(id)photo videoSource:(id)video;
++ (id)imageRenderRequestWithComposition:(id)composition fitInSize:(CGSize)size wideGamut:(BOOL)wideGamut;
++ (CGImageRef)newCGImageFromBufferImage:(id)image CF_RETURNS_RETAINED;
+- (void)setSource:(id)source mediaType:(NSInteger)mediaType;
+- (id)composition;
+- (id)submitSynchronous:(NSError **)error;
+- (id)image;
+- (id)result:(NSError **)error;
+- (void)setEnableHDR:(BOOL)hdr;
+- (void)exportImageToURL:(NSURL *)url composition:(id)composition options:(id)options
+                completion:(void (^)(id response))completion;
+@end
+
+static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
+    static void *framework;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        framework = dlopen("/System/Library/PrivateFrameworks/PhotoImaging.framework/PhotoImaging", RTLD_LAZY | RTLD_LOCAL);
+    });
+    Class serializer = NSClassFromString(@"PICompositionSerializer");
+    Class helper = NSClassFromString(@"PIPhotoEditHelper");
+    Class exporterClass = NSClassFromString(@"PICompositionExporter");
+    Class optionsClass = NSClassFromString(@"PICompositionExporterImageOptions");
+    Class imageFactory = NSClassFromString(@"NUImageFactory");
+    if (!framework || ![serializer respondsToSelector:@selector(deserializeCompositionFromData:formatIdentifier:formatVersion:error:)] ||
+        ![helper respondsToSelector:@selector(newCompositionControllerWithComposition:)] ||
+        ![helper respondsToSelector:@selector(imageSourceWithURL:type:useEmbeddedPreview:)] ||
+        ![exporterClass instancesRespondToSelector:@selector(exportImageToURL:composition:options:completion:)] ||
+        ![optionsClass instancesRespondToSelector:@selector(setEnableHDR:)])
+        return @{@"reason": @"Photos composition or exporter unavailable"};
+
+    NSError *error = nil;
+    NSData *container = [NSData dataWithContentsOfURL:[directory URLByAppendingPathComponent:@"adjustment.data"]
+                                             options:NSDataReadingMappedIfSafe error:&error];
+    if (container.length == 0 || container.length > 64 * 1024)
+        return @{@"reason": error.localizedDescription ?: @"Unexpected adjustment record size"};
+    id record = [NSPropertyListSerialization propertyListWithData:container options:NSPropertyListImmutable format:NULL error:&error];
+    if (![record isKindOfClass:NSDictionary.class] ||
+        ![record[@"adjustmentEditorBundleID"] isEqual:@"com.apple.mobileslideshow"] ||
+        ![record[@"adjustmentFormatIdentifier"] isEqual:@"com.apple.photo"] ||
+        ![record[@"adjustmentFormatVersion"] isKindOfClass:NSString.class] ||
+        ![record[@"adjustmentData"] isKindOfClass:NSData.class])
+        return @{@"reason": error.localizedDescription ?: @"Expected an Apple Photos adjustment"};
+
+    id composition = [serializer deserializeCompositionFromData:record[@"adjustmentData"]
+        formatIdentifier:record[@"adjustmentFormatIdentifier"] formatVersion:record[@"adjustmentFormatVersion"] error:&error];
+    if (!composition) return @{@"reason": error.localizedDescription ?: @"Photos could not read the composition"};
+    id controller = [helper newCompositionControllerWithComposition:composition];
+    id source = [helper imageSourceWithURL:[directory URLByAppendingPathComponent:@"original.image"]
+                                    type:@"public.heic" useEmbeddedPreview:NO];
+    if (live && source) {
+        if (![helper respondsToSelector:@selector(videoSourceWithURL:)] ||
+            ![helper respondsToSelector:@selector(livePhotoSourceWithPhotoSource:videoSource:)])
+            return @{@"reason": @"Photos Live source methods unavailable"};
+        id video = [helper videoSourceWithURL:[directory URLByAppendingPathComponent:@"original.mov"]];
+        source = video ? [helper livePhotoSourceWithPhotoSource:source videoSource:video] : nil;
+    }
+    if (!source || ![controller respondsToSelector:@selector(setSource:mediaType:)] ||
+        ![controller respondsToSelector:@selector(composition)])
+        return @{@"reason": @"Photos could not create the source or controller"};
+    // NUSchema on 23C55 maps Image to 1 and LivePhoto to 3.
+    [controller setSource:source mediaType:live ? 3 : 1];
+    composition = [controller composition];
+    if (!composition) return @{@"reason": @"Photos could not bind the source"};
+
+    NSMutableDictionary *result = [@{@"source":live ? @"live" : @"still", @"hdr":@(hdr)} mutableCopy];
+    if ([helper respondsToSelector:@selector(imageRenderRequestWithComposition:fitInSize:wideGamut:)] &&
+        [imageFactory respondsToSelector:@selector(newCGImageFromBufferImage:)]) {
+        id request = [helper imageRenderRequestWithComposition:composition fitInSize:CGSizeMake(1280, 1280) wideGamut:YES];
+        NSError *previewError = nil;
+        id output = [request respondsToSelector:@selector(submitSynchronous:)] ? [request submitSynchronous:&previewError] : nil;
+        id image = [output respondsToSelector:@selector(image)] ? [output image] : nil;
+        CGImageRef rendered = image ? [imageFactory newCGImageFromBufferImage:image] : NULL;
+        if (rendered) {
+            NSURL *url = [directory URLByAppendingPathComponent:@"preview.png"];
+            CGImageDestinationRef destination = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
+            if (destination) {
+                CGImageDestinationAddImage(destination, rendered, NULL);
+                result[@"previewWritten"] = @(CGImageDestinationFinalize(destination));
+                CFRelease(destination);
+            }
+            CGImageRelease(rendered);
+        }
+        if (![result[@"previewWritten"] boolValue])
+            result[@"previewReason"] = previewError.localizedDescription ?: @"No preview image was exported";
+    }
+
+    id options = [[optionsClass alloc] init];
+    [options setEnableHDR:hdr];
+    id exporter = [[exporterClass alloc] init];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block id response;
+    [exporter exportImageToURL:[directory URLByAppendingPathComponent:@"replayed.heic"]
+        composition:composition options:options completion:^(id value) {
+            response = value;
+            dispatch_semaphore_signal(done);
+        }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
+        result[@"exportReason"] = @"Photos exporter did not complete";
+    } else {
+        NSError *exportError = nil;
+        id output = [response respondsToSelector:@selector(result:)] ? [response result:&exportError] : nil;
+        if (output) result[@"exportResult"] = NSStringFromClass([output class]);
+        else result[@"exportReason"] = exportError.localizedDescription ?: @"No Photos export result";
+    }
+    return result;
+}
+
 static NSMutableData *PNIComponents(CIContext *context, CIImage *image, CGSize size, CGColorSpaceRef space) {
     size_t w = size.width, h = size.height;
     CGRect rect = (CGRect){CGPointZero, size};
@@ -643,6 +758,14 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 }
 
 @implementation PaletteNativeInputProbe
++ (NSDictionary<NSString *, id> *)replayPhotosEditInDirectory:(NSURL *)directory live:(BOOL)live hdr:(BOOL)hdr {
+    @try {
+        return PNIPhotosReplay(directory, live, hdr);
+    } @catch (NSException *exception) {
+        return @{@"reason": exception.reason ?: @"Photos replay raised an exception"};
+    }
+}
+
 + (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size orientation:(NSInteger)orientation {
     return PNIPhotoReverse(@{@"capture":@YES, @"learn":@YES, @"mapSize":[NSValue valueWithCGSize:size],
         @"orientation":@(orientation), @"originalImage":original, @"styledImage":styled});
