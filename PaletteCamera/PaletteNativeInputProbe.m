@@ -408,6 +408,52 @@ typedef CIImage *(*PNIReverseApplyIMP)(id, SEL, CIImage *, CIImage *, CIImage *,
                                       id, NSDictionary *, NSDictionary *, id, NSError **);
 static PNIReverseApplyIMP PNIOriginalReverseApply;
 static NSMutableDictionary *PNIActiveReverseTrace;
+static NSDictionary<NSString *, NSDictionary *> *PNIFilterTraceHooks;
+
+static NSDictionary<NSString *, NSString *> *PNITraceFilters(void) {
+    return @{@"PISemanticStyleFilter":@"semantic",
+             @"NUHDRApplyToneMapFilter":@"tone-map",
+             @"NUHDRApplyGainMapFilter":@"gain-map",
+             @"NUToneTransferFilter":@"tone-transfer"};
+}
+
+static CIImage *PNIFilterOutputTrace(CIFilter *filter, SEL selector) {
+    NSDictionary *hook = nil;
+    @synchronized (PaletteNativeInputProbe.class) {
+        for (Class type = object_getClass(filter); type && !hook; type = class_getSuperclass(type)) {
+            hook = PNIFilterTraceHooks[NSStringFromClass(type)];
+        }
+    }
+    if (!hook) return nil;
+    IMP original = (IMP)[hook[@"implementation"] pointerValue];
+    CIImage *output = ((CIImage *(*)(id, SEL))original)(filter, selector);
+    NSString *tag = hook[@"tag"];
+    CIImage *input = [filter.inputKeys containsObject:kCIInputImageKey] ? [filter valueForKey:kCIInputImageKey] : nil;
+    if (!input || !output) return output;
+    @synchronized (PaletteNativeInputProbe.class) {
+        NSMutableDictionary *trace = PNIActiveReverseTrace;
+        NSMutableDictionary *filters = trace[@"filters"];
+        NSMutableDictionary *stage = filters[tag] ?: [NSMutableDictionary dictionary];
+        NSUInteger calls = [stage[@"calls"] unsignedIntegerValue];
+        stage[@"calls"] = @(calls + 1);
+        filters[tag] = stage;
+        NSString *outName = [NSString stringWithFormat:@"%@-output.png", tag];
+        if (trace && !trace[outName] && input.extent.size.width >= 512 && input.extent.size.height >= 512) {
+            trace[[NSString stringWithFormat:@"%@-input.png", tag]] = input;
+            trace[outName] = output;
+            stage[@"inputSize"] = @[@(input.extent.size.width), @(input.extent.size.height)];
+            if ([tag isEqual:@"semantic"]) {
+                for (NSString *key in @[@"inputCast", @"inputIntensity", @"inputToneBias", @"inputColorBias",
+                                        @"brightnessValue", @"baseGain"]) {
+                    if (![filter respondsToSelector:NSSelectorFromString(key)]) continue;
+                    id value = [filter valueForKey:key];
+                    if ([value isKindOfClass:NSNumber.class] || [value isKindOfClass:NSString.class]) stage[key] = value;
+                }
+            }
+        }
+    }
+    return output;
+}
 
 static CIImage *PNIReverseApplyTrace(id object, SEL selector, CIImage *coefficients, CIImage *input,
                                     CIImage *thumbnail, CIImage *target, CIImage *delta, id space,
@@ -419,6 +465,10 @@ static CIImage *PNIReverseApplyTrace(id object, SEL selector, CIImage *coefficie
             NSMutableDictionary *trace = PNIActiveReverseTrace;
             NSUInteger calls = [trace[@"calls"] unsignedIntegerValue];
             trace[@"calls"] = @(calls + 1);
+            if (trace && input && calls > 0) {
+                trace[@"reverse-last-input.png"] = input;
+                trace[@"reverse-last-output.png"] = output;
+            }
             if (trace && !trace[@"reverse-output.png"] && input) {
                 trace[@"reverse-input.png"] = input;
                 trace[@"reverse-thumbnail.png"] = thumbnail;
@@ -445,6 +495,25 @@ static id PNITracePreview(id request, NSError **error, NSMutableDictionary *trac
                 PNIOriginalReverseApply = (PNIReverseApplyIMP)method_getImplementation(method);
                 PNIActiveReverseTrace = trace;
                 method_setImplementation(method, (IMP)PNIReverseApplyTrace);
+                NSDictionary *candidates = PNITraceFilters();
+                NSMutableDictionary *hooks = [NSMutableDictionary dictionary];
+                for (NSString *name in candidates) {
+                    Class filter = NSClassFromString(name);
+                    Method output = class_getInstanceMethod(filter, @selector(outputImage));
+                    char type[8] = {0};
+                    if (output) method_getReturnType(output, type, sizeof(type));
+                    if (!output || type[0] != '@' || method_getNumberOfArguments(output) != 2) continue;
+                    IMP implementation = method_getImplementation(output);
+                    hooks[name] = @{@"method":[NSValue valueWithPointer:output],
+                                    @"implementation":[NSValue valueWithPointer:(const void *)implementation],
+                                    @"tag":candidates[name]};
+                }
+                PNIFilterTraceHooks = [hooks copy];
+                trace[@"filters"] = [NSMutableDictionary dictionary];
+                trace[@"filterHooks"] = hooks.allKeys;
+                for (NSDictionary *hook in hooks.allValues) {
+                    method_setImplementation([hook[@"method"] pointerValue], (IMP)PNIFilterOutputTrace);
+                }
                 traceActive = YES;
             }
         }
@@ -456,6 +525,9 @@ static id PNITracePreview(id request, NSError **error, NSMutableDictionary *trac
         if (traceActive) {
             @synchronized (PaletteNativeInputProbe.class) {
                 method_setImplementation(method, (IMP)PNIOriginalReverseApply);
+                for (NSDictionary *hook in PNIFilterTraceHooks.allValues) {
+                    method_setImplementation([hook[@"method"] pointerValue], (IMP)[hook[@"implementation"] pointerValue]);
+                }
                 PNIActiveReverseTrace = nil;
             }
         }
@@ -463,11 +535,17 @@ static id PNITracePreview(id request, NSError **error, NSMutableDictionary *trac
 }
 
 static void PNIWriteReverseTrace(NSMutableDictionary *trace, NSURL *directory) {
-    if (![trace[@"calls"] unsignedIntegerValue]) return;
+    if (![trace[@"calls"] unsignedIntegerValue] && ![trace[@"filters"] count]) return;
     CIContext *context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
     CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     NSMutableArray *written = [NSMutableArray array];
-    for (NSString *name in @[@"reverse-input.png", @"reverse-thumbnail.png", @"reverse-delta.png", @"reverse-output.png"]) {
+    NSMutableArray *names = [@[@"reverse-input.png", @"reverse-thumbnail.png", @"reverse-delta.png", @"reverse-output.png",
+                              @"reverse-last-input.png", @"reverse-last-output.png"] mutableCopy];
+    for (NSString *tag in PNITraceFilters().allValues) {
+        [names addObject:[NSString stringWithFormat:@"%@-input.png", tag]];
+        [names addObject:[NSString stringWithFormat:@"%@-output.png", tag]];
+    }
+    for (NSString *name in names) {
         CIImage *image = trace[name];
         [trace removeObjectForKey:name];
         if (!sRGB || !image) continue;

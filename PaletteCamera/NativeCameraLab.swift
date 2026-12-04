@@ -469,7 +469,9 @@ struct NativeCameraLab: View {
                                    ("replayed.heic", result["exportResult"] is String)]
                     let trace = result["reverseTrace"] as? [String:Any]
                     let written = trace?["images"] as? [String] ?? []
-                    let traceNames = ["reverse-input.png", "reverse-thumbnail.png", "reverse-delta.png", "reverse-output.png"]
+                    let stages = ["reverse", "reverse-last", "semantic", "tone-map", "gain-map", "tone-transfer"]
+                    let traceNames = stages.flatMap { ["\($0)-input.png", "\($0)-output.png"] } +
+                        ["reverse-thumbnail.png", "reverse-delta.png"]
                     let renderedNames = renders.compactMap { name, finished in finished ? name : nil }
                     for name in renderedNames + traceNames.filter({ written.contains($0) }) {
                         let location = root.appending(path:name)
