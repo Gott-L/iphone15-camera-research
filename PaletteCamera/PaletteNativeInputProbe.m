@@ -404,6 +404,86 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
                 completion:(void (^)(id response))completion;
 @end
 
+typedef CIImage *(*PNIReverseApplyIMP)(id, SEL, CIImage *, CIImage *, CIImage *, CIImage *, CIImage *,
+                                      id, NSDictionary *, NSDictionary *, id, NSError **);
+static PNIReverseApplyIMP PNIOriginalReverseApply;
+static NSMutableDictionary *PNIActiveReverseTrace;
+
+static CIImage *PNIReverseApplyTrace(id object, SEL selector, CIImage *coefficients, CIImage *input,
+                                    CIImage *thumbnail, CIImage *target, CIImage *delta, id space,
+                                    NSDictionary *config, NSDictionary *tuning, id noise, NSError **error) {
+    CIImage *output = PNIOriginalReverseApply(object, selector, coefficients, input, thumbnail,
+                                              target, delta, space, config, tuning, noise, error);
+    if (!target && output) {
+        @synchronized (PaletteNativeInputProbe.class) {
+            NSMutableDictionary *trace = PNIActiveReverseTrace;
+            NSUInteger calls = [trace[@"calls"] unsignedIntegerValue];
+            trace[@"calls"] = @(calls + 1);
+            if (trace && !trace[@"reverse-output.png"] && input) {
+                trace[@"reverse-input.png"] = input;
+                trace[@"reverse-thumbnail.png"] = thumbnail;
+                trace[@"reverse-delta.png"] = delta;
+                trace[@"reverse-output.png"] = output;
+                trace[@"colorSpace"] = [space description] ?: @"";
+                trace[@"inputSize"] = @[@(input.extent.size.width), @(input.extent.size.height)];
+            }
+        }
+    }
+    return output;
+}
+
+static id PNITracePreview(id request, NSError **error, NSMutableDictionary *trace) {
+    Class processor = NSClassFromString(@"_NUStyleTransferApplyProcessor");
+    SEL selector = @selector(applyStyle:toImage:thumbnail:target:deltaMap:colorSpace:configuration:tuningParameters:noiseModel:error:);
+    Method method = class_getClassMethod(processor, selector);
+    char resultType[8] = {0};
+    if (method) method_getReturnType(method, resultType, sizeof(resultType));
+    BOOL traceActive = NO;
+    if (method && resultType[0] == '@' && method_getNumberOfArguments(method) == 12) {
+        @synchronized (PaletteNativeInputProbe.class) {
+            if (!PNIActiveReverseTrace) {
+                PNIOriginalReverseApply = (PNIReverseApplyIMP)method_getImplementation(method);
+                PNIActiveReverseTrace = trace;
+                method_setImplementation(method, (IMP)PNIReverseApplyTrace);
+                traceActive = YES;
+            }
+        }
+    }
+    trace[@"attached"] = @(traceActive);
+    @try {
+        return [request submitGenericSynchronous:error];
+    } @finally {
+        if (traceActive) {
+            @synchronized (PaletteNativeInputProbe.class) {
+                method_setImplementation(method, (IMP)PNIOriginalReverseApply);
+                PNIActiveReverseTrace = nil;
+            }
+        }
+    }
+}
+
+static void PNIWriteReverseTrace(NSMutableDictionary *trace, NSURL *directory) {
+    if (![trace[@"calls"] unsignedIntegerValue]) return;
+    CIContext *context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+    CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    NSMutableArray *written = [NSMutableArray array];
+    for (NSString *name in @[@"reverse-input.png", @"reverse-thumbnail.png", @"reverse-delta.png", @"reverse-output.png"]) {
+        CIImage *image = trace[name];
+        [trace removeObjectForKey:name];
+        if (!sRGB || !image) continue;
+        CGRect extent = image.extent;
+        if (CGRectIsInfinite(extent) || CGRectIsEmpty(extent)) continue;
+        CGFloat scale = MIN(1, 1280 / MAX(extent.size.width, extent.size.height));
+        CGRect frame = CGRectMake(0, 0, round(extent.size.width * scale), round(extent.size.height * scale));
+        CIImage *scaled = [PNIScaled(image, frame) imageByCroppingToRect:frame];
+        NSData *data = [context PNGRepresentationOfImage:scaled format:kCIFormatRGBA8 colorSpace:sRGB options:@{}];
+        if ([data writeToURL:[directory URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:NULL])
+            [written addObject:name];
+    }
+    trace[@"images"] = written;
+    if (sRGB) CGColorSpaceRelease(sRGB);
+}
+
 static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
     static void *framework;
     static dispatch_once_t once;
@@ -481,8 +561,11 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
         [helper respondsToSelector:@selector(newCGImageFromImageBuffer:)]) {
         id request = [helper imageRenderRequestWithComposition:composition fitInSize:CGSizeMake(1280, 1280) wideGamut:YES];
         NSError *previewError = nil;
+        NSMutableDictionary *trace = [NSMutableDictionary dictionary];
         id output = [request respondsToSelector:@selector(submitGenericSynchronous:)]
-            ? [request submitGenericSynchronous:&previewError] : nil;
+            ? PNITracePreview(request, &previewError, trace) : nil;
+        PNIWriteReverseTrace(trace, directory);
+        result[@"reverseTrace"] = trace;
         id buffer = [output respondsToSelector:@selector(buffer)] ? [output buffer] : nil;
         CGImageRef rendered = buffer ? [helper newCGImageFromImageBuffer:buffer] : NULL;
         if (request) result[@"previewRequestClass"] = NSStringFromClass([request class]);

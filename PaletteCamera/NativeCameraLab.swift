@@ -467,7 +467,11 @@ struct NativeCameraLab: View {
                     }.value
                     let renders = [("preview.png", result["previewWritten"] as? Bool == true),
                                    ("replayed.heic", result["exportResult"] is String)]
-                    for (name, finished) in renders where finished {
+                    let trace = result["reverseTrace"] as? [String:Any]
+                    let written = trace?["images"] as? [String] ?? []
+                    let traceNames = ["reverse-input.png", "reverse-thumbnail.png", "reverse-delta.png", "reverse-output.png"]
+                    let renderedNames = renders.compactMap { name, finished in finished ? name : nil }
+                    for name in renderedNames + traceNames.filter({ written.contains($0) }) {
                         let location = root.appending(path:name)
                         if let size = try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize,
                            size > 0, size < 64 * 1024 * 1024, let data = try? Data(contentsOf:location, options:.mappedIfSafe) {
@@ -558,6 +562,7 @@ struct NativeCameraLab: View {
         case "exportEditedA16Live":
             let bundle = Bundle.main.bundleIdentifier ?? ""
             if onCameraExit == nil,
+               command["replay"] == nil || (!showNative && !showSoftware),
                bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
                let key = command["assetKey"], let sample = UUID(uuidString:key) {
                 Task { await exportEditedA16Live(sample, command:command, id:id) }
