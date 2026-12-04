@@ -432,11 +432,15 @@ struct NativeCameraLab: View {
             try FileManager.default.createDirectory(at:root, withIntermediateDirectories:true)
             do {
                 var digests: [String:String] = [:]
-                let files: [(String,PHAssetResource?)] = [
+                let adjustment = resources.first { $0.type == .adjustmentData }
+                var files: [(String,PHAssetResource?)] = [
                     ("original.image", original), ("original.mov", video),
                     ("edited.image", resources.first { $0.type == .fullSizePhoto }),
                     ("edited.mov", resources.first { $0.type == .fullSizePairedVideo })
                 ]
+                if command["includeAdjustment"] == "1" {
+                    files.append(("adjustment.data", adjustment))
+                }
                 for (name, resource) in files {
                     guard let resource else { continue }
                     let path = root.appending(path:name)
@@ -445,7 +449,11 @@ struct NativeCameraLab: View {
                     if name.hasPrefix("original."), digest != command[name] { throw StyleBatchError.invalidOutput }
                     digests[name] = digest
                 }
-                log(context.merging(["files":digests, "hasAdjustment":resources.contains { $0.type == .adjustmentData }]) { first, _ in first })
+                var details: [String:Any] = ["files":digests, "hasAdjustment":adjustment != nil]
+                if command["includeAdjustment"] == "1", let adjustment {
+                    details["adjustmentType"] = adjustment.uniformTypeIdentifier
+                }
+                log(context.merging(details) { first, _ in first })
             } catch {
                 try? FileManager.default.removeItem(at:root)
                 throw error
