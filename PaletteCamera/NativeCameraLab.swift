@@ -459,6 +459,8 @@ struct NativeCameraLab: View {
                           let adjustmentDigest = digests["adjustment.data"], adjustmentDigest == command["adjustment.data"],
                           let editedDigest = digests["edited.image"], editedDigest == command["edited.image"]
                     else { throw StyleBatchError.invalidOutput }
+                    log(["stage":"a16_photos_edit_replay_started", "sample":sample.uuidString,
+                         "commandID":id, "configuration":replay])
                     var result = await Task.detached(priority: .utility) {
                         PaletteNativeInputProbe.replayPhotosEdit(directory:root,
                             live:replay.hasPrefix("live-"), hdr:replay.hasSuffix("-hdr"))

@@ -382,6 +382,10 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
 
 // PhotoImaging and NeutrinoCore signatures checked against the device's 23C55 firmware.
 @interface NSObject (PalettePhotosReplayABI)
++ (id)sharedFactory;
++ (BOOL)validateNamespace:(NSString *)name;
+- (NSString *)defaultNamespace;
+- (void)setDefaultNamespace:(NSString *)name;
 + (id)deserializeCompositionFromData:(NSData *)data formatIdentifier:(NSString *)identifier
                       formatVersion:(NSString *)version error:(NSError **)error;
 + (id)newCompositionControllerWithComposition:(id)composition;
@@ -411,6 +415,8 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
     Class exporterClass = NSClassFromString(@"PICompositionExporter");
     Class optionsClass = NSClassFromString(@"PICompositionExporterImageOptions");
     Class imageFactory = NSClassFromString(@"NUImageFactory");
+    Class factoryClass = NSClassFromString(@"NUFactory");
+    Class identifierClass = NSClassFromString(@"NUIdentifier");
     if (!framework || ![serializer respondsToSelector:@selector(deserializeCompositionFromData:formatIdentifier:formatVersion:error:)] ||
         ![helper respondsToSelector:@selector(newCompositionControllerWithComposition:)] ||
         ![helper respondsToSelector:@selector(imageSourceWithURL:type:useEmbeddedPreview:)] ||
@@ -430,6 +436,24 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
         ![record[@"adjustmentFormatVersion"] isKindOfClass:NSString.class] ||
         ![record[@"adjustmentData"] isKindOfClass:NSData.class])
         return @{@"reason": error.localizedDescription ?: @"Expected an Apple Photos adjustment"};
+
+    if (![factoryClass respondsToSelector:@selector(sharedFactory)] ||
+        ![identifierClass respondsToSelector:@selector(validateNamespace:)])
+        return @{@"reason": @"Photos factory validation unavailable"};
+    id factory = [factoryClass sharedFactory];
+    if (![factory respondsToSelector:@selector(defaultNamespace)] ||
+        ![factory respondsToSelector:@selector(setDefaultNamespace:)])
+        return @{@"reason": @"Photos factory namespace unavailable"};
+    NSString *currentNamespace = [factory defaultNamespace];
+    BOOL adjustedNamespace = !currentNamespace.length || ![identifierClass validateNamespace:currentNamespace];
+    if (adjustedNamespace) {
+        // Sideloadly may append a component beginning with a digit. Keep the app's
+        // own namespace for schema registration, and keep the OS assertion enabled.
+        NSString *labNamespace = @"local.palettecamera.a16lab";
+        if (![identifierClass validateNamespace:labNamespace])
+            return @{@"reason": @"The Photos runtime rejected the lab namespace"};
+        [factory setDefaultNamespace:labNamespace];
+    }
 
     id composition = [serializer deserializeCompositionFromData:record[@"adjustmentData"]
         formatIdentifier:record[@"adjustmentFormatIdentifier"] formatVersion:record[@"adjustmentFormatVersion"] error:&error];
@@ -452,7 +476,8 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
     composition = [controller composition];
     if (!composition) return @{@"reason": @"Photos could not bind the source"};
 
-    NSMutableDictionary *result = [@{@"source":live ? @"live" : @"still", @"hdr":@(hdr)} mutableCopy];
+    NSMutableDictionary *result = [@{@"source":live ? @"live" : @"still", @"hdr":@(hdr),
+                                     @"factoryNamespaceAdjusted":@(adjustedNamespace)} mutableCopy];
     if ([helper respondsToSelector:@selector(imageRenderRequestWithComposition:fitInSize:wideGamut:)] &&
         [imageFactory respondsToSelector:@selector(newCGImageFromBufferImage:)]) {
         id request = [helper imageRenderRequestWithComposition:composition fitInSize:CGSizeMake(1280, 1280) wideGamut:YES];
