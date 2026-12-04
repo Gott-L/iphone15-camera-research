@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import CoreImage
+import ImageIO
 import Photos
 import StylePortCore
 import SwiftUI
@@ -455,15 +456,36 @@ struct NativeCameraLab: View {
                     details["adjustmentType"] = adjustment.uniformTypeIdentifier
                 }
                 if let replay {
+                    let semanticIdentity = command["semanticIdentity"] == "1"
                     guard ["still-sdr", "still-hdr", "live-sdr", "live-hdr"].contains(replay),
+                          !semanticIdentity || (replay.hasPrefix("still-") && command["candidate.heic"] == nil),
                           let adjustmentDigest = digests["adjustment.data"], adjustmentDigest == command["adjustment.data"],
                           let editedDigest = digests["edited.image"], editedDigest == command["edited.image"]
                     else { throw StyleBatchError.invalidOutput }
+                    let originalCover = root.appending(path:"original.image")
+                    let cover: URL
+                    if let expected = command["candidate.heic"] {
+                        guard replay.hasPrefix("still-") else { throw StyleBatchError.invalidOutput }
+                        let incoming = URL.documentsDirectory.appending(path:"NativeCameraLab/Replay-\(sample.uuidString).heic")
+                        defer { try? FileManager.default.removeItem(at:incoming) }
+                        guard let size = try? incoming.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+                              size > 0, size < 64 * 1024 * 1024,
+                              let data = try? Data(contentsOf:incoming, options:.mappedIfSafe),
+                              SystemPhotos.hash(data) == expected,
+                              let source = CGImageSourceCreateWithData(data as CFData, nil),
+                              CGImageSourceGetType(source) as String? == "public.heic"
+                        else { throw StyleBatchError.invalidOutput }
+                        cover = root.appending(path:"candidate.heic")
+                        try data.write(to:cover, options:.atomic)
+                        digests["candidate.heic"] = expected
+                    } else {
+                        cover = originalCover
+                    }
                     log(["stage":"a16_photos_edit_replay_started", "sample":sample.uuidString,
                          "commandID":id, "configuration":replay])
                     var result = await Task.detached(priority: .utility) {
-                        PaletteNativeInputProbe.replayPhotosEdit(directory:root,
-                            live:replay.hasPrefix("live-"), hdr:replay.hasSuffix("-hdr"))
+                        PaletteNativeInputProbe.replayPhotosEdit(directory:root, cover:cover,
+                            live:replay.hasPrefix("live-"), hdr:replay.hasSuffix("-hdr"), semanticIdentity:semanticIdentity)
                     }.value
                     let renders = [("preview.png", result["previewWritten"] as? Bool == true),
                                    ("replayed.heic", result["exportResult"] is String)]
@@ -471,7 +493,7 @@ struct NativeCameraLab: View {
                     let written = trace?["images"] as? [String] ?? []
                     let stages = ["reverse", "reverse-last", "semantic", "tone-map", "gain-map", "tone-transfer"]
                     let traceNames = stages.flatMap { ["\($0)-input.png", "\($0)-output.png"] } +
-                        ["reverse-thumbnail.png", "reverse-delta.png"]
+                        ["reverse-thumbnail.png", "reverse-delta.png", "reverse-last-thumbnail.png", "reverse-last-delta.png"]
                     let renderedNames = renders.compactMap { name, finished in finished ? name : nil }
                     for name in renderedNames + traceNames.filter({ written.contains($0) }) {
                         let location = root.appending(path:name)

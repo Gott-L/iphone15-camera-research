@@ -21,8 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(run(log:));
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(render(log:));
 + (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture NS_SWIFT_NAME(verifyStyleDelta(fixture:));
-+ (NSDictionary<NSString *, id> *)replayPhotosEditInDirectory:(NSURL *)directory live:(BOOL)live hdr:(BOOL)hdr
-    NS_SWIFT_NAME(replayPhotosEdit(directory:live:hdr:));
++ (NSDictionary<NSString *, id> *)replayPhotosEditInDirectory:(NSURL *)directory cover:(NSURL *)cover
+                                                         live:(BOOL)live hdr:(BOOL)hdr semanticIdentity:(BOOL)identity
+    NS_SWIFT_NAME(replayPhotosEdit(directory:cover:live:hdr:semanticIdentity:));
 + (NSDictionary<NSString *, id> *)learnMovieFrameFrom:(CVPixelBufferRef)source styled:(CVPixelBufferRef)styled
     NS_SWIFT_NAME(learnMovieFrame(original:styled:));
 @end

@@ -426,9 +426,16 @@ static CIImage *PNIFilterOutputTrace(CIFilter *filter, SEL selector) {
     }
     if (!hook) return nil;
     IMP original = (IMP)[hook[@"implementation"] pointerValue];
-    CIImage *output = ((CIImage *(*)(id, SEL))original)(filter, selector);
     NSString *tag = hook[@"tag"];
     CIImage *input = [filter.inputKeys containsObject:kCIInputImageKey] ? [filter valueForKey:kCIInputImageKey] : nil;
+    BOOL semantic = [tag isEqual:@"semantic"];
+    BOOL identity = NO;
+    if (semantic && input) {
+        @synchronized (PaletteNativeInputProbe.class) {
+            identity = [PNIActiveReverseTrace[@"semanticIdentity"] boolValue];
+        }
+    }
+    CIImage *output = identity ? input : ((CIImage *(*)(id, SEL))original)(filter, selector);
     if (!input || !output) return output;
     @synchronized (PaletteNativeInputProbe.class) {
         NSMutableDictionary *trace = PNIActiveReverseTrace;
@@ -438,13 +445,16 @@ static CIImage *PNIFilterOutputTrace(CIFilter *filter, SEL selector) {
         stage[@"calls"] = @(calls + 1);
         filters[tag] = stage;
         NSString *outName = [NSString stringWithFormat:@"%@-output.png", tag];
-        if (trace && !trace[outName] && input.extent.size.width >= 512 && input.extent.size.height >= 512) {
+        if (trace && !trace[outName] && (semantic ||
+            (input.extent.size.width >= 512 && input.extent.size.height >= 512))) {
             trace[[NSString stringWithFormat:@"%@-input.png", tag]] = input;
             trace[outName] = output;
             stage[@"inputSize"] = @[@(input.extent.size.width), @(input.extent.size.height)];
-            if ([tag isEqual:@"semantic"]) {
+            if (semantic) {
+                stage[@"identityApplied"] = @(identity);
                 for (NSString *key in @[@"inputCast", @"inputIntensity", @"inputToneBias", @"inputColorBias",
-                                        @"brightnessValue", @"baseGain"]) {
+                                        @"brightnessValue", @"baseGain", @"inputBaselineExposure",
+                                        @"inputSRLCurveParameter", @"faceBasedGlobalExposureBoostRatio"]) {
                     if (![filter respondsToSelector:NSSelectorFromString(key)]) continue;
                     id value = [filter valueForKey:key];
                     if ([value isKindOfClass:NSNumber.class] || [value isKindOfClass:NSString.class]) stage[key] = value;
@@ -468,6 +478,9 @@ static CIImage *PNIReverseApplyTrace(id object, SEL selector, CIImage *coefficie
             if (trace && input && calls > 0) {
                 trace[@"reverse-last-input.png"] = input;
                 trace[@"reverse-last-output.png"] = output;
+                trace[@"reverse-last-thumbnail.png"] = thumbnail;
+                trace[@"reverse-last-delta.png"] = delta;
+                trace[@"lastInputSize"] = @[@(input.extent.size.width), @(input.extent.size.height)];
             }
             if (trace && !trace[@"reverse-output.png"] && input) {
                 trace[@"reverse-input.png"] = input;
@@ -540,7 +553,8 @@ static void PNIWriteReverseTrace(NSMutableDictionary *trace, NSURL *directory) {
     CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     NSMutableArray *written = [NSMutableArray array];
     NSMutableArray *names = [@[@"reverse-input.png", @"reverse-thumbnail.png", @"reverse-delta.png", @"reverse-output.png",
-                              @"reverse-last-input.png", @"reverse-last-output.png"] mutableCopy];
+                              @"reverse-last-input.png", @"reverse-last-output.png",
+                              @"reverse-last-thumbnail.png", @"reverse-last-delta.png"] mutableCopy];
     for (NSString *tag in PNITraceFilters().allValues) {
         [names addObject:[NSString stringWithFormat:@"%@-input.png", tag]];
         [names addObject:[NSString stringWithFormat:@"%@-output.png", tag]];
@@ -562,7 +576,7 @@ static void PNIWriteReverseTrace(NSMutableDictionary *trace, NSURL *directory) {
     if (sRGB) CGColorSpaceRelease(sRGB);
 }
 
-static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
+static NSDictionary *PNIPhotosReplay(NSURL *directory, NSURL *cover, BOOL live, BOOL hdr, BOOL semanticIdentity) {
     static void *framework;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -616,8 +630,7 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
         formatIdentifier:record[@"adjustmentFormatIdentifier"] formatVersion:record[@"adjustmentFormatVersion"] error:&error];
     if (!composition) return @{@"reason": error.localizedDescription ?: @"Photos could not read the composition"};
     id controller = [helper newCompositionControllerWithComposition:composition];
-    id source = [helper imageSourceWithURL:[directory URLByAppendingPathComponent:@"original.image"]
-                                    type:@"public.heic" useEmbeddedPreview:NO];
+    id source = [helper imageSourceWithURL:cover type:@"public.heic" useEmbeddedPreview:NO];
     if (live && source) {
         if (![helper respondsToSelector:@selector(videoSourceWithURL:)] ||
             ![helper respondsToSelector:@selector(livePhotoSourceWithPhotoSource:videoSource:)])
@@ -639,7 +652,7 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
         [helper respondsToSelector:@selector(newCGImageFromImageBuffer:)]) {
         id request = [helper imageRenderRequestWithComposition:composition fitInSize:CGSizeMake(1280, 1280) wideGamut:YES];
         NSError *previewError = nil;
-        NSMutableDictionary *trace = [NSMutableDictionary dictionary];
+        NSMutableDictionary *trace = [@{@"semanticIdentity":@(semanticIdentity)} mutableCopy];
         id output = [request respondsToSelector:@selector(submitGenericSynchronous:)]
             ? PNITracePreview(request, &previewError, trace) : nil;
         PNIWriteReverseTrace(trace, directory);
@@ -946,9 +959,10 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 }
 
 @implementation PaletteNativeInputProbe
-+ (NSDictionary<NSString *, id> *)replayPhotosEditInDirectory:(NSURL *)directory live:(BOOL)live hdr:(BOOL)hdr {
++ (NSDictionary<NSString *, id> *)replayPhotosEditInDirectory:(NSURL *)directory cover:(NSURL *)cover
+                                                         live:(BOOL)live hdr:(BOOL)hdr semanticIdentity:(BOOL)identity {
     @try {
-        return PNIPhotosReplay(directory, live, hdr);
+        return PNIPhotosReplay(directory, cover, live, hdr, identity);
     } @catch (NSException *exception) {
         return @{@"reason": exception.reason ?: @"Photos replay raised an exception"};
     }
