@@ -393,11 +393,11 @@ static NSDictionary *PNIFullEngine(NSData *source, NSData *target, id style, NSD
 + (id)videoSourceWithURL:(NSURL *)url;
 + (id)livePhotoSourceWithPhotoSource:(id)photo videoSource:(id)video;
 + (id)imageRenderRequestWithComposition:(id)composition fitInSize:(CGSize)size wideGamut:(BOOL)wideGamut;
-+ (CGImageRef)newCGImageFromBufferImage:(id)image CF_RETURNS_RETAINED;
++ (CGImageRef)newCGImageFromImageBuffer:(id)buffer CF_RETURNS_RETAINED;
 - (void)setSource:(id)source mediaType:(NSInteger)mediaType;
 - (id)composition;
-- (id)submitSynchronous:(NSError **)error;
-- (id)image;
+- (id)submitGenericSynchronous:(NSError **)error;
+- (id)buffer;
 - (id)result:(NSError **)error;
 - (void)setEnableHDR:(BOOL)hdr;
 - (void)exportImageToURL:(NSURL *)url composition:(id)composition options:(id)options
@@ -414,7 +414,6 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
     Class helper = NSClassFromString(@"PIPhotoEditHelper");
     Class exporterClass = NSClassFromString(@"PICompositionExporter");
     Class optionsClass = NSClassFromString(@"PICompositionExporterImageOptions");
-    Class imageFactory = NSClassFromString(@"NUImageFactory");
     Class factoryClass = NSClassFromString(@"NUFactory");
     Class identifierClass = NSClassFromString(@"NUIdentifier");
     if (!framework || ![serializer respondsToSelector:@selector(deserializeCompositionFromData:formatIdentifier:formatVersion:error:)] ||
@@ -479,12 +478,15 @@ static NSDictionary *PNIPhotosReplay(NSURL *directory, BOOL live, BOOL hdr) {
     NSMutableDictionary *result = [@{@"source":live ? @"live" : @"still", @"hdr":@(hdr),
                                      @"factoryNamespaceAdjusted":@(adjustedNamespace)} mutableCopy];
     if ([helper respondsToSelector:@selector(imageRenderRequestWithComposition:fitInSize:wideGamut:)] &&
-        [imageFactory respondsToSelector:@selector(newCGImageFromBufferImage:)]) {
+        [helper respondsToSelector:@selector(newCGImageFromImageBuffer:)]) {
         id request = [helper imageRenderRequestWithComposition:composition fitInSize:CGSizeMake(1280, 1280) wideGamut:YES];
         NSError *previewError = nil;
-        id output = [request respondsToSelector:@selector(submitSynchronous:)] ? [request submitSynchronous:&previewError] : nil;
-        id image = [output respondsToSelector:@selector(image)] ? [output image] : nil;
-        CGImageRef rendered = image ? [imageFactory newCGImageFromBufferImage:image] : NULL;
+        id output = [request respondsToSelector:@selector(submitGenericSynchronous:)]
+            ? [request submitGenericSynchronous:&previewError] : nil;
+        id buffer = [output respondsToSelector:@selector(buffer)] ? [output buffer] : nil;
+        CGImageRef rendered = buffer ? [helper newCGImageFromImageBuffer:buffer] : NULL;
+        if (request) result[@"previewRequestClass"] = NSStringFromClass([request class]);
+        if (output) result[@"previewResultClass"] = NSStringFromClass([output class]);
         if (rendered) {
             NSURL *url = [directory URLByAppendingPathComponent:@"preview.png"];
             CGImageDestinationRef destination = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
