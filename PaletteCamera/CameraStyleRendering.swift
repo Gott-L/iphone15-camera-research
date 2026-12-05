@@ -636,6 +636,31 @@ final class CameraStyleRendering {
         return final
     }
 
+    func editableCameraStill(_ data: Data, selection: CameraStyleSelection, mainCamera: Bool,
+                             skinMatte: CIImage? = nil, live: Bool = false, liveSkin: LiveSkinProtection? = nil,
+                             reuseNativeProcessing: Bool = true, includeCaptureReversal: Bool = true,
+                             tryCaptureGainMap: Bool, requireGainMapStrategy: Bool = false,
+                             calibrateLightMap: Bool, preservePortraitLightMap: Bool, sample: String) throws -> StyleBatchOutput {
+        var protectedSkin = false
+        let rendered = reuseNativeProcessing && selection.isNeutral ? data : try still(
+            data, selection: selection, nativeCapture: true, mainCamera: mainCamera, skinMatte: skinMatte,
+            matchLiveMotion: live, liveSkin: liveSkin, reuseNativeProcessing: reuseNativeProcessing,
+            tryCaptureGainMap: tryCaptureGainMap, requireGainMapStrategy: requireGainMapStrategy,
+            didApplySkinProtection: { protectedSkin = $0 })
+        let captureStyle = reuseNativeProcessing ? CapturedPhotoStyle(name: selection.cast, tone: selection.tone,
+            color: selection.color, intensity: selection.intensity) : nil
+        let output = try StyleBatchConversion.convert(rendered, date: nil, livePhoto: live, preservePhotoGraph: true,
+            captureStyle: captureStyle, unstyledCapture: includeCaptureReversal && !selection.isNeutral ? data : nil,
+            calibrateCaptureLightMap: calibrateLightMap, increaseLightMapHighlights: !preservePortraitLightMap && !protectedSkin,
+            sample: sample)
+        if calibrateLightMap && !selection.isNeutral {
+            NativeLabLog.write(["stage":"a16_capture_light_map_policy", "sample":sample,
+                                "outputSHA256":SystemPhotos.hash(output.data), "protectedSkin":protectedSkin,
+                                "preservePortraitLightMap":preservePortraitLightMap])
+        }
+        return output
+    }
+
     private func grade(_ image: CIImage, selection: CameraStyleSelection, liveSkin: LiveSkinProtection?,
                        preserveHighlights: Bool = false) throws -> CIImage {
         let result = try styled(image, with: selection, preserveHighlights: preserveHighlights)

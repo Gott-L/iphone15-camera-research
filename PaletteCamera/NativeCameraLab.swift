@@ -605,6 +605,39 @@ struct NativeCameraLab: View {
                let key = command["assetKey"], let sample = UUID(uuidString:key) {
                 Task { await exportEditedA16Live(sample, command:command, id:id) }
             }
+        case "replayA16CameraStill":
+            let bundle = Bundle.main.bundleIdentifier ?? ""
+            if onCameraExit == nil, !showNative, !showSoftware,
+               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+               let sample = command["assetKey"].flatMap(UUID.init(uuidString:)),
+               let cast = command["cast"], ["Colorful", "Neutral", "DreamyHues"].contains(cast),
+               let tone = command["tone"].flatMap(Double.init), (-1...1).contains(tone),
+               let color = command["color"].flatMap(Double.init), (-1...1).contains(color) {
+                let look = CameraStyleSelection(cast: cast, tone: tone, color: color, intensity: 1)
+                let protect = command["preservePortraitLightMap"] == "1"
+                Task.detached(priority: .utility) {
+                    let context: [String:Any] = ["stage":"a16_camera_still_replay", "commandID":id, "sample":sample.uuidString]
+                    let root = URL.documentsDirectory.appending(path:"NativeCameraLab")
+                        .appending(path:"CameraStill-\(sample.uuidString)")
+                    let input = root.appendingPathExtension("heic")
+                    defer { try? FileManager.default.removeItem(at: input) }
+                    do {
+                        guard let size = try input.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+                              size > 0, size < 64 * 1024 * 1024,
+                              let data = try? Data(contentsOf:input, options:.mappedIfSafe),
+                              SystemPhotos.hash(data) == command["sha256"], RasterImport.isHEIF(data) else {
+                            throw StyleBatchError.invalidOutput
+                        }
+                        let result = try CameraStyleRendering().editableCameraStill(data, selection:look, mainCamera:true,
+                            tryCaptureGainMap:true, calibrateLightMap:true, preservePortraitLightMap:protect, sample:sample.uuidString)
+                        try result.data.write(to:root.appendingPathExtension("result.heic"), options:.atomic)
+                        NativeLabLog.write(context.merging(["inputSHA256": SystemPhotos.hash(data),
+                            "outputSHA256": SystemPhotos.hash(result.data), "hdrPreserved": result.hdrPreserved]) { _, new in new })
+                    } catch {
+                        NativeLabLog.write(context.merging(["reason":error.localizedDescription]) { _, new in new })
+                    }
+                }
+            }
         case "verifyA16StyleDelta":
             let bundle = Bundle.main.bundleIdentifier ?? ""
             if onCameraExit == nil,
@@ -1566,18 +1599,12 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             color: look.color, intensity: look.intensity) : nil
                         func prepareStill(forLive: Bool, keySkin: LiveSkinProtection? = nil, hasLiveFaces: Bool = false,
                                           useCaptureGainMap: Bool) throws -> StyleBatchOutput {
-                            var protectedSkin = false
-                            let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
-                                data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
-                                matchLiveMotion: forLive, liveSkin: keySkin, reuseNativeProcessing: nativeFirst,
+                            try renderer.editableCameraStill(data, selection: look, mainCamera: mainCamera,
+                                skinMatte: skin, live: forLive, liveSkin: keySkin, reuseNativeProcessing: nativeFirst,
+                                includeCaptureReversal: lab && nativeFirst,
                                 tryCaptureGainMap: useCaptureGainMap, requireGainMapStrategy: sample?.compareGainMaps == true,
-                                didApplySkinProtection: { protectedSkin = $0 })
-                            return try StyleBatchConversion.convert(rendered, date: nil, livePhoto: forLive,
-                                preservePhotoGraph: true, captureStyle: captureStyle,
-                                unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
-                                calibrateCaptureLightMap: lab && sample?.tryCalibratedLightMap == true,
-                                increaseLightMapHighlights: !portrait && !hasLiveFaces && !protectedSkin,
-                                sample: sample?.directory.lastPathComponent ?? "")
+                                calibrateLightMap: lab && nativeFirst && (sample?.tryCalibratedLightMap ?? true),
+                                preservePortraitLightMap: portrait || hasLiveFaces, sample: sample?.directory.lastPathComponent ?? "")
                         }
                         guard let movie, let root else {
                             if let sample, sample.compareGainMaps {
