@@ -170,6 +170,12 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(Data(contentsOf: source), in: movie))
     }
 
+    func testSpatialDistortionTableAllowsLargeUltraWideEdgeGain() {
+        XCTAssertTrue(StereoRectification.validDistortionTable([0, -0.01, 0.44, 1.18, 9.44, 0]))
+        XCTAssertFalse(StereoRectification.validDistortionTable([0, -1, 0]))
+        XCTAssertFalse(StereoRectification.validDistortionTable([0, .infinity, 0]))
+    }
+
     func testSpatialAlignmentRejectsVerticalDisparityAndReversedEyes() {
         let width = 320, height = 240
         var state: UInt32 = 1

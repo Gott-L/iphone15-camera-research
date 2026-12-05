@@ -52,7 +52,7 @@ enum StereoRectification {
                   abs(Double(frame.width) / Double(frame.height) - size[0] / size[1]) <= 0.005,
                   k.count == 9, k.allSatisfy(\.isFinite), k[0] > 0, k[4] > 0, k[2] == 0, k[5] == 0, k[8] == 1,
                   center.count == 2, center[0] >= 0, center[0] <= size[0], center[1] >= 0, center[1] <= size[1],
-                  distortion.isEmpty || (distortion.count >= 2 && distortion.allSatisfy({ abs($0) < 1 })) else {
+                  StereoRectification.validDistortionTable(distortion) else {
                 throw Failure.calibration
             }
             let scale = SIMD2(Double(frame.width) / size[0], Double(frame.height) / size[1])
@@ -74,6 +74,7 @@ enum StereoRectification {
             let p = projection * ray
             guard p.z > 0.000_001 else { return nil }
             var xy = SIMD2(p.x, p.y) / p.z
+            guard xy.x.isFinite, xy.y.isFinite else { return nil }
             if !distortion.isEmpty {
                 let offset = xy / scale - center
                 let radiusIndex = min(simd_length(offset) * lastKnotPerPixel, Double(distortion.count - 1))
@@ -107,6 +108,12 @@ enum StereoRectification {
             }
             return true
         }
+    }
+
+    static func validDistortionTable(_ gains: [Double]) -> Bool {
+        // The radial multiplier is 1 + gain. Wide-angle lenses may have large positive
+        // coefficients near the edge. The remap verifies each requested source pixel.
+        gains.isEmpty || (gains.count >= 2 && gains.allSatisfy { $0.isFinite && $0 > -1 })
     }
 
     static func rectify(pair id: UUID, at folder: URL) throws -> Result {
