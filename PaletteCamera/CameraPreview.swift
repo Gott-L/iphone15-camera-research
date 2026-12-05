@@ -109,10 +109,6 @@ struct CameraPreview: UIViewRepresentable {
         let previewLayer = AVCaptureVideoPreviewLayer()
         private let focusBox = CALayer()
         private let styledFrame = CALayer()
-        private let guideLayer = CAShapeLayer()
-        var framingGuide: [CGPoint] = [] {
-            didSet { if oldValue != framingGuide { setNeedsLayout() } }
-        }
         var showSoftwareStyle = false
         private var focusRevision = 0
 
@@ -123,13 +119,6 @@ struct CameraPreview: UIViewRepresentable {
             styledFrame.masksToBounds = true
             styledFrame.isHidden = true
             layer.addSublayer(styledFrame)
-            guideLayer.strokeColor = UIColor.white.cgColor
-            guideLayer.fillColor = UIColor.clear.cgColor
-            guideLayer.lineWidth = 1.5
-            guideLayer.lineDashPattern = [5, 5]
-            guideLayer.shadowOpacity = 0.8
-            guideLayer.shadowRadius = 2
-            guideLayer.shadowOffset = .zero
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -171,21 +160,8 @@ struct CameraPreview: UIViewRepresentable {
             CATransaction.setDisableActions(true)
             previewLayer.frame = bounds
             styledFrame.frame = bounds
-            updateRotation()
-            guideLayer.frame = bounds
-            if previewLayer.connection != nil, framingGuide.count == 4 {
-                if guideLayer.superlayer == nil { layer.insertSublayer(guideLayer, above: styledFrame) }
-                let points = framingGuide.map { previewLayer.layerPointConverted(fromCaptureDevicePoint: $0) }
-                let path = UIBezierPath()
-                path.move(to: points[0])
-                points.dropFirst().forEach { path.addLine(to: $0) }
-                path.close()
-                guideLayer.path = path.cgPath
-            } else {
-                guideLayer.path = nil
-                guideLayer.removeFromSuperlayer()
-            }
             CATransaction.commit()
+            updateRotation()
         }
 
         override func didMoveToWindow() {

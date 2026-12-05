@@ -26,7 +26,7 @@ struct SpatialCaptureScreen: View {
             .padding(.horizontal)
             Spacer(minLength: 0)
             if let viewfinder, let owner {
-                SpatialViewfinderSurface(session: viewfinder.session, guide: guide, onFocus: { point in
+                SpatialViewfinderSurface(session: viewfinder.session, onFocus: { point in
                     StereoStillCapture.shared.focus(at: point, viewfinder: owner)
                 }, onFrames: { visible in
                     guard self.owner == owner else { return }
@@ -40,6 +40,13 @@ struct SpatialCaptureScreen: View {
                 })
                 .id(owner)
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .overlay {
+                    if showingFrames, guide.count == 4 {
+                        let outline = SpatialCompositionGuide(corners: guide)
+                        outline.stroke(.black.opacity(0.85), style: StrokeStyle(lineWidth: 3, dash: [6, 5]))
+                        outline.stroke(.white, style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                    }
+                }
                 .clipped()
                 .accessibilityLabel("空间照片实时取景")
             } else if status == nil {
@@ -147,9 +154,21 @@ struct SpatialCaptureScreen: View {
     }
 }
 
+private struct SpatialCompositionGuide: Shape {
+    let corners: [CGPoint]
+
+    func path(in rect: CGRect) -> Path {
+        // The app's viewfinder is portrait, with the full 4:3 sensor frame rotated 90 degrees.
+        let points = corners.map { CGPoint(x: rect.minX + (1 - $0.y) * rect.width, y: rect.minY + $0.x * rect.height) }
+        var path = Path()
+        path.addLines(points)
+        path.closeSubpath()
+        return path
+    }
+}
+
 private struct SpatialViewfinderSurface: UIViewRepresentable {
     let session: AVCaptureSession
-    let guide: [CGPoint]
     let onFocus: (CGPoint) -> Void
     let onFrames: (Bool) -> Void
 
@@ -175,7 +194,6 @@ private struct SpatialViewfinderSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ view: CameraPreview.PreviewView, context: Context) {
-        view.framingGuide = guide
         context.coordinator.focus = onFocus
     }
 
