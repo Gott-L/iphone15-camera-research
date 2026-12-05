@@ -93,19 +93,63 @@ enum SpatialPhotoEncoder {
 actor SpatialPhotoLibrary {
     static let shared = SpatialPhotoLibrary()
     private var saving = Set<UUID>()
+    private var takingPhoto = false
 
-    func saveAndVerify(_ pair: UUID) async throws -> [String: Any] {
+    enum CaptureFailure: LocalizedError {
+        case busy, alignment, unrecognizedAsset
+
+        var errorDescription: String? {
+            switch self {
+            case .busy: return "上一张空间照片正在处理"
+            case .alignment: return "双摄画面对齐失败。请在光线充足时对准有纹理的静止场景。"
+            case .unrecognizedAsset: return "照片已保存，系统尚未识别为空间照片。"
+            }
+        }
+    }
+
+    /// With no archive ID, a single shutter request owns the capture and its resulting save.
+    func captureAndSave(archive: UUID? = nil, commandID: String? = nil) async throws -> [String: Any] {
+        guard !takingPhoto else { throw CaptureFailure.busy }
+        takingPhoto = true
+        defer { takingPhoto = false }
+        let pair: UUID
+        if let archive {
+            pair = archive
+        } else {
+            pair = try await withCheckedThrowingContinuation { continuation in
+                StereoStillCapture.shared.capture { continuation.resume(with: $0) }
+            }
+        }
+        let context: [String: Any] = ["pair": pair.uuidString, "archivedCapture": archive != nil, "commandID": commandID ?? ""]
+        do {
+            let rectified = try await Task.detached(priority: .userInitiated) { try SpatialPhotoEncoder.rectifyLabCapture(pair) }.value
+            NativeLabLog.write(rectified.merging(context) { current, _ in current })
+            guard let hash = rectified["sha256"] as? String else { throw CaptureFailure.alignment }
+            let saved = try await saveAndVerify(pair, rectifiedSHA256: hash)
+            guard saved["spatialSubtype"] as? Bool == true else { throw CaptureFailure.unrecognizedAsset }
+            return saved.merging(context) { current, _ in current }
+        } catch {
+            NativeLabLog.write(context.merging(["stage": "spatial_capture_failed", "reason": error.localizedDescription]) { current, _ in current })
+            throw error
+        }
+    }
+
+    func saveAndVerify(_ pair: UUID, rectifiedSHA256: String? = nil) async throws -> [String: Any] {
         guard saving.insert(pair).inserted else { throw PhotoStoreError.invalidRecord }
         defer { saving.remove(pair) }
         let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: pair.uuidString)
-        let url = folder.appending(path: "spatial.heic")
+        let rectifiedOnDevice = rectifiedSHA256 != nil
+        let url = folder.appending(path: rectifiedOnDevice ? "spatial-native.heic" : "spatial.heic")
         let encoded = try Data(contentsOf: url)
-        let receipt = folder.appending(path: "photos-identifier.txt")
+        let hash = SystemPhotos.hash(encoded)
+        if let rectifiedSHA256, hash != rectifiedSHA256 { throw SpatialPhotoEncoder.Failure.verification }
+        let receipt = folder.appending(path: rectifiedOnDevice ? "photos-native-identifier.txt" : "photos-identifier.txt")
         let identifier: String
         if FileManager.default.fileExists(atPath: receipt.path) {
             identifier = try String(contentsOf: receipt, encoding: .utf8)
         } else {
-            identifier = try await SystemPhotos.savePhoto(encoded, filename: "Spatial-" + pair.uuidString + ".heic")
+            let prefix = rectifiedOnDevice ? "Spatial-Native-" : "Spatial-"
+            identifier = try await SystemPhotos.savePhoto(encoded, filename: prefix + pair.uuidString + ".heic")
             try identifier.write(to: receipt, atomically: true, encoding: .utf8)
         }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
@@ -115,7 +159,7 @@ actor SpatialPhotoLibrary {
         defer { try? FileManager.default.removeItem(at: copy.fileURL.deletingLastPathComponent()) }
         guard encoded == copy.data, let source = CGImageSourceCreateWithData(copy.data as CFData, nil),
               CGImageSourceGetCount(source) == 2 else { throw SpatialPhotoEncoder.Failure.verification }
-        return ["stage":"spatial_library_readback", "pair":pair.uuidString, "sameOriginalBytes":true,
+        return ["stage":"spatial_library_readback", "pair":pair.uuidString, "sameOriginalBytes":true, "sha256":hash,
                 "imageCount":CGImageSourceGetCount(source), "spatialSubtype":asset.mediaSubtypes.contains(.spatialMedia),
                 "assetToken":SystemPhotos.token(identifier)]
     }

@@ -10,6 +10,7 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
     private var device: AVCaptureDevice?
     private var oldCorrection: Bool?
     private var request: Int64?
+    private var completion: ((Result<UUID, Error>) -> Void)?
     private var pictures = [String: AVCapturePhoto]()
     private var diagnostics = [String: Any]()
     private var extrinsic = [Float]()
@@ -18,9 +19,13 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         init(_ message: String) { errorDescription = message }
     }
 
-    func capture() {
+    func capture(completion: ((Result<UUID, Error>) -> Void)? = nil) {
         queue.async {
-            guard self.session == nil else { return }
+            guard self.session == nil else {
+                completion?(.failure(Failure("另一张双摄照片正在拍摄")))
+                return
+            }
+            self.completion = completion
             do { try self.start() } catch { self.fail(error.localizedDescription) }
         }
     }
@@ -100,13 +105,13 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         queue.async {
             guard self.request == resolvedSettings.uniqueID else { return }
             if let error { self.fail(error.localizedDescription); return }
-            do { try self.store(); self.stop() } catch { self.fail(error.localizedDescription) }
+            do { self.finish(.success(try self.store())) } catch { self.fail(error.localizedDescription) }
         }
     }
 
-    private func store() throws {
-        let id = UUID().uuidString
-        let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: id)
+    private func store() throws -> UUID {
+        let id = UUID()
+        let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: id.uuidString)
         guard pictures.count == 2 else { throw Failure("未收到两枚物理镜头各自的照片") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var committed = false
@@ -139,18 +144,26 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
             try data.write(to: folder.appending(path: name + ".jpg"), options: .atomic)
             records.append(frame)
         }
-        let result: [String: Any] = ["stage": "stereo_still_capture", "pair": id, "frames": records,
+        let result: [String: Any] = ["stage": "stereo_still_capture", "pair": id.uuidString, "frames": records,
                                      "wideToUltraColumnMajorMM": extrinsic, "pairSkewMS": abs(times[1]-times[0])*1000,
                                      "settings": diagnostics, "timestampSource": "AVCapturePhoto.timestamp"]
         try JSONSerialization.data(withJSONObject: result).write(to: folder.appending(path: "pair.json"), options: .atomic)
         committed = true
         NativeLabLog.write(result)
+        return id
     }
 
     private func fail(_ message: String) {
         NativeLabLog.write(["stage": "stereo_still_failed", "reason": message,
                             "received": Array(pictures.keys), "settings": diagnostics])
+        finish(.failure(Failure(message)))
+    }
+
+    private func finish(_ result: Result<UUID, Error>) {
+        let completion = self.completion
+        self.completion = nil
         stop()
+        completion?(result)
     }
 
     private func stop() {

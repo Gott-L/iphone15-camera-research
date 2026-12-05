@@ -33,6 +33,8 @@ struct NativeCameraLab: View {
     @State private var review: Review?
     @State private var libraryOpenFailed = false
     @State private var nativeLiveEnabled = false
+    @State private var spatialPhotoRunning = false
+    @State private var spatialPhotoStatus: String?
     @StateObject private var nativeLibrary = SystemPhotosModel()
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
@@ -49,6 +51,40 @@ struct NativeCameraLab: View {
     private func showCaptureNotice(_ message: String) {
         guard showNative else { return }
         nativeCaptureStatus = CaptureNotice(message: message)
+    }
+
+    private var supportsSpatialExperiment: Bool {
+        let bundle = Bundle.main.bundleIdentifier ?? ""
+        return bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
+    }
+
+    @available(iOS 18, *)
+    private func runSpatialPhoto(archive: UUID? = nil, commandID: String = "") {
+        guard supportsSpatialExperiment, !showNative, !showSoftware, !metadataAudit.running,
+              !nativeProcessor.running, !spatialPhotoRunning else { return }
+        spatialPhotoRunning = true
+        spatialPhotoStatus = nil
+        Task {
+            defer { spatialPhotoRunning = false }
+            if archive == nil {
+                let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+                let allowed = authorization == .notDetermined
+                    ? await AVCaptureDevice.requestAccess(for: .video) : authorization == .authorized
+                guard allowed else {
+                    spatialPhotoStatus = "请允许相机访问"
+                    log(["stage": "spatial_capture_result", "commandID": commandID, "reason": "cameraAccessDenied"])
+                    return
+                }
+            }
+            do {
+                let receipt = try await SpatialPhotoLibrary.shared.captureAndSave(archive: archive, commandID: commandID)
+                log(receipt)
+                spatialPhotoStatus = "空间照片已保存到系统「照片」"
+            } catch {
+                log(["stage": "spatial_capture_result", "commandID": commandID, "reason": error.localizedDescription])
+                spatialPhotoStatus = error.localizedDescription
+            }
+        }
     }
 
     init(automaticOpen: Bool = false, requestStyles: Bool = false, expandStylesOnOpen: Bool = true,
@@ -128,9 +164,19 @@ struct NativeCameraLab: View {
                     log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                     showNative = true
                 }
-                .disabled(metadataAudit.running || nativeProcessor.running)
+                .disabled(metadataAudit.running || nativeProcessor.running || spatialPhotoRunning)
                 Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            if #available(iOS 18, *), supportsSpatialExperiment {
+                Section("空间照片实验") {
+                    Button("试拍空间照片") { runSpatialPhoto() }
+                        .disabled(spatialPhotoRunning || metadataAudit.running || nativeProcessor.running)
+                    if spatialPhotoRunning { ProgressView("正在拍摄和校正") }
+                    if let spatialPhotoStatus { Text(spatialPhotoStatus).font(.caption) }
+                    Text("将后置双摄对准光线充足、纹理清楚的静止场景。校正通过后会保存到系统「照片」。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("本次运行证据") {
                 Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
@@ -681,10 +727,15 @@ struct NativeCameraLab: View {
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoStillCapture.shared.capture()
             }
+        case "captureSpatialPhoto":
+            if #available(iOS 18, *), onCameraExit == nil { runSpatialPhoto(commandID: id) }
+        case "saveNativeStereoPairForVerification":
+            if #available(iOS 18, *), onCameraExit == nil,
+               let key = command["assetKey"], let pair = UUID(uuidString: key) {
+                runSpatialPhoto(archive: pair, commandID: id)
+            }
         case "rectifyStereoPair":
-            let bundle = Bundle.main.bundleIdentifier ?? ""
-            if #available(iOS 18, *), onCameraExit == nil, !showNative, !showSoftware,
-               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+            if #available(iOS 18, *), onCameraExit == nil, !showNative, !showSoftware, supportsSpatialExperiment,
                let key = command["assetKey"], let pair = UUID(uuidString: key) {
                 Task.detached(priority: .utility) {
                     do { NativeLabLog.write(try SpatialPhotoEncoder.rectifyLabCapture(pair)) }
