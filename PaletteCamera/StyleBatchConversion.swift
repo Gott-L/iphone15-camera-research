@@ -125,7 +125,7 @@ enum StyleBatchConversion {
     }
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
                         preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil,
-                        unstyledCapture:Data?=nil, sample:String="") throws -> StyleBatchOutput {
+                        unstyledCapture:Data?=nil, calibrateCaptureLightMap:Bool=false, sample:String="") throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -186,6 +186,7 @@ enum StyleBatchConversion {
                     reversalEvent["reversalErrorRGB8"] = generated["reversalErrorRGB8"]
                     if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {
                         options.captureReversal = (coeff, delta)
+                        if calibrateCaptureLightMap { options.nativeCaptureLightMapSource = unstyledCapture }
                         reversalEvent["coefficientSHA256"] = SystemPhotos.hash(coeff)
                         reversalEvent["deltaHEIFBytes"] = delta.count
                         reversalEvent["mapSize"] = [size.0, size.1]
@@ -195,12 +196,14 @@ enum StyleBatchConversion {
                 } else { reversalEvent["reason"] = "Missing stored image dimensions" }
                 reversalEvent["generationSeconds"] = Date().timeIntervalSince(started)
             }
+            let portStarted = ProcessInfo.processInfo.systemUptime
             let result: StylePortResult
             do {
                 result = try StylePorter().patch(input, options: options)
             } catch where options.captureReversal != nil {
                 reversalEvent["reason"] = String(describing: error)
                 options.captureReversal = nil
+                options.nativeCaptureLightMapSource = nil
                 result = try StylePorter().patch(input, options: options)
             }
             let check=StylePorter.eligibility(of:result.data,allowSDR:true)
@@ -213,6 +216,9 @@ enum StyleBatchConversion {
             }
             if unstyledCapture != nil {
                 reversalEvent["written"] = options.captureReversal != nil
+                reversalEvent["calibratedLightMapRequested"] = calibrateCaptureLightMap
+                reversalEvent["calibratedLightMapWritten"] = result.report.calibratedCaptureLightMap
+                reversalEvent["stylePortSeconds"] = ProcessInfo.processInfo.systemUptime - portStarted
                 reversalEvent["outputSHA256"] = SystemPhotos.hash(result.data)
                 NativeLabLog.write(reversalEvent)
             }

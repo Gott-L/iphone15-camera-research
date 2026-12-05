@@ -105,9 +105,46 @@ enum StyleMaps {
             make(slope: dMapSlope, intercept: dMapIntercept)
         )
     }
+
+    /// Lab estimate from perceptual luma at the centers of 32 equal-width bins.
+    /// Measured from four paired iPhone 15 captures with the Photos editor set to Standard.
+    static func calibratedCaptureMap(fromRGB rgb: Bytes) -> Bytes {
+        let knots = [0.040741, 0.040741, 0.040741, 0.040741, 0.044418, 0.073456, 0.093750, 0.122437,
+                     0.152100, 0.173340, 0.203369, 0.241577, 0.285400, 0.331055, 0.381592, 0.431274,
+                     0.478027, 0.500000]
+        let values = stride(from: 0, to: rgb.count, by: 3).map { pixel in
+            let luma = (0.2126 * Double(rgb[pixel]) + 0.7152 * Double(rgb[pixel + 1])
+                        + 0.0722 * Double(rgb[pixel + 2])) / 255.0
+            let position = min(Double(knots.count - 1), max(0, 32 * luma - 0.5))
+            let low = Int(position)
+            let high = min(low + 1, knots.count - 1)
+            return knots[low] + (position - Double(low)) * (knots[high] - knots[low])
+        }
+        return packFloat16LittleEndian(values)
+    }
 }
 
 enum NativeImageAnalyzer {
+    static func captureLightMap(from original: Bytes, matching target: Bytes) throws -> Bytes {
+        let source = try HEIF.discover(original)
+        let destination = try HEIF.discover(target)
+        let sourceSize = HEIF.dimensions(source.properties, itemID: source.primary)
+        let destinationSize = HEIF.dimensions(destination.properties, itemID: destination.primary)
+        func orientation(_ data: Bytes, _ graph: HEIF.Discovery) throws -> (Bytes, Bytes?) {
+            let rotation = try HEIF.propertyBytes(data, table: graph.properties, itemID: graph.primary, type: "irot")
+            let mirror = try HEIF.propertyBytes(data, table: graph.properties, itemID: graph.primary, type: "imir")
+            return (rotation ?? HEIF.identityRotation, mirror)
+        }
+        let sourceOrientation = try orientation(original, source)
+        let destinationOrientation = try orientation(target, destination)
+        guard sourceSize.0 != nil, sourceSize.1 != nil, sourceSize == destinationSize,
+              sourceOrientation == destinationOrientation else {
+            throw StylePortError.invalidData("The native and styled captures have different stored geometry.")
+        }
+        let grid = try rgb(from: original, width: StyleMaps.lightMapSize, height: StyleMaps.lightMapSize)
+        return StyleMaps.calibratedCaptureMap(fromRGB: grid)
+    }
+
     /// The photo's embedded thumbnail as a one-item HEIC, or nil without one. Its irot/imir
     /// are left out, so it decodes in the stored orientation the statistics and light maps
     /// are measured in. Port of thumbnailHeic in web/src/decode.js.

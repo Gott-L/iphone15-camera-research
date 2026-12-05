@@ -34,6 +34,7 @@ public struct CapturedPhotoStyle: Sendable {
 public struct StylePortOptions: Sendable {
     public var captureStyle: CapturedPhotoStyle? = nil
     public var captureReversal: (coefficients: Data, deltaHEIF: Data)? = nil
+    public var nativeCaptureLightMapSource: Data? = nil
 
     fileprivate func makerNote(for profile: DonorProfile) throws -> Bytes {
         guard let captureStyle else { return profile.makerNote54 }
@@ -95,6 +96,7 @@ public struct StylePortReport: Sendable {
     public var decodedForPalette: Bool
     public var sceneStatistics: [String]
     public var lightMaps: [String]
+    public var calibratedCaptureLightMap = false
     public var transplantedMattes: [String]
     public var addedMattes: [String]
     public var neutralizedMattes: [String]
@@ -367,9 +369,20 @@ extension StylePorter {
                         height: StyleMaps.lightMapSize
                     )
                     let maps = StyleMaps.buildLightMaps(from: StyleMaps.linearLuma(fromRGB: rgb))
-                    let changed = try BinaryPlist.applyLightMaps(to: styles, c: maps.0, d: maps.1)
+                    var c = maps.0
+                    var calibrated = false
+                    if let native = options.nativeCaptureLightMapSource, options.captureReversal != nil {
+                        do {
+                            c = try NativeImageAnalyzer.captureLightMap(from: native.stylePortBytes, matching: targetBytes)
+                            calibrated = true
+                        } catch {
+                            report.warnings.append("Capture light map calibration failed: " + error.localizedDescription)
+                        }
+                    }
+                    let changed = try BinaryPlist.applyLightMaps(to: styles, c: c, d: maps.1)
                     styles = changed.0
                     report.lightMaps = changed.1
+                    report.calibratedCaptureLightMap = calibrated && changed.1.contains("c")
                 } catch {
                     report.warnings.append(
                         "Light-map analysis failed; flat maps were kept: "

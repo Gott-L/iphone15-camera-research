@@ -586,7 +586,8 @@ struct NativeCameraLab: View {
                 host.compareA16Capture(id: id, mode: mode,
                     look: CameraStyleSelection(cast: cast == "Dreamy" ? "DreamyHues" : cast, tone: tone, color: color, intensity: intensity),
                     live: live, saveStyled: command["save"] == "1",
-                    tryCaptureGainMap: command["tryCaptureGainMap"].map { $0 == "1" })
+                    tryCaptureGainMap: command["tryCaptureGainMap"].map { $0 == "1" },
+                    tryCalibratedLightMap: command["tryCalibratedLightMap"] == "1")
             }
         case "verifyA16LiveStyle":
             let bundle = Bundle.main.bundleIdentifier ?? ""
@@ -1429,6 +1430,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let live: Bool
         let saveStyled: Bool
         let tryCaptureGainMap: Bool?
+        let tryCalibratedLightMap: Bool
         var useBuild71: Bool { mode == "build71" }
         var nativeOnly: Bool { mode == "standalone-native" }
         func store(_ data: Data, movie: URL?, as variant: String) throws {
@@ -1453,7 +1455,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func compareA16Capture(id: UUID, mode: String, look: CameraStyleSelection, live: Bool, saveStyled: Bool,
-                           tryCaptureGainMap: Bool?) {
+                           tryCaptureGainMap: Bool?, tryCalibratedLightMap: Bool) {
         guard pendingPhoto == nil, pendingBracket == nil else { return }
         do {
             let folder = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
@@ -1463,7 +1465,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             let directory = folder.appending(path: id.uuidString, directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let sample = A16Sample(directory: directory, mode: mode, live: live, saveStyled: saveStyled,
-                                   tryCaptureGainMap: mode == "native-first" ? tryCaptureGainMap : false)
+                                   tryCaptureGainMap: mode == "native-first" ? tryCaptureGainMap : false,
+                                   tryCalibratedLightMap: mode == "native-first" && tryCalibratedLightMap)
             NativeLabLog.write(["stage":"a16_requested","sample":id.uuidString, "mode":mode,
                                 "live":live, "cast":look.cast, "tone":look.tone, "color":look.color])
             captureStyledPhoto(look, source: "bottom", sample: sample) { [weak self] message in
@@ -1560,6 +1563,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             return try StyleBatchConversion.convert(rendered, date: nil, livePhoto: forLive,
                                 preservePhotoGraph: true, captureStyle: captureStyle,
                                 unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
+                                calibrateCaptureLightMap: lab && sample?.tryCalibratedLightMap == true,
                                 sample: sample?.directory.lastPathComponent ?? "")
                         }
                         guard let movie, let root else {
