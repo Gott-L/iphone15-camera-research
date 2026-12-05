@@ -8,6 +8,24 @@ import UniformTypeIdentifiers
 enum SpatialPhotoEncoder {
     enum Failure: Error { case invalidGeometry, encode, verification }
 
+    static func rectifyLabCapture(_ pair: UUID) throws -> [String: Any] {
+        let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: pair.uuidString)
+        let start = Date()
+        let result = try StereoRectification.rectify(pair: pair, at: folder)
+        var record: [String: Any] = [
+            "stage": "native_spatial_rectification", "pair": pair.uuidString, "alignment": result.metrics.receipt,
+            "baselineMM": result.baseline, "rectifiedIntrinsicsRowMajor": result.intrinsics,
+            "width": result.left.width, "height": result.left.height, "rectificationSeconds": Date().timeIntervalSince(start)]
+        if result.metrics.accepted {
+            let data = try encode(left: result.left, right: result.right, baselineMM: result.baseline, intrinsics: result.intrinsics)
+            let file = "spatial-native.heic"
+            try data.write(to: folder.appending(path: file), options: .atomic)
+            record["file"] = file
+            record["sha256"] = SystemPhotos.hash(data)
+        }
+        return record
+    }
+
     static func encodeLabCapture(_ id: UUID) throws -> URL {
         let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: id.uuidString)
         let original = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appending(path: "pair.json"))) as? [String: Any]

@@ -305,6 +305,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "A7196D1793B97E538FBB2DCD";
 		};
+		"FDC4D2A46173BC9CE3CC2633" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/StereoAlignment.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"BBDFC0ECA85C85B17CBF5D8A" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "FDC4D2A46173BC9CE3CC2633";
+		};
 		"11F14348353126555B6A00FA" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -314,6 +324,16 @@
 		"A6332EC2AC10C847A9BFBEAD" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "11F14348353126555B6A00FA";
+		};
+		"0C4DF0BD06AD1B34322B1F61" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/StereoRectification.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"E994D69602C3009DA3F50686" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "0C4DF0BD06AD1B34322B1F61";
 		};
 		"CA59BFB0CDD828C8F66B58C6" = {
 			"isa" = "PBXFileReference";
@@ -450,7 +470,9 @@
 				"4038FAAE6132A5C94BB7E2E3",
 				"D8E05B9959229B3937E2DB65",
 				"A7196D1793B97E538FBB2DCD",
+				"FDC4D2A46173BC9CE3CC2633",
 				"11F14348353126555B6A00FA",
+				"0C4DF0BD06AD1B34322B1F61",
 				"CA59BFB0CDD828C8F66B58C6",
 				"4D753549A53AD6463C897F82",
 				"99CE1ED4E0B685BAA72313D9",
@@ -500,7 +522,9 @@
 				"E5403FC72D37C5DE3312696C",
 				"7C681224EF770111434C7A77",
 				"6C03F99C7155656B10C5565D",
+				"BBDFC0ECA85C85B17CBF5D8A",
 				"A6332EC2AC10C847A9BFBEAD",
+				"E994D69602C3009DA3F50686",
 				"5A51DF285C02F7E9F2C16FAE",
 				"2505A5CE3EF2A558F7DF4DC6",
 				"F4F3D42FD5469EC3E2080C5E",
@@ -914,7 +938,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "105";
+				"CURRENT_PROJECT_VERSION" = "106";
 			};
 			"name" = "Debug";
 		};
@@ -931,7 +955,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "105";
+				"CURRENT_PROJECT_VERSION" = "106";
 			};
 			"name" = "Release";
 		};

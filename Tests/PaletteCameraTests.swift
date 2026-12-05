@@ -170,6 +170,32 @@ final class PaletteCameraTests: XCTestCase {
         XCTAssertTrue(try LivePhotoVideo.preservesOriginalMedia(Data(contentsOf: source), in: movie))
     }
 
+    func testSpatialAlignmentRejectsVerticalDisparityAndReversedEyes() {
+        let width = 320, height = 240
+        var state: UInt32 = 1
+        let texture = (0..<(width * height)).map { _ in
+            state = state &* 1_664_525 &+ 1_013_904_223
+            return UInt8(truncatingIfNeeded: state >> 24)
+        }
+        func shiftedDown(_ vertical: Int) -> [UInt8] {
+            (0..<(width * height)).map { i in
+                let x = min(i % width + 14, width - 1)
+                let y = max(i / width - vertical, 0)
+                return texture[y * width + x]
+            }
+        }
+        let aligned = shiftedDown(0)
+        let registered = StereoAlignment.measure(texture, aligned, width: width, height: height)
+        XCTAssertTrue(registered.accepted)
+        let reversed = StereoAlignment.measure(aligned, texture, width: width, height: height)
+        XCTAssertGreaterThanOrEqual(reversed.matches, 30)
+        XCTAssertLessThan(reversed.correctlyOrderedFraction, 0.1)
+        XCTAssertFalse(reversed.accepted)
+        let shifted = StereoAlignment.measure(texture, shiftedDown(4), width: width, height: height)
+        XCTAssertEqual(shifted.medianVertical, 4)
+        XCTAssertFalse(shifted.accepted)
+    }
+
     func testSpatialHEICRoundTripsTwoEyesAndGroup() throws {
         guard #available(iOS 18, *) else { throw XCTSkip("Spatial HEIC encoding needs iOS 18") }
         let size = CGRect(x: 0, y: 0, width: 256, height: 192)

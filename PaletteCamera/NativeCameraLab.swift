@@ -681,6 +681,19 @@ struct NativeCameraLab: View {
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoStillCapture.shared.capture()
             }
+        case "rectifyStereoPair":
+            let bundle = Bundle.main.bundleIdentifier ?? ""
+            if #available(iOS 18, *), onCameraExit == nil, !showNative, !showSoftware,
+               bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab."),
+               let key = command["assetKey"], let pair = UUID(uuidString: key) {
+                Task.detached(priority: .utility) {
+                    do { NativeLabLog.write(try SpatialPhotoEncoder.rectifyLabCapture(pair)) }
+                    catch {
+                        NativeLabLog.write(["stage": "native_spatial_rectification_failed", "pair": pair.uuidString,
+                                            "reason": String(describing: error)])
+                    }
+                }
+            }
         case "encodeStereoPair":
             if #available(iOS 18, *), onCameraExit == nil, !showNative,
                let key = command["assetKey"], let id = UUID(uuidString: key) {
