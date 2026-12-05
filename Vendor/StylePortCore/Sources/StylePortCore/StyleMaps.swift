@@ -130,22 +130,44 @@ enum NativeImageAnalyzer {
         let destination = try HEIF.discover(target)
         let sourceSize = HEIF.dimensions(source.properties, itemID: source.primary)
         let destinationSize = HEIF.dimensions(destination.properties, itemID: destination.primary)
-        func orientation(_ data: Bytes, _ graph: HEIF.Discovery) throws -> (Bytes, Bytes?) {
+        func orientation(_ data: Bytes, _ graph: HEIF.Discovery) throws -> (turns: Int, mirror: Int?) {
             let rotation = try HEIF.propertyBytes(data, table: graph.properties, itemID: graph.primary, type: "irot")
             let mirror = try HEIF.propertyBytes(data, table: graph.properties, itemID: graph.primary, type: "imir")
-            return (rotation ?? HEIF.identityRotation, mirror)
+            return (Int(rotation?.last ?? 0) & 3, (mirror?.last).map { Int($0) & 1 })
         }
         let sourceOrientation = try orientation(original, source)
         let destinationOrientation = try orientation(target, destination)
-        guard sourceSize.0 != nil, sourceSize.1 != nil, sourceSize == destinationSize,
-              sourceOrientation == destinationOrientation else {
-            throw StylePortError.invalidData("The native and styled captures have different stored geometry.")
+        let sourceDisplay = sourceOrientation.turns.isMultiple(of: 2) ? sourceSize : (sourceSize.1, sourceSize.0)
+        let destinationDisplay = destinationOrientation.turns.isMultiple(of: 2) ? destinationSize : (destinationSize.1, destinationSize.0)
+        guard sourceDisplay.0 != nil, sourceDisplay.1 != nil, sourceDisplay == destinationDisplay else {
+            throw StylePortError.invalidData("The native and styled captures have different display dimensions.")
         }
-        let grid = try rgb(from: original, width: StyleMaps.lightMapSize, height: StyleMaps.lightMapSize)
-        // The bitmap decoder returns the bottom row first. The measured capture map uses stored image row order.
-        let rowBytes = StyleMaps.lightMapSize * 3
-        let storedRows = stride(from: grid.count - rowBytes, through: 0, by: -rowBytes).flatMap { offset in
-            grid[offset ..< offset + rowBytes]
+        let size = StyleMaps.lightMapSize
+        let last = size - 1
+        typealias Point = (x: Int, y: Int)
+        func rotate(_ position: Point, by quarterTurns: Int) -> Point {
+            switch quarterTurns & 3 {
+            case 1: return (position.y, last - position.x)
+            case 2: return (last - position.x, last - position.y)
+            case 3: return (last - position.y, position.x)
+            default: return position
+            }
+        }
+        func mirror(_ position: Point, axis: Int?) -> Point {
+            switch axis {
+            case 0: return (last - position.x, position.y)
+            case 1: return (position.x, last - position.y)
+            default: return position
+            }
+        }
+        let grid = try rgb(from: original, width: size, height: size)
+        let storedRows = (0 ..< size * size).flatMap { cell -> ArraySlice<UInt8> in
+            let destinationCell = (x: cell % size, y: cell / size)
+            let displayCell = rotate(mirror(destinationCell, axis: destinationOrientation.mirror), by: destinationOrientation.turns)
+            let sourceCell = mirror(rotate(displayCell, by: -sourceOrientation.turns), axis: sourceOrientation.mirror)
+            // The bitmap decode returns the bottom row first. HEIF light maps use stored image row order.
+            let offset = ((last - sourceCell.y) * size + sourceCell.x) * 3
+            return grid[offset ..< offset + 3]
         }
         return StyleMaps.calibratedCaptureMap(fromRGB: storedRows)
     }
