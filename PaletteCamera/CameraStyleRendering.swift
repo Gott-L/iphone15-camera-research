@@ -608,13 +608,23 @@ final class CameraStyleRendering {
             logComparison(stage: "camera_software_style_still_pixels", source: image,
                           result: written, selection: selection)
         }
-        let final = nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
+        var final = nativeCapture ? try RasterImport.attachCameraExif(to: heic, from: data, captureDate: nil) : heic
+        var retainedExactDisparity = false
         if let portraitDepth {
-            guard let finalSource = CGImageSourceCreateWithData(final as CFData, nil),
-                  let saved = try Self.cameraDepth(in: finalSource, index: CGImageSourceGetPrimaryImageIndex(finalSource)),
-                  CVPixelBufferGetWidth(saved.depthDataMap) == CVPixelBufferGetWidth(portraitDepth.depthDataMap),
-                  CVPixelBufferGetHeight(saved.depthDataMap) == CVPixelBufferGetHeight(portraitDepth.depthDataMap)
-            else { throw StyleBatchError.invalidOutput }
+            func hasCompatibleDepth(_ data: Data) throws -> Bool {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let saved = try Self.cameraDepth(in: source, index: CGImageSourceGetPrimaryImageIndex(source)) else { return false }
+                return CVPixelBufferGetWidth(saved.depthDataMap) == CVPixelBufferGetWidth(portraitDepth.depthDataMap)
+                    && CVPixelBufferGetHeight(saved.depthDataMap) == CVPixelBufferGetHeight(portraitDepth.depthDataMap)
+            }
+            if reuseNativeProcessing, orientation == .up,
+               let restored = try? RasterImport.preservingCameraDisparity(in: final, from: data),
+               (try? hasCompatibleDepth(restored)) == true {
+                final = restored
+                retainedExactDisparity = true
+            } else if try !hasCompatibleDepth(final) {
+                throw StyleBatchError.invalidOutput
+            }
         }
         if nativeCapture {
             var outputHeadroom: Float = 1
@@ -623,7 +633,7 @@ final class CameraStyleRendering {
             }
             NativeLabLog.write(["stage":"native_still_quality","mainCamera":mainCamera,"iso":iso,
                                 "noiseReductionLevel":noiseLevel,"skinMatteApplied":skin != nil,"skinMatteSource":skinSource,
-                                "retainedCaptureDepth":portraitDepth != nil,
+                                "retainedCaptureDepth":portraitDepth != nil, "retainedExactCameraDisparity":retainedExactDisparity,
                                 "liveSkinStrength":liveSkin?.strength ?? 0,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom,
                                 "hdrMethod":hdrMethod,"wideColorOutput":destinationSpace == wideDisplaySpace])

@@ -100,6 +100,60 @@ public enum RasterImport {
                                  meta: meta, payloads: [exifItem: exif]).stylePortData
     }
 
+    /// Reuse a single camera disparity item when the output retained its storage geometry,
+    /// decoder configuration and calibration. Other cases keep the encoder's oriented depth.
+    public static func preservingCameraDisparity(in heic: Data, from original: Data) throws -> Data? {
+        guard isHEIF(original) else { return nil }
+        let source = original.stylePortBytes
+        let output = heic.stylePortBytes
+        let before = try HEIF.discover(source)
+        let after = try HEIF.discover(output)
+        func disparity(in graph: HEIF.Discovery) -> Int? {
+            let items = graph.references.filter { $0.type == "auxl" && $0.to == [graph.primary] }.map(\.from).filter {
+                graph.infos[$0]?.type == "hvc1" && HEIF.auxiliaryURI(graph.properties, itemID: $0) == HEIF.depthURI
+            }
+            return items.count == 1 ? items.first : nil
+        }
+        guard let sourceDepth = disparity(in: before), let outputDepth = disparity(in: after),
+              let location = after.locations.items[outputDepth], location.constructionMethod == 0,
+              location.extents.count == 1,
+              HEIF.dimensions(before.properties, itemID: before.primary) == HEIF.dimensions(after.properties, itemID: after.primary)
+        else { return nil }
+
+        for (bytes, graph, depth) in [(source, before, sourceDepth), (output, after, outputDepth)] {
+            for item in [graph.primary, depth] {
+                guard try HEIF.rotationAngle(bytes, table: graph.properties, itemID: item) == 0,
+                      try HEIF.mirrorAxis(bytes, table: graph.properties, itemID: item) == nil else { return nil }
+            }
+        }
+        for property in ["clap", "pasp"] {
+            guard try HEIF.propertyBytes(source, table: before.properties, itemID: before.primary, type: property)
+                == HEIF.propertyBytes(output, table: after.properties, itemID: after.primary, type: property) else { return nil }
+        }
+        func decoderProperties(_ bytes: Bytes, graph: HEIF.Discovery, item: Int) throws -> [Bytes] {
+            try HEIF.associatedProperties(bytes, table: graph.properties, itemID: item)
+                .filter { $0.property.type != "irot" }
+                .map(\.bytes).sorted { $0.lexicographicallyPrecedes($1) }
+        }
+        func sidecars(_ bytes: Bytes, graph: HEIF.Discovery, item: Int) throws -> [Bytes] {
+            try graph.references.filter { $0.type == "cdsc" && $0.to.contains(item) }
+                .map { try HEIF.extractItem(bytes, locations: graph.locations, itemID: $0.from) }
+                .sorted { $0.lexicographicallyPrecedes($1) }
+        }
+        guard HEIF.property(before.properties, itemID: sourceDepth, type: "hvcC") != nil,
+              try decoderProperties(source, graph: before, item: sourceDepth) == decoderProperties(output, graph: after, item: outputDepth),
+              try sidecars(source, graph: before, item: sourceDepth) == sidecars(output, graph: after, item: outputDepth)
+        else { return nil }
+
+        let originalDepth = try HEIF.extractItem(source, locations: before.locations, itemID: sourceDepth)
+        if try HEIF.extractItem(output, locations: after.locations, itemID: outputDepth) == originalDepth { return heic }
+        let fileType = try topBox(output, type: "ftyp")
+        let meta = try HEIF.styleGraphMeta(byteSlice(output, after.meta.offset, after.meta.size),
+                                          discovery: after, needsInlineItems: false)
+        return try Graft.rebuild(output, discovery: after, ftyp: byteSlice(output, 0, fileType.size),
+                                 meta: meta, payloads: [outputDepth: originalDepth]).stylePortData
+    }
+
     /// A picture the porter can't take as it is (JPEG, PNG, a screenshot, a HEIC from another
     /// phone) converted to an iPhone-shaped HEIC; nil when it is already a HEIC the porter takes.
     /// Shared by the app and the Share extension, each deciding itself whether Any Image is on.
