@@ -705,12 +705,40 @@ static NSMutableData *PNIComponents(CIContext *context, CIImage *image, CGSize s
     return data;
 }
 
+static NSData *PNICaptureLightMapPreview(CIContext *context, NSData *pixels, CGSize size, CGColorSpaceRef space) {
+    const CGFloat gridSide = 32;
+    CIImage *image = [CIImage imageWithBitmapData:pixels bytesPerRow:(size_t)size.width*8 size:size
+                                        format:kCIFormatRGBA16 colorSpace:space];
+    CIImage *scaled = [image imageByApplyingFilter:@"CILanczosScaleTransform" withInputParameters:@{
+        kCIInputScaleKey:@(gridSide / size.height), @"inputAspectRatio":@(size.height / size.width)
+    }];
+    if (!scaled || fabs(scaled.extent.size.width - gridSide) > 0.01 ||
+                   fabs(scaled.extent.size.height - gridSide) > 0.01) return nil;
+    scaled = [scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(-scaled.extent.origin.x, -scaled.extent.origin.y)];
+    scaled = [scaled imageByCroppingToRect:CGRectMake(0, 0, gridSide, gridSide)];
+    CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!sRGB) return nil;
+    @try {
+        return [context PNGRepresentationOfImage:scaled format:kCIFormatRGBA8 colorSpace:sRGB options:@{}];
+    } @finally {
+        CGColorSpaceRelease(sRGB);
+    }
+}
+
 static CIImage *PNIResidualMap(CIContext *context, CIImage *source, CIImage *predicted,
-                               CGRect bounds, CGColorSpaceRef display, CGColorSpaceRef linear) {
+                               CGRect bounds, CGColorSpaceRef display, CGColorSpaceRef linear,
+                               NSData **lightMapPreview) {
     CGFloat scale = MIN(1.0, 1280.0 / MAX(bounds.size.width, bounds.size.height));
     CGSize size = CGSizeMake(round(bounds.size.width*scale), round(bounds.size.height*scale));
     NSMutableData *base = PNIComponents(context, source, size, display);
     NSData *other = PNIComponents(context, predicted, size, display);
+    if (lightMapPreview) {
+        @try {
+            *lightMapPreview = PNICaptureLightMapPreview(context, base, size, display);
+        } @catch (NSException *exception) {
+            *lightMapPreview = nil;
+        }
+    }
     uint16_t *output = base.mutableBytes;
     const uint16_t *prediction = other.bytes;
     for (size_t p = 0; p < base.length / sizeof(uint16_t); p += 4) {
@@ -872,7 +900,9 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
             if (!restored) { result[@"reason"] = error.localizedDescription ?: @"Photos reverse returned no image"; return result; }
             if (capture) {
                 // The reverse kernel adds twice the centered residual to perceptual RGB.
-                CIImage *map = PNIResidualMap(context, original, [restored imageByCroppingToRect:bounds], bounds, rgb, linear);
+                NSData * __autoreleasing lightMapPreview = nil;
+                CIImage *map = PNIResidualMap(context, original, [restored imageByCroppingToRect:bounds], bounds, rgb, linear,
+                    [inputs[@"includeLightMapPreview"] boolValue] ? &lightMapPreview : NULL);
                 if (orientation > 1) {
                     int inverse = orientation == 6 ? 8 : (orientation == 8 ? 6 : orientation);
                     map = [map imageByApplyingOrientation:inverse];
@@ -897,6 +927,7 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
                     result[@"reason"] = @"Encoded reversal did not recover the camera image"; return result;
                 }
                 result[@"deltaHEIF"] = encoded;
+                if (lightMapPreview) result[@"lightMapPreview"] = lightMapPreview;
                 return result;
             }
             NSData *output = [context PNGRepresentationOfImage:[restored imageByCroppingToRect:bounds] format:kCIFormatRGBA8
@@ -968,9 +999,11 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
     }
 }
 
-+ (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size orientation:(NSInteger)orientation {
++ (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size
+                                        orientation:(NSInteger)orientation includeLightMapPreview:(BOOL)includePreview {
     return PNIPhotoReverse(@{@"capture":@YES, @"learn":@YES, @"mapSize":[NSValue valueWithCGSize:size],
-        @"orientation":@(orientation), @"originalImage":original, @"styledImage":styled});
+        @"orientation":@(orientation), @"includeLightMapPreview":@(includePreview),
+        @"originalImage":original, @"styledImage":styled});
 }
 + (NSDictionary<NSString *, id> *)learnMovieFrameFrom:(CVPixelBufferRef)source styled:(CVPixelBufferRef)styled {
     @autoreleasepool {

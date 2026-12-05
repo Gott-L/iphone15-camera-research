@@ -34,7 +34,7 @@ public struct CapturedPhotoStyle: Sendable {
 public struct StylePortOptions: Sendable {
     public var captureStyle: CapturedPhotoStyle? = nil
     public var captureReversal: (coefficients: Data, deltaHEIF: Data)? = nil
-    public var nativeCaptureLightMapSource: Data? = nil
+    public var nativeCaptureLightMapSource: (image: Data, renderedPreview: Data?)? = nil
 
     fileprivate func makerNote(for profile: DonorProfile) throws -> Bytes {
         guard let captureStyle else { return profile.makerNote54 }
@@ -96,7 +96,8 @@ public struct StylePortReport: Sendable {
     public var decodedForPalette: Bool
     public var sceneStatistics: [String]
     public var lightMaps: [String]
-    public var calibratedCaptureLightMap = false
+    public var captureLightMapInput: String?
+    public var calibratedCaptureLightMap: Bool { captureLightMapInput != nil }
     public var transplantedMattes: [String]
     public var addedMattes: [String]
     public var neutralizedMattes: [String]
@@ -370,11 +371,13 @@ extension StylePorter {
                     )
                     let maps = StyleMaps.buildLightMaps(from: StyleMaps.linearLuma(fromRGB: rgb))
                     var c = maps.0
-                    var calibrated = false
+                    var calibrationInput: String?
                     if let native = options.nativeCaptureLightMapSource, options.captureReversal != nil {
                         do {
-                            c = try NativeImageAnalyzer.captureLightMap(from: native.stylePortBytes, matching: targetBytes)
-                            calibrated = true
+                            let calibrated = try NativeImageAnalyzer.captureLightMap(from: native.image.stylePortBytes,
+                                matching: targetBytes, renderedPreview: native.renderedPreview?.stylePortBytes)
+                            c = calibrated.map
+                            calibrationInput = calibrated.reusedPreview ? "capture-render" : "full-heif"
                         } catch {
                             report.warnings.append("Capture light map calibration failed: " + error.localizedDescription)
                         }
@@ -382,7 +385,7 @@ extension StylePorter {
                     let changed = try BinaryPlist.applyLightMaps(to: styles, c: c, d: maps.1)
                     styles = changed.0
                     report.lightMaps = changed.1
-                    report.calibratedCaptureLightMap = calibrated && changed.1.contains("c")
+                    if changed.1.contains("c") { report.captureLightMapInput = calibrationInput }
                 } catch {
                     report.warnings.append(
                         "Light-map analysis failed; flat maps were kept: "

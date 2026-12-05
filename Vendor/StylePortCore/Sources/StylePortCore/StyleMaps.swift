@@ -125,7 +125,8 @@ enum StyleMaps {
 }
 
 enum NativeImageAnalyzer {
-    static func captureLightMap(from original: Bytes, matching target: Bytes) throws -> Bytes {
+    static func captureLightMap(from original: Bytes, matching target: Bytes,
+                                renderedPreview: Bytes?) throws -> (map: Bytes, reusedPreview: Bool) {
         let source = try HEIF.discover(original)
         let destination = try HEIF.discover(target)
         let sourceSize = HEIF.dimensions(source.properties, itemID: source.primary)
@@ -160,16 +161,18 @@ enum NativeImageAnalyzer {
             default: return position
             }
         }
-        let grid = try rgb(from: original, width: size, height: size)
+        let previewGrid = renderedPreview.flatMap { try? rgb(from: $0, width: size, height: size) }
+        let grid = try previewGrid ?? rgb(from: original, width: size, height: size)
         let storedRows = (0 ..< size * size).flatMap { cell -> ArraySlice<UInt8> in
             let destinationCell = (x: cell % size, y: cell / size)
             let displayCell = rotate(mirror(destinationCell, axis: destinationOrientation.mirror), by: destinationOrientation.turns)
-            let sourceCell = mirror(rotate(displayCell, by: -sourceOrientation.turns), axis: sourceOrientation.mirror)
+            let sourceCell = previewGrid != nil ? displayCell :
+                mirror(rotate(displayCell, by: -sourceOrientation.turns), axis: sourceOrientation.mirror)
             // The bitmap decode returns the bottom row first. HEIF light maps use stored image row order.
             let offset = ((last - sourceCell.y) * size + sourceCell.x) * 3
             return grid[offset ..< offset + 3]
         }
-        return StyleMaps.calibratedCaptureMap(fromRGB: storedRows)
+        return (StyleMaps.calibratedCaptureMap(fromRGB: storedRows), previewGrid != nil)
     }
 
     /// The photo's embedded thumbnail as a one-item HEIC, or nil without one. Its irot/imir

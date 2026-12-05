@@ -181,12 +181,15 @@ enum StyleBatchConversion {
                    let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 {
                     let size = StylePorter.captureDeltaSize(width: width, height: height)
                     let generated = PaletteNativeInputProbe.captureReversal(original: unstyledCapture, styled: input,
-                        mapSize: CGSize(width: size.0, height: size.1), orientation: properties[kCGImagePropertyOrientation] as? Int ?? 1)
+                        mapSize: CGSize(width: size.0, height: size.1), orientation: properties[kCGImagePropertyOrientation] as? Int ?? 1,
+                        includeLightMapPreview: calibrateCaptureLightMap)
                     reversalEvent["sourceErrorRGB8"] = generated["sourceErrorRGB8"]
                     reversalEvent["reversalErrorRGB8"] = generated["reversalErrorRGB8"]
                     if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {
                         options.captureReversal = (coeff, delta)
-                        if calibrateCaptureLightMap { options.nativeCaptureLightMapSource = unstyledCapture }
+                        if calibrateCaptureLightMap {
+                            options.nativeCaptureLightMapSource = (unstyledCapture, generated["lightMapPreview"] as? Data)
+                        }
                         reversalEvent["coefficientSHA256"] = SystemPhotos.hash(coeff)
                         reversalEvent["deltaHEIFBytes"] = delta.count
                         reversalEvent["mapSize"] = [size.0, size.1]
@@ -218,6 +221,7 @@ enum StyleBatchConversion {
                 reversalEvent["written"] = options.captureReversal != nil
                 reversalEvent["calibratedLightMapRequested"] = calibrateCaptureLightMap
                 reversalEvent["calibratedLightMapWritten"] = result.report.calibratedCaptureLightMap
+                reversalEvent["calibratedLightMapInput"] = result.report.captureLightMapInput
                 reversalEvent["stylePortSeconds"] = ProcessInfo.processInfo.systemUptime - portStarted
                 reversalEvent["outputSHA256"] = SystemPhotos.hash(result.data)
                 NativeLabLog.write(reversalEvent)
