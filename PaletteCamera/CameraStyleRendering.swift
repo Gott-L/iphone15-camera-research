@@ -413,7 +413,8 @@ final class CameraStyleRendering {
     func still(_ data: Data, selection: CameraStyleSelection, nativeCapture: Bool = false,
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
                liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil,
-               reuseNativeProcessing: Bool = false, tryCaptureGainMap: Bool = false) throws -> Data {
+               reuseNativeProcessing: Bool = false, tryCaptureGainMap: Bool = false,
+               requireGainMapStrategy: Bool = false) throws -> Data {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -625,6 +626,10 @@ final class CameraStyleRendering {
                                 "liveSkinStrength":liveSkin?.strength ?? 0,
                                 "originalHDRHeadroom":originalHeadroom,"renderedHDRHeadroom":outputHeadroom,
                                 "hdrMethod":hdrMethod,"wideColorOutput":destinationSpace == wideDisplaySpace])
+        }
+        if requireGainMapStrategy {
+            let expected = tryCaptureGainMap ? "styled-with-original-gain-map" : "styled-with-capture-gain"
+            guard hdrMethod == expected else { throw StyleBatchError.invalidOutput }
         }
         return final
     }
