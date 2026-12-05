@@ -44,7 +44,7 @@ final class CaptureModel: ObservableObject {
                     if let cameraStyle, !cameraStyle.isNeutral, pairedVideoURL == nil {
                         do {
                             let rendered = try await Task.detached(priority: .userInitiated) {
-                                try CameraStyleRendering().still(data, selection: cameraStyle)
+                                try CameraStyleRendering().still(data, selection: cameraStyle).data
                             }.value
                             identifier = try await SystemPhotosStyleBatch.shared.saveStyledCameraCapture(original: data, copy: rendered)
                             thumbnailInput = rendered

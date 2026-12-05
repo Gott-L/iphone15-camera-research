@@ -414,7 +414,7 @@ final class CameraStyleRendering {
                mainCamera: Bool = false, skinMatte: CIImage? = nil, matchLiveMotion: Bool = false,
                liveSkin: LiveSkinProtection? = nil, fusion: NativeHDRFusion.Result? = nil,
                reuseNativeProcessing: Bool = false, tryCaptureGainMap: Bool = false,
-               requireGainMapStrategy: Bool = false) throws -> Data {
+               requireGainMapStrategy: Bool = false) throws -> (data: Data, protectedSkin: Bool) {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
             throw StyleRenderError.renderFailed
         }
@@ -442,7 +442,7 @@ final class CameraStyleRendering {
            StylePorter.eligibility(of: data, allowSDR: true, preservePhotoGraph: true) == .port {
             // Keep the camera's disparity calibration, simulated aperture, and rendering metadata together.
             NativeLabLog.write(["stage":"native_portrait_graph_preserved","iso":iso,"liveCover":matchLiveMotion])
-            return data
+            return (data, false)
         }
         var skin: CIImage?
         var skinSource = "none"
@@ -631,7 +631,7 @@ final class CameraStyleRendering {
             let expected = tryCaptureGainMap ? "styled-with-original-gain-map" : "styled-with-capture-gain"
             guard hdrMethod == expected else { throw StyleBatchError.invalidOutput }
         }
-        return final
+        return (final, skin != nil)
     }
 
     private func grade(_ image: CIImage, selection: CameraStyleSelection, liveSkin: LiveSkinProtection?,

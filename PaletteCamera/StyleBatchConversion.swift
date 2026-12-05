@@ -125,7 +125,8 @@ enum StyleBatchConversion {
     }
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
                         preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil,
-                        unstyledCapture:Data?=nil, calibrateCaptureLightMap:Bool=false, sample:String="") throws -> StyleBatchOutput {
+                        unstyledCapture:Data?=nil, calibrateCaptureLightMap:Bool=false,
+                        increaseLightMapHighlights:Bool=false, sample:String="") throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -188,7 +189,8 @@ enum StyleBatchConversion {
                     if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {
                         options.captureReversal = (coeff, delta)
                         if calibrateCaptureLightMap {
-                            options.nativeCaptureLightMapSource = (unstyledCapture, generated["lightMapPreview"] as? Data)
+                            options.nativeCaptureLightMapSource = (unstyledCapture, generated["lightMapPreview"] as? Data,
+                                                                  increaseLightMapHighlights)
                         }
                         reversalEvent["coefficientSHA256"] = SystemPhotos.hash(coeff)
                         reversalEvent["deltaHEIFBytes"] = delta.count
@@ -222,6 +224,7 @@ enum StyleBatchConversion {
                 reversalEvent["calibratedLightMapRequested"] = calibrateCaptureLightMap
                 reversalEvent["calibratedLightMapWritten"] = result.report.calibratedCaptureLightMap
                 reversalEvent["calibratedLightMapInput"] = result.report.captureLightMapInput
+                reversalEvent["calibratedLightMapHighlightsIncreased"] = result.report.calibratedCaptureLightMap && increaseLightMapHighlights
                 reversalEvent["stylePortSeconds"] = ProcessInfo.processInfo.systemUptime - portStarted
                 reversalEvent["outputSHA256"] = SystemPhotos.hash(result.data)
                 NativeLabLog.write(reversalEvent)

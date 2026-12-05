@@ -108,7 +108,7 @@ enum StyleMaps {
 
     /// Lab estimate from perceptual luma at the centers of 32 equal-width bins.
     /// Measured from four paired iPhone 15 captures with the Photos editor set to Standard.
-    static func calibratedCaptureMap(fromRGB rgb: Bytes) -> Bytes {
+    static func calibratedCaptureMap(fromRGB rgb: Bytes, increaseHighlights: Bool) -> Bytes {
         let knots = [0.040741, 0.040741, 0.040741, 0.040741, 0.044418, 0.073456, 0.093750, 0.122437,
                      0.152100, 0.173340, 0.203369, 0.241577, 0.285400, 0.331055, 0.381592, 0.431274,
                      0.478027, 0.500000]
@@ -118,7 +118,12 @@ enum StyleMaps {
             let position = min(Double(knots.count - 1), max(0, 32 * luma - 0.5))
             let low = Int(position)
             let high = min(low + 1, knots.count - 1)
-            return knots[low] + (position - Double(low)) * (knots[high] - knots[low])
+            let calibrated = knots[low] + (position - Double(low)) * (knots[high] - knots[low])
+            guard increaseHighlights else { return calibrated }
+            // Use the measured correction above the bright midtones. The portrait path
+            // keeps the earlier map because its replays already had darker highlights.
+            let highlightWeight = min(1, max(0, (luma - 0.55) / 0.30))
+            return min(1, calibrated + 0.50 * highlightWeight)
         }
         return packFloat16LittleEndian(values)
     }
@@ -126,7 +131,7 @@ enum StyleMaps {
 
 enum NativeImageAnalyzer {
     static func captureLightMap(from original: Bytes, matching target: Bytes,
-                                renderedPreview: Bytes?) throws -> (map: Bytes, reusedPreview: Bool) {
+                                renderedPreview: Bytes?, increaseHighlights: Bool) throws -> (map: Bytes, reusedPreview: Bool) {
         let source = try HEIF.discover(original)
         let destination = try HEIF.discover(target)
         let sourceSize = HEIF.dimensions(source.properties, itemID: source.primary)
@@ -172,7 +177,7 @@ enum NativeImageAnalyzer {
             let offset = ((last - sourceCell.y) * size + sourceCell.x) * 3
             return grid[offset ..< offset + 3]
         }
-        return (StyleMaps.calibratedCaptureMap(fromRGB: storedRows), previewGrid != nil)
+        return (StyleMaps.calibratedCaptureMap(fromRGB: storedRows, increaseHighlights: increaseHighlights), previewGrid != nil)
     }
 
     /// The photo's embedded thumbnail as a one-item HEIC, or nil without one. Its irot/imir

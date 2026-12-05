@@ -34,7 +34,7 @@ public struct CapturedPhotoStyle: Sendable {
 public struct StylePortOptions: Sendable {
     public var captureStyle: CapturedPhotoStyle? = nil
     public var captureReversal: (coefficients: Data, deltaHEIF: Data)? = nil
-    public var nativeCaptureLightMapSource: (image: Data, renderedPreview: Data?)? = nil
+    public var nativeCaptureLightMapSource: (image: Data, renderedPreview: Data?, increaseHighlights: Bool)? = nil
 
     fileprivate func makerNote(for profile: DonorProfile) throws -> Bytes {
         guard let captureStyle else { return profile.makerNote54 }
@@ -375,7 +375,8 @@ extension StylePorter {
                     if let native = options.nativeCaptureLightMapSource, options.captureReversal != nil {
                         do {
                             let calibrated = try NativeImageAnalyzer.captureLightMap(from: native.image.stylePortBytes,
-                                matching: targetBytes, renderedPreview: native.renderedPreview?.stylePortBytes)
+                                matching: targetBytes, renderedPreview: native.renderedPreview?.stylePortBytes,
+                                increaseHighlights: native.increaseHighlights)
                             c = calibrated.map
                             calibrationInput = calibrated.reusedPreview ? "capture-render" : "full-heif"
                         } catch {
