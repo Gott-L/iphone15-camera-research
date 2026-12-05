@@ -142,7 +142,12 @@ enum NativeImageAnalyzer {
             throw StylePortError.invalidData("The native and styled captures have different stored geometry.")
         }
         let grid = try rgb(from: original, width: StyleMaps.lightMapSize, height: StyleMaps.lightMapSize)
-        return StyleMaps.calibratedCaptureMap(fromRGB: grid)
+        // The bitmap decoder returns the bottom row first. The measured capture map uses stored image row order.
+        let rowBytes = StyleMaps.lightMapSize * 3
+        let storedRows = stride(from: grid.count - rowBytes, through: 0, by: -rowBytes).flatMap { offset in
+            grid[offset ..< offset + rowBytes]
+        }
+        return StyleMaps.calibratedCaptureMap(fromRGB: storedRows)
     }
 
     /// The photo's embedded thumbnail as a one-item HEIC, or nil without one. Its irot/imir
