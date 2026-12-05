@@ -387,6 +387,10 @@ struct NativeCameraLab: View {
                     let identifier = try await SystemPhotos.savePhoto(photo, filename: filename, pairedVideo: output)
                     result["filename"] = filename
                     if let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+                        result["assetToken"] = SystemPhotos.token(identifier)
+                        if let created = asset.creationDate {
+                            result["assetCreatedAt"] = ISO8601DateFormatter().string(from: created)
+                        }
                         result["isLiveInPhotos"] = asset.mediaSubtypes.contains(.photoLive)
                         result["playableFromPhotos"] = await SystemPhotos.livePhoto(asset) != nil
                     }
@@ -410,8 +414,16 @@ struct NativeCameraLab: View {
         do {
             guard let stamp = command["capturedAt"].flatMap(ISO8601DateFormatter().date(from:)),
                   let token = command["assetToken"], let capture = command["filename"],
-                  capture.hasPrefix("PaletteStyleCapture-"), URL(fileURLWithPath:capture).lastPathComponent == capture
+                  URL(fileURLWithPath:capture).lastPathComponent == capture
             else { throw StyleBatchError.invalidOutput }
+            if let trial = command["liveTrialSource"] {
+                guard let source = UUID(uuidString: trial), let variant = command["liveTrialVariant"],
+                      ["baseline", "bypass-on", "bypass-off"].contains(variant),
+                      capture == "PaletteLiveStyle-\(source.uuidString)-\(variant).heic"
+                else { throw StyleBatchError.invalidOutput }
+            } else if !capture.hasPrefix("PaletteStyleCapture-") {
+                throw StyleBatchError.invalidOutput
+            }
             let query = PHFetchOptions()
             query.predicate = NSPredicate(format:"creationDate >= %@ AND creationDate <= %@",
                 stamp.addingTimeInterval(-180) as NSDate, stamp.addingTimeInterval(180) as NSDate)
