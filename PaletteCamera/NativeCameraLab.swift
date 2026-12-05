@@ -1566,15 +1566,17 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             color: look.color, intensity: look.intensity) : nil
                         func prepareStill(forLive: Bool, keySkin: LiveSkinProtection? = nil, hasLiveFaces: Bool = false,
                                           useCaptureGainMap: Bool) throws -> StyleBatchOutput {
-                            let rendered = nativeFirst && look.isNeutral ? (data: data, protectedSkin: false) : try renderer.still(
+                            var protectedSkin = false
+                            let rendered = nativeFirst && look.isNeutral ? data : try renderer.still(
                                 data, selection: look, nativeCapture: true, mainCamera: mainCamera, skinMatte: skin,
                                 matchLiveMotion: forLive, liveSkin: keySkin, reuseNativeProcessing: nativeFirst,
-                                tryCaptureGainMap: useCaptureGainMap, requireGainMapStrategy: sample?.compareGainMaps == true)
-                            return try StyleBatchConversion.convert(rendered.data, date: nil, livePhoto: forLive,
+                                tryCaptureGainMap: useCaptureGainMap, requireGainMapStrategy: sample?.compareGainMaps == true,
+                                didApplySkinProtection: { protectedSkin = $0 })
+                            return try StyleBatchConversion.convert(rendered, date: nil, livePhoto: forLive,
                                 preservePhotoGraph: true, captureStyle: captureStyle,
                                 unstyledCapture: lab && nativeFirst && !look.isNeutral ? data : nil,
                                 calibrateCaptureLightMap: lab && sample?.tryCalibratedLightMap == true,
-                                increaseLightMapHighlights: !portrait && !hasLiveFaces && !rendered.protectedSkin,
+                                increaseLightMapHighlights: !portrait && !hasLiveFaces && !protectedSkin,
                                 sample: sample?.directory.lastPathComponent ?? "")
                         }
                         guard let movie, let root else {
@@ -1780,7 +1782,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                         let fusion = try NativeHDRFusion.render(frames)
                         let fused = try CameraStyleRendering().still(center.data, selection: look, nativeCapture: true,
                                                                     mainCamera: true, fusion: fusion)
-                        let styled = try StyleBatchConversion.convert(fused.data, date: nil, preservePhotoGraph: true)
+                        let styled = try StyleBatchConversion.convert(fused, date: nil, preservePhotoGraph: true)
                         guard styled.hdrPreserved else { throw NativeHDRFusion.Failure.gainMapEncoding }
                         NativeLabLog.write(["stage": "native_hdr_bracket_fusion", "cast": look.cast,
                             "frames": frames.map(\.summary), "result": "fused", "headroom": fusion.headroom,
