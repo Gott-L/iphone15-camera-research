@@ -35,6 +35,8 @@ struct NativeCameraLab: View {
     @State private var nativeLiveEnabled = false
     @State private var spatialPhotoRunning = false
     @State private var spatialPhotoStatus: String?
+    @State private var showSpatialViewfinder = false
+    @State private var spatialViewfinderCommand: String?
     @StateObject private var nativeLibrary = SystemPhotosModel()
     @State private var showSoftware = false
     @StateObject private var software = SoftwareStyleModel()
@@ -60,7 +62,7 @@ struct NativeCameraLab: View {
 
     @available(iOS 18, *)
     private func runSpatialPhoto(archive: UUID? = nil, commandID: String = "") {
-        guard supportsSpatialExperiment, !showNative, !showSoftware, !metadataAudit.running,
+        guard supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder, !metadataAudit.running,
               !nativeProcessor.running, !spatialPhotoRunning else { return }
         spatialPhotoRunning = true
         spatialPhotoStatus = nil
@@ -140,6 +142,9 @@ struct NativeCameraLab: View {
             }) {
                 nativeCameraScreen
             }
+            .fullScreenCover(isPresented: $showSpatialViewfinder, onDismiss: { spatialViewfinderCommand = nil }) {
+                if #available(iOS 18, *) { SpatialCaptureScreen(command: $spatialViewfinderCommand) }
+            }
             .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
         }
         .onDisappear {
@@ -170,12 +175,10 @@ struct NativeCameraLab: View {
             }
             if #available(iOS 18, *), supportsSpatialExperiment {
                 Section("空间照片实验") {
-                    Button("试拍空间照片") { runSpatialPhoto() }
+                    Button("打开空间照片取景") { showSpatialViewfinder = true }
                         .disabled(spatialPhotoRunning || metadataAudit.running || nativeProcessor.running)
                     if spatialPhotoRunning { ProgressView("正在拍摄和校正") }
                     if let spatialPhotoStatus { Text(spatialPhotoStatus).font(.caption) }
-                    Text("将后置双摄对准光线充足、纹理清楚的静止场景。校正通过后会保存到系统「照片」。")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section("本次运行证据") {
@@ -729,6 +732,15 @@ struct NativeCameraLab: View {
             }
         case "captureSpatialPhoto":
             if #available(iOS 18, *), onCameraExit == nil { runSpatialPhoto(commandID: id) }
+        case "openSpatialViewfinder":
+            if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
+               !showNative, !showSoftware, !spatialPhotoRunning, !metadataAudit.running, !nativeProcessor.running {
+                showSpatialViewfinder = true
+            }
+        case "captureFromSpatialViewfinder":
+            if showSpatialViewfinder { spatialViewfinderCommand = id }
+        case "closeSpatialViewfinder":
+            showSpatialViewfinder = false
         case "saveNativeStereoPairForVerification":
             if #available(iOS 18, *), onCameraExit == nil,
                let key = command["assetKey"], let pair = UUID(uuidString: key) {

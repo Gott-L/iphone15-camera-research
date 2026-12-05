@@ -7,8 +7,11 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
     static let shared = StereoStillCapture()
     private let queue = DispatchQueue(label: "local.palette.stereostill")
     private var session: AVCaptureSession?
+    private var output: AVCapturePhotoOutput?
     private var device: AVCaptureDevice?
     private var oldCorrection: Bool?
+    private var oldZoom: CGFloat?
+    private var viewfinderOwner: UUID?
     private var request: Int64?
     private var completion: ((Result<UUID, Error>) -> Void)?
     private var pictures = [String: AVCapturePhoto]()
@@ -19,18 +22,81 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         init(_ message: String) { errorDescription = message }
     }
 
-    func capture(completion: ((Result<UUID, Error>) -> Void)? = nil) {
+    struct Viewfinder {
+        let session: AVCaptureSession
+        let guide: [CGPoint]
+    }
+
+    func openViewfinder(_ owner: UUID) async throws -> Viewfinder {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard self.session == nil else {
+                    continuation.resume(throwing: Failure("双摄正在使用"))
+                    return
+                }
+                self.viewfinderOwner = owner
+                do {
+                    let session = try self.start(viewfinder: true)
+                    let lens = self.device?.activePrimaryConstituent?.deviceType
+                    let guide = lens == .builtInWideAngleCamera
+                        ? StereoRectification.latestViewfinderGuide(extrinsics: self.extrinsic) : []
+                    NativeLabLog.write(["stage": "spatial_viewfinder_session_started", "owner": owner.uuidString,
+                                        "primaryLens": lens?.rawValue ?? "", "guidePoints": guide.count])
+                    continuation.resume(returning: Viewfinder(session: session, guide: guide))
+                } catch {
+                    self.stop()
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func closeViewfinder(_ owner: UUID) {
         queue.async {
-            guard self.session == nil else {
+            guard self.viewfinderOwner == owner else { return }
+            self.viewfinderOwner = nil
+            if self.request == nil { self.stop() }
+            NativeLabLog.write(["stage": "spatial_viewfinder_session_closed", "owner": owner.uuidString,
+                                "stopped": self.session == nil])
+        }
+    }
+
+    func focus(at point: CGPoint, viewfinder owner: UUID) {
+        queue.async {
+            guard self.viewfinderOwner == owner, self.request == nil, let device = self.device,
+                  (0...1).contains(point.x), (0...1).contains(point.y),
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let focus = device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)
+            let exposure = device.isExposurePointOfInterestSupported && device.isExposureModeSupported(.continuousAutoExposure)
+            if focus {
+                device.focusPointOfInterest = point
+                device.focusMode = .continuousAutoFocus
+            }
+            if exposure {
+                device.exposurePointOfInterest = point
+                device.exposureMode = .continuousAutoExposure
+            }
+            NativeLabLog.write(["stage": "spatial_viewfinder_metered", "owner": owner.uuidString,
+                                "focus": focus, "exposure": exposure])
+        }
+    }
+
+    func capture(viewfinder owner: UUID? = nil, completion: ((Result<UUID, Error>) -> Void)? = nil) {
+        queue.async {
+            guard self.request == nil, owner == self.viewfinderOwner, owner != nil || self.session == nil else {
                 completion?(.failure(Failure("另一张双摄照片正在拍摄")))
                 return
             }
             self.completion = completion
-            do { try self.start() } catch { self.fail(error.localizedDescription) }
+            do {
+                if owner == nil { _ = try self.start(viewfinder: false) }
+                try self.scheduleShutter()
+            } catch { self.fail(error.localizedDescription) }
         }
     }
 
-    private func start() throws {
+    private func start(viewfinder: Bool) throws -> AVCaptureSession {
         let capture = AVCaptureSession()
         session = capture
         guard let dual = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back),
@@ -41,6 +107,7 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         device = dual
         let input = try AVCaptureDeviceInput(device: dual)
         let output = AVCapturePhotoOutput()
+        self.output = output
         capture.beginConfiguration()
         capture.sessionPreset = .photo
         guard capture.canAddInput(input) else { capture.commitConfiguration(); throw Failure("未能添加后置组合相机") }
@@ -51,12 +118,16 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         guard output.isVirtualDeviceConstituentPhotoDeliverySupported else { throw Failure("当前照片格式不提供独立镜头照片") }
         output.isVirtualDeviceConstituentPhotoDeliveryEnabled = true
         if output.isContentAwareDistortionCorrectionEnabled { output.isContentAwareDistortionCorrectionEnabled = false }
+        try dual.lockForConfiguration()
+        if viewfinder, let switchOver = dual.virtualDeviceSwitchOverVideoZoomFactors.first {
+            oldZoom = dual.videoZoomFactor
+            dual.videoZoomFactor = min(max(CGFloat(switchOver.doubleValue), dual.minAvailableVideoZoomFactor), dual.maxAvailableVideoZoomFactor)
+        }
         if dual.isGeometricDistortionCorrectionEnabled {
-            try dual.lockForConfiguration()
             oldCorrection = true
             dual.isGeometricDistortionCorrectionEnabled = false
-            dual.unlockForConfiguration()
         }
+        dual.unlockForConfiguration()
         guard let connection = output.connection(with: .video) else { throw Failure("缺少拍照连接") }
         if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
         let dims = dual.activeFormat.supportedMaxPhotoDimensions
@@ -70,21 +141,60 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
         }
         capture.startRunning()
         guard capture.isRunning, output.availablePhotoCodecTypes.contains(.jpeg) else { throw Failure("静态双摄未就绪") }
+        return capture
+    }
+
+    private func scheduleShutter() throws {
+        guard session?.isRunning == true, let output, let device,
+              let wide = device.constituentDevices.first(where: { $0.deviceType == .builtInWideAngleCamera }),
+              let ultra = device.constituentDevices.first(where: { $0.deviceType == .builtInUltraWideCamera })
+        else { throw Failure("静态双摄未就绪") }
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.maxPhotoDimensions = output.maxPhotoDimensions
         settings.virtualDeviceConstituentPhotoDeliveryEnabledDevices = [wide, ultra]
         settings.isCameraCalibrationDataDeliveryEnabled = output.isCameraCalibrationDataDeliverySupported
         diagnostics = ["calibrationRequested": settings.isCameraCalibrationDataDeliveryEnabled,
-                       "geometricCorrection": dual.isGeometricDistortionCorrectionEnabled,
+                       "geometricCorrection": device.isGeometricDistortionCorrectionEnabled,
                        "contentAwareCorrection": output.isContentAwareDistortionCorrectionEnabled]
         let id = settings.uniqueID
         request = id
-        queue.asyncAfter(deadline: .now() + 0.45) {
-            guard self.request == id else { return }
-            output.capturePhoto(with: settings, delegate: self)
+        if let owner = viewfinderOwner {
+            diagnostics["viewfinderOwner"] = owner.uuidString
+            waitForMetering(settings, deadline: .now() + .seconds(2))
+        } else {
+            queue.asyncAfter(deadline: .now() + 0.45) {
+                guard self.request == id else { return }
+                output.capturePhoto(with: settings, delegate: self)
+            }
         }
         queue.asyncAfter(deadline: .now() + 15) {
             if self.request == id { self.fail("独立镜头照片回调超时") }
+        }
+    }
+
+    func refreshGuide(_ owner: UUID) async -> [CGPoint] {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard self.viewfinderOwner == owner,
+                      self.device?.activePrimaryConstituent?.deviceType == .builtInWideAngleCamera else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                continuation.resume(returning: StereoRectification.latestViewfinderGuide(extrinsics: self.extrinsic))
+            }
+        }
+    }
+
+    private func waitForMetering(_ settings: AVCapturePhotoSettings, deadline: DispatchTime, stable: Bool = false) {
+        guard request == settings.uniqueID, let output, let device else { return }
+        let settled = !device.isAdjustingFocus && !device.isAdjustingExposure
+        if settled && stable || DispatchTime.now() >= deadline {
+            diagnostics["viewfinderMeteringSettled"] = settled && stable
+            output.capturePhoto(with: settings, delegate: self)
+        } else {
+            queue.asyncAfter(deadline: .now() + .milliseconds(100)) {
+                self.waitForMetering(settings, deadline: deadline, stable: settled)
+            }
         }
     }
 
@@ -162,17 +272,22 @@ final class StereoStillCapture: NSObject, AVCapturePhotoCaptureDelegate {
     private func finish(_ result: Result<UUID, Error>) {
         let completion = self.completion
         self.completion = nil
-        stop()
+        request = nil
+        pictures = [:]
+        diagnostics = [:]
+        if viewfinderOwner == nil { stop() }
         completion?(result)
     }
 
     private func stop() {
         session?.stopRunning()
         session = nil
-        if let device, oldCorrection == true, (try? device.lockForConfiguration()) != nil {
-            device.isGeometricDistortionCorrectionEnabled = true
+        if let device, oldCorrection != nil || oldZoom != nil, (try? device.lockForConfiguration()) != nil {
+            if oldCorrection == true { device.isGeometricDistortionCorrectionEnabled = true }
+            if let oldZoom { device.videoZoomFactor = min(max(oldZoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor) }
             device.unlockForConfiguration()
         }
-        device = nil; oldCorrection = nil; request = nil; pictures = [:]; diagnostics = [:]; extrinsic = []
+        output = nil; device = nil; oldCorrection = nil; oldZoom = nil; viewfinderOwner = nil
+        request = nil; pictures = [:]; diagnostics = [:]; extrinsic = []
     }
 }

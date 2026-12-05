@@ -15,6 +15,13 @@ enum StereoRectification {
         let metrics: StereoAlignment.Metrics
     }
 
+    private struct Projection {
+        let lenses: [Lens]
+        let canvas: Canvas
+        let baseline: Double
+        let leftIndex: Int
+    }
+
     private struct Capture: Decodable {
         let pair: UUID
         let pairSkewMS: Double
@@ -117,6 +124,44 @@ enum StereoRectification {
     }
 
     static func rectify(pair id: UUID, at folder: URL) throws -> Result {
+        let projection = try prepare(pair: id, at: folder)
+        let canvas = projection.canvas
+        let left = try render(lens: projection.lenses[projection.leftIndex], canvas: canvas, in: folder)
+        let right = try render(lens: projection.lenses[1 - projection.leftIndex], canvas: canvas, in: folder)
+        let metrics = StereoAlignment.measure(left.gray, right.gray, width: canvas.width, height: canvas.height)
+        let c = canvas.center
+        return Result(left: left.image, right: right.image, baseline: projection.baseline,
+                      intrinsics: [canvas.focal, 0, c.x, 0, canvas.focal, c.y, 0, 0, 1], metrics: metrics)
+    }
+
+    static func latestViewfinderGuide(extrinsics: [Float]) -> [CGPoint] {
+        let stereo = URL.documentsDirectory.appending(path: "StereoPairs")
+        let folders = (try? FileManager.default.contentsOfDirectory(at: stereo,
+            includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? []
+        let ordered = folders.compactMap { folder -> (URL, Date)? in
+            guard let date = try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                  FileManager.default.fileExists(atPath: folder.appending(path: "photos-native-identifier.txt").path)
+            else { return nil }
+            return (folder, date)
+        }.sorted { $0.1 > $1.1 }
+        for (folder, _) in ordered {
+            guard let id = UUID(uuidString: folder.lastPathComponent),
+                  let projection = try? prepare(pair: id, at: folder, expectedExtrinsics: extrinsics) else { continue }
+            let canvas = projection.canvas
+            let wide = projection.lenses[0]
+            let x = Double(canvas.width - 1), y = Double(canvas.height - 1)
+            let corners = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)]
+            let points = corners.compactMap { x, y in
+                wide.sample(canvas.ray(x: x, y: y)).map {
+                    CGPoint(x: $0.x / Double(wide.frame.width - 1), y: $0.y / Double(wide.frame.height - 1))
+                }
+            }
+            if points.count == 4 { return points }
+        }
+        return []
+    }
+
+    private static func prepare(pair id: UUID, at folder: URL, expectedExtrinsics: [Float]? = nil) throws -> Projection {
         let capture = try JSONDecoder().decode(Capture.self, from: Data(contentsOf: folder.appending(path: "pair.json")))
         guard capture.pair == id, capture.frames.count == 2,
               let wide = capture.frames.first(where: { $0.lens == "wide" }),
@@ -126,6 +171,11 @@ enum StereoRectification {
               capture.wideToUltraColumnMajorMM.count == 12, capture.wideToUltraColumnMajorMM.allSatisfy(\.isFinite)
         else { throw Failure.calibration }
         let m = capture.wideToUltraColumnMajorMM
+        if let expectedExtrinsics {
+            guard expectedExtrinsics.count == m.count,
+                  zip(m, expectedExtrinsics).allSatisfy({ abs($0.0 - Double($0.1)) < 0.001 })
+            else { throw Failure.calibration }
+        }
         let rotation = simd_double3x3(columns: (SIMD3(m[0], m[1], m[2]), SIMD3(m[3], m[4], m[5]), SIMD3(m[6], m[7], m[8])))
         let gram = rotation.transpose * rotation
         let unit = matrix_identity_double3x3
@@ -154,13 +204,7 @@ enum StereoRectification {
         }
         guard low >= 40 else { throw Failure.overlap }
         let canvas = Canvas(width: 8 * low, height: 6 * low, focal: focal)
-        let leftIndex = signedBaseline < 0 ? 1 : 0
-        let left = try render(lens: lenses[leftIndex], canvas: canvas, in: folder)
-        let rightImage = try render(lens: lenses[1 - leftIndex], canvas: canvas, in: folder)
-        let metrics = StereoAlignment.measure(left.gray, rightImage.gray, width: canvas.width, height: canvas.height)
-        let c = canvas.center
-        return Result(left: left.image, right: rightImage.image, baseline: baseline,
-                      intrinsics: [focal, 0, c.x, 0, focal, c.y, 0, 0, 1], metrics: metrics)
+        return Projection(lenses: lenses, canvas: canvas, baseline: baseline, leftIndex: signedBaseline < 0 ? 1 : 0)
     }
 
     private static func render(lens: Lens, canvas: Canvas, in folder: URL) throws -> (image: CGImage, gray: [UInt8]) {

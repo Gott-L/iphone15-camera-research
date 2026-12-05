@@ -108,7 +108,7 @@ actor SpatialPhotoLibrary {
     }
 
     /// With no archive ID, a single shutter request owns the capture and its resulting save.
-    func captureAndSave(archive: UUID? = nil, commandID: String? = nil) async throws -> [String: Any] {
+    func captureAndSave(archive: UUID? = nil, viewfinder: UUID? = nil, commandID: String? = nil) async throws -> [String: Any] {
         guard !takingPhoto else { throw CaptureFailure.busy }
         takingPhoto = true
         defer { takingPhoto = false }
@@ -117,10 +117,11 @@ actor SpatialPhotoLibrary {
             pair = archive
         } else {
             pair = try await withCheckedThrowingContinuation { continuation in
-                StereoStillCapture.shared.capture { continuation.resume(with: $0) }
+                StereoStillCapture.shared.capture(viewfinder: viewfinder) { continuation.resume(with: $0) }
             }
         }
-        let context: [String: Any] = ["pair": pair.uuidString, "archivedCapture": archive != nil, "commandID": commandID ?? ""]
+        var context: [String: Any] = ["pair": pair.uuidString, "archivedCapture": archive != nil, "commandID": commandID ?? ""]
+        if let viewfinder { context["viewfinderOwner"] = viewfinder.uuidString }
         do {
             let rectified = try await Task.detached(priority: .userInitiated) { try SpatialPhotoEncoder.rectifyLabCapture(pair) }.value
             NativeLabLog.write(rectified.merging(context) { current, _ in current })
