@@ -56,14 +56,14 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             self.clipLength = length
             self.didFinish = didFinish
             do { try self.start() } catch { self.fail(error.localizedDescription); return }
-            let seconds = mode.writesClip ? 7 + 3 * length.rawValue : 10
+            let seconds = mode.writesClip ? (length == .three ? 20 : 10) : 10
             self.queue.asyncAfter(deadline: .now() + .seconds(seconds)) {
                 if self.requestID == id { self.fail("双摄未及时返回可用的同步帧") }
             }
         }
     }
 
-    private func start(preferFastUltra: Bool = false) throws {
+    private func start(maximumUltraFPS: Int = 30) throws {
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera],
                                                          mediaType: .video, position: .back)
         guard let wide = discovery.devices.first(where: { $0.deviceType == .builtInWideAngleCamera }),
@@ -90,22 +90,26 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                             $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= rate && $0.maxFrameRate >= rate }
                     }
                 }
-                let canOversample = preferFastUltra && device === ultra
-                let fast = canOversample ? formats(at: 60) : []
-                let rate: Int32 = fast.isEmpty ? 30 : 60
-                if device === ultra { ultraRate = Int(rate) }
-                let candidates = fast.isEmpty ? formats(at: 30) : fast
-                guard let format = candidates.min(by: {
-                    CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
-                        CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
-                }) else { throw Failure("镜头未提供适用的双摄视频格式") }
+                let rates = device === ultra ? [120, 60, 30].filter { $0 <= maximumUltraFPS } : [30]
+                var selected: (AVCaptureDevice.Format, Int)?
+                for rate in rates {
+                    if let format = formats(at: Double(rate)).min(by: {
+                        CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+                            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+                    }) {
+                        selected = (format, rate)
+                        break
+                    }
+                }
+                guard let (format, rate) = selected else { throw Failure("镜头未提供适用的双摄视频格式") }
+                if device === ultra { ultraRate = rate }
                 let input = try AVCaptureDeviceInput(device: device)
                 guard capture.canAddInput(input) else { throw Failure("无法添加双摄输入") }
                 capture.addInputWithNoConnections(input)
                 try device.lockForConfiguration()
                 previous.append((device, device.activeFormat, device.activeVideoMinFrameDuration, device.activeVideoMaxFrameDuration))
                 device.activeFormat = format
-                let duration = CMTime(value: 1, timescale: rate)
+                let duration = CMTime(value: 1, timescale: Int32(rate))
                 device.activeVideoMinFrameDuration = duration
                 device.activeVideoMaxFrameDuration = duration
                 device.unlockForConfiguration()
@@ -131,9 +135,10 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             if mode == .clipWithAudio { try attachMicrophone(to: capture) }
         } catch { capture.commitConfiguration(); throw error }
         capture.commitConfiguration()
-        if ultraRate == 60, capture.hardwareCost > 1 {
+        if ultraRate > 30, capture.hardwareCost > 1 {
+            let fallback = ultraRate == 120 ? 60 : 30
             releaseSession()
-            try start()
+            try start(maximumUltraFPS: fallback)
             return
         }
         guard capture.hardwareCost <= 1 else { throw Failure("所选双摄格式超出硬件预算") }
@@ -275,18 +280,36 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
 
     private func retryClipPhase() {
         rememberPhase()
-        guard phaseAttempts.count < 5 else {
+        let count = phaseAttempts.count
+        let isLong = clipLength == .three
+        guard count < (isLong ? 9 : 5), let id = requestID else {
             fail("多次启动后，双摄仍未达到空间视频的时间差要求")
             return
         }
         releaseSession()
         resetSamples()
+        if isLong {
+            // Avoid repeating the same restart phase. Alternate normal and faster
+            // ultra-wide sampling while retaining the 4 ms bound on every pair.
+            let offset = [11, 23, 7, 31][(count - 1) % 4]
+            let maximumRate = count.isMultiple(of: 2) ? 120 : 30
+            queue.asyncAfter(deadline: .now() + .milliseconds(offset)) {
+                guard self.requestID == id else { return }
+                self.restartClipPhase(maximumUltraFPS: maximumRate)
+            }
+        } else {
+            restartClipPhase(maximumUltraFPS: count >= 2 ? 60 : 30)
+        }
+    }
+
+    private func restartClipPhase(maximumUltraFPS: Int) {
         do {
-            try start(preferFastUltra: phaseAttempts.count >= 2)
+            try start(maximumUltraFPS: maximumUltraFPS)
         } catch {
-            guard ultraRate == 60 else { fail(error.localizedDescription); return }
+            guard ultraRate > 30 else { fail(error.localizedDescription); return }
+            let fallback = ultraRate == 120 ? 60 : 30
             releaseSession()
-            do { try start() } catch { fail(error.localizedDescription) }
+            restartClipPhase(maximumUltraFPS: fallback)
         }
     }
 

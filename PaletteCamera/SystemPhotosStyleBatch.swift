@@ -121,21 +121,31 @@ final class SystemPhotosStyleBatch:ObservableObject {
         return result
     }
 
-    func verifyNativePanorama() async throws -> [String: Any] {
+    func verifyNativeStill(panorama: Bool, since: Date? = nil, saveCopy: Bool = false) async throws -> [String: Any] {
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { throw PhotoStoreError.photosAccessDenied }
-        guard let album = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumPanoramas,
-            options: nil).firstObject else { return ["available": false] }
+        guard !saveCopy || since != nil else { throw PhotoStoreError.invalidRecord }
         let options = fetchOptions()
         options.includeHiddenAssets = false
-        let candidates = PHAsset.fetchAssets(in: album, options: options)
+        let candidates: PHFetchResult<PHAsset>
+        if panorama {
+            guard let album = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumPanoramas,
+                options: nil).firstObject else { return ["available": false] }
+            candidates = PHAsset.fetchAssets(in: album, options: options)
+        } else {
+            candidates = PHAsset.fetchAssets(with: options)
+        }
         for index in 0..<candidates.count {
             let source = candidates.object(at: index)
-            if !isOutput(source) {
-                var result = try await prepareSystemStill(source, saveCopy: false)
-                result["available"] = true
-                return result
+            if let since, (source.creationDate ?? .distantPast) < since { break }
+            guard !source.mediaSubtypes.contains(.photoLive), !source.mediaSubtypes.contains(.photoScreenshot),
+                  source.mediaSubtypes.contains(.photoPanorama) == panorama, !isOutput(source) else { continue }
+            var result = try await prepareSystemStill(source, saveCopy: saveCopy)
+            result["available"] = true
+            if let date = source.creationDate {
+                result["sourceCaptureTime"] = ISO8601DateFormatter().string(from: date)
             }
+            return result
         }
         return ["available": false]
     }

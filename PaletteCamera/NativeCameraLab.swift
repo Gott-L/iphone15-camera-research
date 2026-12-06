@@ -881,12 +881,18 @@ struct NativeCameraLab: View {
                [.cinematic, .stabilized, .video].contains(mode) {
                 Task { await recordSpecialVideo(mode, command: id, save: command["save"] == "true") }
             }
-        case "verifyPanoramaStyle":
+        case "verifyPanoramaStyle", "verifyRecentStillStyle":
             if onCameraExit == nil {
                 Task {
-                    var receipt: [String: Any] = ["stage": "panorama_style_result", "commandID": id]
+                    let panorama = action == "verifyPanoramaStyle"
+                    let since = command["since"].flatMap(Double.init).flatMap {
+                        $0.isFinite ? Date(timeIntervalSince1970: $0) : nil
+                    }
+                    var receipt: [String: Any] = ["stage": panorama ? "panorama_style_result" : "recent_still_style_result",
+                                                  "commandID": id]
                     do {
-                        receipt.merge(try await SystemPhotosStyleBatch.shared.verifyNativePanorama()) { _, new in new }
+                        receipt.merge(try await SystemPhotosStyleBatch.shared.verifyNativeStill(
+                            panorama: panorama, since: since, saveCopy: command["save"] == "true")) { _, new in new }
                     } catch { receipt["error"] = error.localizedDescription }
                     log(receipt)
                 }
