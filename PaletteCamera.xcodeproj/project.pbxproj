@@ -962,7 +962,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "113";
+				"CURRENT_PROJECT_VERSION" = "114";
 			};
 			"name" = "Debug";
 		};
@@ -979,7 +979,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "113";
+				"CURRENT_PROJECT_VERSION" = "114";
 			};
 			"name" = "Release";
 		};
