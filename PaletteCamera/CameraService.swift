@@ -1173,6 +1173,19 @@ extension CameraService: AVCaptureFileOutputRecordingDelegate {
             self.recordingRequested = false
             let nsError = error as NSError?
             let finished = error == nil || (nsError?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
+            if self.selectedMode == .cinematic || self.selectedMode == .stabilized {
+                var outcome: [String: Any] = ["stage": "special_video_recording_finished",
+                    "mode": self.selectedMode.rawValue, "file": fileURL.lastPathComponent,
+                    "finished": finished]
+                let duration = output.recordedDuration.seconds
+                if duration.isFinite { outcome["reportedDuration"] = duration }
+                if let nsError {
+                    outcome["errorDomain"] = nsError.domain
+                    outcome["errorCode"] = nsError.code
+                    outcome["error"] = nsError.localizedDescription
+                }
+                NativeLabLog.write(outcome)
+            }
             self.publish {
                 $0.isPreparingRecording = false; $0.isRecording = false; $0.recordingStarted = nil
                 if finished {

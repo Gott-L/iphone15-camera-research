@@ -38,6 +38,7 @@ struct NativeCameraLab: View {
     @State private var spatialVideoRecording = false
     @State private var spatialVideoStatus: String?
     @State private var specialVideoRecording = false
+    @State private var specialVideoCamera: CameraService?
     @State private var showSpatialViewfinder = false
     @State private var spatialViewfinderCommand: String?
     @StateObject private var nativeLibrary = SystemPhotosModel()
@@ -75,9 +76,15 @@ struct NativeCameraLab: View {
         }
         specialVideoRecording = true
         let camera = CameraService()
+        specialVideoCamera = camera
         var file: URL?
         camera.onMovie = { file = $0 }
-        defer { camera.stop(); specialVideoRecording = false; log(result) }
+        defer {
+            camera.stop()
+            specialVideoCamera = nil
+            specialVideoRecording = false
+            log(result)
+        }
         do {
             camera.setMode(mode)
             camera.start()
@@ -87,15 +94,17 @@ struct NativeCameraLab: View {
                 try await Task.sleep(for: .milliseconds(100))
             }
             guard camera.isRunning, camera.mode == mode else { throw MovieCaptureError.unavailable }
+            if mode == .cinematic { try await Task.sleep(for: .milliseconds(700)) }
             camera.toggleRecording()
             deadline = clock.now + .seconds(6)
             while !camera.isRecording, camera.errorMessage == nil, clock.now < deadline {
                 try await Task.sleep(for: .milliseconds(100))
             }
             guard camera.isRecording else { throw MovieCaptureError.unavailable }
-            try await Task.sleep(for: .seconds(2))
+            let captureSeconds = mode == .cinematic ? 4 : 2
+            try await Task.sleep(for: .seconds(captureSeconds))
             camera.toggleRecording()
-            deadline = clock.now + .seconds(10)
+            deadline = clock.now + .seconds(mode == .cinematic ? 24 : 10)
             while file == nil, camera.errorMessage == nil, clock.now < deadline {
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -258,6 +267,16 @@ struct NativeCameraLab: View {
                 if #available(iOS 18, *) { SpatialCaptureScreen(command: $spatialViewfinderCommand) }
             }
             .sheet(isPresented: $showSoftware, onDismiss: { software.stop() }) { SoftwareStyleLab(model: software) }
+            .overlay {
+                if let camera = specialVideoCamera {
+                    VStack(spacing: 12) {
+                        CameraPreview(session: camera.session)
+                        Text("正在验证系统视频录制").padding(.bottom, 12)
+                    }
+                    .background(.black)
+                    .allowsHitTesting(false)
+                }
+            }
         }
         .onDisappear {
             metadataAudit.cancel()
