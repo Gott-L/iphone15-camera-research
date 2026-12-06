@@ -24,7 +24,6 @@ enum StereoAlignment {
 
     typealias Point = SIMD2<Int>
     private static let photoOffsets = [-4, -2, 0, 2, 4]
-    private static let videoOffsets = [-6, -4, -2, 0, 2, 4, 6]
 
     static func measure(_ left: [UInt8], _ right: [UInt8], width: Int, height: Int) -> Metrics {
         metrics(correspondences(left, right, width: width, height: height), width: width, height: height)
@@ -33,12 +32,11 @@ enum StereoAlignment {
     static func correspondences(_ left: [UInt8], _ right: [UInt8], width: Int, height: Int,
                                 video: Bool = false) -> [(Point, Point)] {
         let images = [blur(left, width: width, height: height), blur(right, width: width, height: height)]
-        let offsets = video ? videoOffsets : photoOffsets
-        let radius = offsets.last!
         let tile = video ? 10 : 36
         let horizontal = min(160, max(32, video ? width / 4 : width / 8))
-        let patch = offsets.flatMap { y in offsets.map { y * width + $0 } }
-        func reciprocal(_ from: Int, direction: Int) -> [(Point, Point)] {
+        func reciprocal(_ from: Int, direction: Int, offsets: [Int]) -> [(Point, Point)] {
+            let radius = offsets.last!
+            let patch = offsets.flatMap { y in offsets.map { y * width + $0 } }
             let points = corners(images[from], width: width, height: height, radius: radius, tileSize: tile, spacing: video ? 8 : 0)
             return images[from].withUnsafeBufferPointer { a in
                 images[1-from].withUnsafeBufferPointer { b in
@@ -53,19 +51,23 @@ enum StereoAlignment {
                 }
             }
         }
-        let forward = reciprocal(0, direction: video ? -1 : 0)
-        guard video else { return forward }
+        guard video else { return reciprocal(0, direction: 0, offsets: photoOffsets) }
         // After rectification, near objects have positive horizontal disparity.
         // Keep independent correspondences from both viewpoints.
-        let backward = reciprocal(1, direction: 1).map { ($0.1, $0.0) }
         var combined: [(Point, Point)] = []
         func notNear(_ a: Point, _ b: Point) -> Bool {
             let dx = a.x - b.x
             let dy = a.y - b.y
             return dx * dx + dy * dy >= 36
         }
-        for pair in forward + backward where combined.allSatisfy({ notNear(pair.0, $0.0) && notNear(pair.1, $0.1) }) {
-            combined.append(pair)
+        for radius in [6, 4, 8, 10] {
+            let offsets = Array(stride(from: -radius, through: radius, by: 2))
+            let forward = reciprocal(0, direction: -1, offsets: offsets)
+            let backward = reciprocal(1, direction: 1, offsets: offsets).map { ($0.1, $0.0) }
+            for pair in forward + backward where combined.allSatisfy({ notNear(pair.0, $0.0) && notNear(pair.1, $0.1) }) {
+                combined.append(pair)
+            }
+            if combined.count >= 30 { break }
         }
         return combined
     }
