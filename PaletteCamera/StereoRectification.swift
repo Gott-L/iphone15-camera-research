@@ -149,7 +149,7 @@ enum StereoRectification {
     }
 
     static func rectifyVideo(_ frames: [[VideoFrame]], extrinsics: [Double], at folder: URL) throws -> Video {
-        guard frames.count == 30 else { throw Failure.calibration }
+        guard SpatialClipLength.allCases.contains(where: { $0.frameCount == frames.count }) else { throw Failure.calibration }
         let calibration = try cameraBasis(extrinsics)
         var dimensions: [(Int, Int)]?
         var lastTimes: [Double]?

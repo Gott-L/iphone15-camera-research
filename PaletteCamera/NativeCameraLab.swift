@@ -122,9 +122,11 @@ struct NativeCameraLab: View {
         }
     }
 
-    private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false, saveToPhotos: Bool = false) {
+    private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false, saveToPhotos: Bool = false,
+                                   length: SpatialClipLength = .one) {
         guard supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder,
-              !metadataAudit.running, !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording else { return }
+              !metadataAudit.running, !nativeProcessor.running, !spatialPhotoRunning,
+              !spatialVideoRecording, !specialVideoRecording else { return }
         spatialVideoRecording = true
         spatialVideoStatus = nil
         Task {
@@ -150,7 +152,7 @@ struct NativeCameraLab: View {
                     return
                 }
             }
-            StereoPairCapture.shared.capture(mode: .clipWithAudio, id: id) { success in
+            StereoPairCapture.shared.capture(mode: .clipWithAudio, id: id, length: length) { success in
                 Task { @MainActor in
                     if success, saveToPhotos, #available(iOS 18, *) {
                         spatialVideoStatus = "正在校正双摄并写入空间视频"
@@ -291,8 +293,13 @@ struct NativeCameraLab: View {
                     if let spatialPhotoStatus { Text(spatialPhotoStatus).font(.caption) }
                 }
                 Section("空间视频实验") {
-                    Button("录制并保存 1 秒含原声的空间视频") { recordSpatialClip(mayPrompt: true, saveToPhotos: true) }
-                        .disabled(spatialPhotoRunning || spatialVideoRecording || metadataAudit.running || nativeProcessor.running)
+                    ForEach(SpatialClipLength.allCases, id: \.rawValue) { length in
+                        Button("录制并保存 \(length.rawValue) 秒含原声的空间视频") {
+                            recordSpatialClip(mayPrompt: true, saveToPhotos: true, length: length)
+                        }
+                        .disabled(spatialPhotoRunning || spatialVideoRecording || metadataAudit.running
+                                  || nativeProcessor.running || specialVideoRecording)
+                    }
                     if spatialVideoRecording { ProgressView("正在录制双摄和原声") }
                     if let spatialVideoStatus { Text(spatialVideoStatus).font(.caption) }
                 }
@@ -855,9 +862,20 @@ struct NativeCameraLab: View {
                [.cinematic, .stabilized, .video].contains(mode) {
                 Task { await recordSpecialVideo(mode, command: id, save: command["save"] == "true") }
             }
+        case "verifyPanoramaStyle":
+            if onCameraExit == nil {
+                Task {
+                    var receipt: [String: Any] = ["stage": "panorama_style_result", "commandID": id]
+                    do {
+                        receipt.merge(try await SystemPhotosStyleBatch.shared.verifyNativePanorama()) { _, new in new }
+                    } catch { receipt["error"] = error.localizedDescription }
+                    log(receipt)
+                }
+            }
         case "recordAndSaveSpatialClip":
             if #available(iOS 18, *), onCameraExit == nil, let token = UUID(uuidString: id) {
-                recordSpatialClip(id: token, saveToPhotos: true)
+                let length = command["seconds"].flatMap(Int.init).flatMap(SpatialClipLength.init(rawValue:)) ?? .one
+                recordSpatialClip(id: token, saveToPhotos: true, length: length)
             }
         case "assembleSpatialClip":
             if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment, !showNative, !showSoftware,

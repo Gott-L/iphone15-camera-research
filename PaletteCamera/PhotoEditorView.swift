@@ -104,6 +104,14 @@ struct PhotoEditorView: View {
     private var appleStyles: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("苹果风格（实验）", systemImage: "wand.and.stars").font(.headline)
+            if model.hasSystemStill {
+                Button { Task { await model.enableSystemStillStyles() } } label: {
+                    Label("让这张系统照片支持调色盘", systemImage: "paintpalette")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isWorking)
+            }
             Text("向原始 HEIC 的副本添加风格辅助数据，再交给系统“照片”编辑。此处的预览属于上方自定义风格，不代表苹果的原生成像效果。")
                 .font(.subheadline).foregroundStyle(.secondary)
             Toggle("允许 SDR 照片（实验）", isOn: $model.allowSDR)

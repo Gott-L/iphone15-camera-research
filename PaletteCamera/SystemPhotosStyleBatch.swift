@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ImageIO
 import Photos
 import PhotosUI
 import StylePortCore
@@ -66,6 +67,77 @@ final class SystemPhotosStyleBatch:ObservableObject {
                             "hiddenCount":hidden,"authorization":auth.rawValue,"currentOriginalsAlreadyStyled":originalReady,
                             "currentVisibleCopies":copyReady,"currentVisibleLivePairs":livePairs,
                             "unavailableRecordedCopies":unavailable,"currentUnconfirmed":remaining])
+    }
+
+    func prepareSystemStill(_ source: PHAsset, saveCopy: Bool) async throws -> [String: Any] {
+        guard !running, loadError == nil, source.mediaType == .image,
+              !source.mediaSubtypes.contains(.photoLive) else { throw PhotoStoreError.invalidRecord }
+        running = true
+        defer { running = false }
+        let panorama = source.mediaSubtypes.contains(.photoPanorama)
+        let key = StyleBatchLedger.key(identifier: source.localIdentifier, modified: source.modificationDate)
+        var result: [String: Any] = ["width": source.pixelWidth, "height": source.pixelHeight, "panorama": panorama,
+                                     "sourceToken": SystemPhotos.token(source.localIdentifier)]
+        let converted: Converted
+        do { converted = try await convert(source, live: false, schema: 16) }
+        catch StyleBatchError.alreadyCompatible {
+            result["alreadyCompatible"] = true
+            return result
+        }
+        defer { try? FileManager.default.removeItem(at: converted.root) }
+        guard let image = CGImageSourceCreateWithData(converted.photo as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              [width, height].sorted() == [source.pixelWidth, source.pixelHeight].sorted()
+        else { throw StyleBatchError.invalidOutput }
+        result["widthPreserved"] = true
+        result["hdrGainMapPreserved"] = converted.hdr
+        result["rasterConverted"] = converted.raster
+        result["bytes"] = converted.photo.count
+        if saveCopy {
+            let album = try await ensureAlbum()
+            let recorded = ledger.receipts[key]?.outputIdentifier
+            let identifier: String
+            if let recorded, PHAsset.fetchAssets(withLocalIdentifiers: [recorded], options: fetchOptions()).firstObject != nil {
+                identifier = recorded
+            } else if let existing = existingOutputs(in: album)[key] {
+                identifier = existing
+            } else {
+                identifier = try await save(converted.photo, pair: nil, source: source, album: album,
+                                            filename: StyleBatchLedger.filename(key))
+            }
+            var next = ledger
+            next.receipts[key] = StyleBatchReceipt(sourceIdentifier: source.localIdentifier, sourceKey: key,
+                status: "converted", outputIdentifier: identifier, detail: "单张系统照片风格", bytes: converted.photo.count)
+            try next.save(to: stateURL)
+            ledger = next
+            updateCounts()
+            result["assetToken"] = SystemPhotos.token(identifier)
+            if let copy = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions()).firstObject {
+                result["photosPanorama"] = copy.mediaSubtypes.contains(.photoPanorama)
+            }
+        }
+        return result
+    }
+
+    func verifyNativePanorama() async throws -> [String: Any] {
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authorization == .authorized || authorization == .limited else { throw PhotoStoreError.photosAccessDenied }
+        guard let album = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumPanoramas,
+            options: nil).firstObject else { return ["available": false] }
+        let options = fetchOptions()
+        options.includeHiddenAssets = false
+        let candidates = PHAsset.fetchAssets(in: album, options: options)
+        for index in 0..<candidates.count {
+            let source = candidates.object(at: index)
+            if !isOutput(source) {
+                var result = try await prepareSystemStill(source, saveCopy: false)
+                result["available"] = true
+                return result
+            }
+        }
+        return ["available": false]
     }
     func start(limit:Int?=nil,livePilotSchema:Int64?=nil) {
         guard !running else{return}

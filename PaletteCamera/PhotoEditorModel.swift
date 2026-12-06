@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import ImageIO
+import Photos
 import StylePortCore
 import UIKit
 
@@ -62,6 +63,7 @@ final class PhotoEditorModel: ObservableObject {
     @Published var isRendering = false
     @Published var isWorking = false
     @Published var allowSDR = false
+    @Published private(set) var hasSystemStill = false
     @Published var message: String?
     @Published var researchFiles: ResearchFiles?
 
@@ -80,6 +82,9 @@ final class PhotoEditorModel: ObservableObject {
         schedulePreview()
         let data = document.original
         let source = document.source
+        if document.pairedVideoURL == nil {
+            hasSystemStill = (try? await store.systemAssetIdentifier(for: document.record)) != nil
+        }
         diagnostics = await Task.detached(priority: .utility) {
             PhotoDiagnostics.inspect(data, source: source)
         }.value
@@ -156,6 +161,20 @@ final class PhotoEditorModel: ObservableObject {
             try await PhotoStore.saveToPhotos(data: output.data, filename: "Palette-apple-styles.heic")
             return (["已添加实验副本。请到系统“照片”→编辑→风格检查；此 App 不渲染苹果风格，能否编辑以实机结果为准。"] + output.warnings)
                 .joined(separator: "\n\n")
+        }
+    }
+
+    func enableSystemStillStyles() async {
+        await perform {
+            guard let identifier = try await self.store.systemAssetIdentifier(for: self.document.record),
+                  let source = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
+            else { throw PhotoStoreError.invalidRecord }
+            let result = try await SystemPhotosStyleBatch.shared.prepareSystemStill(source, saveCopy: true)
+            if result["alreadyCompatible"] as? Bool == true { return "这张照片已经有摄影风格。" }
+            if result["panorama"] as? Bool == true && result["photosPanorama"] as? Bool != true {
+                return "已保存可调色副本。原来的全景照片可在「全景」中查看。"
+            }
+            return "副本已存到「Palette · 可调摄影风格」。在苹果「照片」中打开它，点编辑，再选摄影风格。"
         }
     }
 

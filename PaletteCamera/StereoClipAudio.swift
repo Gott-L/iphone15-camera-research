@@ -52,6 +52,11 @@ struct StereoClipAudio {
 
     private var format: Format?
     private var packets: [Packet] = []
+    private let historySeconds: Double
+
+    init(historySeconds: Double) {
+        self.historySeconds = historySeconds
+    }
 
     mutating func append(_ sample: CMSampleBuffer) throws {
         let format = try Format(sample)
@@ -69,7 +74,7 @@ struct StereoClipAudio {
         }
         guard copied == noErr else { throw Failure.format }
         packets.append(Packet(start: start, frames: frames, bytes: bytes))
-        packets.removeAll { $0.end(rate: format.sampleRate) < start - 2 }
+        packets.removeAll { $0.end(rate: format.sampleRate) < start - historySeconds }
         self.format = format
     }
 

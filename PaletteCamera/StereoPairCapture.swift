@@ -2,6 +2,13 @@ import AVFoundation
 import CoreImage
 import simd
 
+enum SpatialClipLength: Int, CaseIterable {
+    case one = 1
+    case three = 3
+
+    var frameCount: Int { rawValue * 30 }
+}
+
 /// Captures one synchronized rear pair for rectification. Files stay in the app's lab directory.
 final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     enum Mode {
@@ -33,21 +40,23 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var phaseMisses = 0
     private var ultraRate = 30
     private static let maxClipSkew = 0.004
-    private static let clipFrameCount = 30
+    private var clipLength = SpatialClipLength.one
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
     private struct Failure: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
 
-    func capture(mode: Mode = .single, id: UUID = UUID(), didFinish: (@Sendable (Bool) -> Void)? = nil) {
+    func capture(mode: Mode = .single, id: UUID = UUID(), length: SpatialClipLength = .one,
+                 didFinish: (@Sendable (Bool) -> Void)? = nil) {
         queue.async {
             guard self.requestID == nil else { didFinish?(false); return }
             self.requestID = id
             self.mode = mode
+            self.clipLength = length
             self.didFinish = didFinish
             do { try self.start() } catch { self.fail(error.localizedDescription); return }
-            self.queue.asyncAfter(deadline: .now() + 10) {
+            self.queue.asyncAfter(deadline: .now() + (mode.writesClip ? 7 + 3 * length.rawValue : 10)) {
                 if self.requestID == id { self.fail("双摄未及时返回可用的同步帧") }
             }
         }
@@ -145,7 +154,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         let connection = AVCaptureConnection(inputPorts: [port], output: output)
         guard capture.canAddConnection(connection) else { throw Failure("双摄会话无法连接麦克风") }
         capture.addConnection(connection)
-        clipAudio = StereoClipAudio()
+        clipAudio = StereoClipAudio(historySeconds: Double(clipLength.rawValue + 1))
         audioOutput = output
         output.setSampleBufferDelegate(self, queue: queue)
     }
@@ -291,10 +300,10 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         do {
             clipFrames.append(try frames.map { try ClipFrame(sample: $0) })
         } catch { fail(error.localizedDescription); return }
-        guard clipFrames.count == Self.clipFrameCount else { return }
+        guard clipFrames.count == clipLength.frameCount else { return }
         if mode == .clipWithAudio, let start = sequenceTimes.first {
             let midpoint = (start[0] + start[1]) / 2
-            let deadline = midpoint + Double(Self.clipFrameCount) / 30
+            let deadline = midpoint + Double(clipLength.rawValue)
             audioWindow = (midpoint, deadline)
             guard clipAudio?.covers(end: deadline) == true else { return }
         }
@@ -308,17 +317,20 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             let calibration = extrinsic
             let staged = clipFrames
             releaseSession()
-            let context = CIContext()
+            let context = CIContext(options: [.cacheIntermediates: false])
             let space = CGColorSpace(name: CGColorSpace.sRGB)!
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let pixels: [[[String: Any]]] = try staged.enumerated().map { index, pair in
                 let directory = folder.appending(path: String(format: "%02d", index))
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                return try pair.enumerated().map { lens, frame in
-                    let name = lens == 0 ? "wide" : "ultra"
-                    try context.writeJPEGRepresentation(of: CIImage(cvPixelBuffer: frame.pixels), to: directory.appending(path: name + ".jpg"), colorSpace: space)
-                    return ["lens": name, "width": CVPixelBufferGetWidth(frame.pixels), "height": CVPixelBufferGetHeight(frame.pixels),
-                            "ptsSeconds": frame.seconds, "intrinsicsColumnMajor": frame.intrinsics]
+                return try autoreleasepool {
+                    try pair.enumerated().map { lens, frame in
+                        let name = lens == 0 ? "wide" : "ultra"
+                        try context.writeJPEGRepresentation(of: CIImage(cvPixelBuffer: frame.pixels),
+                            to: directory.appending(path: name + ".jpg"), colorSpace: space)
+                        return ["lens": name, "width": CVPixelBufferGetWidth(frame.pixels), "height": CVPixelBufferGetHeight(frame.pixels),
+                                "ptsSeconds": frame.seconds, "intrinsicsColumnMajor": frame.intrinsics]
+                    }
                 }
             }
             var report: [String: Any] = ["stage": "stereo_video_clip", "commandID": id.uuidString, "pair": id.uuidString,

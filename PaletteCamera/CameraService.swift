@@ -1068,8 +1068,9 @@ final class CameraService: NSObject, ObservableObject {
         let mode = selectedMode
         let targetWidth: Int32 = selectedMode == .video && selectedVideoResolution == .uhd ? 3840 : 1920
         let targetHeight: Int32 = selectedMode == .video && selectedVideoResolution == .uhd ? 2160 : 1080
-        let rate = Double(selectedMode == .timeLapse ? 30 : selectedVideoFPS)
-        let supports: (AVCaptureDevice.Format) -> Bool = { format in
+        let requestedFPS = mode == .timeLapse ? 30 : selectedVideoFPS
+        func supports(_ format: AVCaptureDevice.Format, fps: Int) -> Bool {
+            let rate = Double(fps)
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dimensions.width == targetWidth && dimensions.height == targetHeight,
                   format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= rate && $0.maxFrameRate >= rate })
@@ -1081,20 +1082,28 @@ final class CameraService: NSObject, ObservableObject {
             }
             return true
         }
-        guard let format = supports(device.activeFormat) ? device.activeFormat : device.formats.first(where: supports) else {
+        let rates = mode == .stabilized && requestedFPS == 60 ? [60, 30] : [requestedFPS]
+        var selected: (AVCaptureDevice.Format, Int)?
+        for fps in rates {
+            let format = supports(device.activeFormat, fps: fps) ? device.activeFormat :
+                device.formats.first(where: { supports($0, fps: fps) })
+            if let format { selected = (format, fps); break }
+        }
+        guard let (format, fps) = selected else {
             if mode == .cinematic { throw CameraError.cinematicUnavailable }
             if mode == .stabilized { throw CameraError.enhancedStabilizationUnavailable }
             throw CameraError.videoFormatUnavailable
         }
         try device.lockForConfiguration()
         if device.activeFormat !== format { device.activeFormat = format }
-        let duration = CMTime(value: 1, timescale: CMTimeScale(Int(rate)))
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
         device.unlockForConfiguration()
         if mode == .cinematic, !PaletteSetCinematicEnabled(input, true) {
             throw CameraError.cinematicUnavailable
         }
+        if mode == .stabilized { selectedVideoFPS = fps }
         let label = "\(selectedVideoResolution.label) · \(selectedVideoFPS)"
         let available = (selectedMode == .slowMotion ? [120, 240] : [24, 30, 60]).filter { fps in
             device.formats.contains { format in

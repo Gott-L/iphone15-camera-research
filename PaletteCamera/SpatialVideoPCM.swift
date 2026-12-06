@@ -28,8 +28,9 @@ struct SpatialVideoPCM {
     private let bytesPerFrame: Int
 
     init(_ capture: Capture, bytes: Data, videoFrames: Int) throws {
-        guard (8_000...192_000).contains(capture.sampleRate), (1...8).contains(capture.channels),
-              videoFrames == 30, capture.samplesPerChannel == capture.sampleRate else { throw Failure.format }
+        guard let length = SpatialClipLength.allCases.first(where: { $0.frameCount == videoFrames }),
+              (8_000...192_000).contains(capture.sampleRate), (1...8).contains(capture.channels),
+              capture.samplesPerChannel == capture.sampleRate * length.rawValue else { throw Failure.format }
         let bits: UInt32
         let flags: AudioFormatFlags
         switch capture.pcmFormat {
