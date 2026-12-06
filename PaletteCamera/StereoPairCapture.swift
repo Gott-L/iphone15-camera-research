@@ -31,6 +31,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var clipFrames: [[ClipFrame]] = []
     private var phaseAttempts: [[String: Any]] = []
     private var phaseMisses = 0
+    private var ultraRate = 30
     private static let maxClipSkew = 0.004
     private static let clipFrameCount = 30
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
@@ -52,7 +53,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         }
     }
 
-    private func start() throws {
+    private func start(preferFastUltra: Bool = false) throws {
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera],
                                                          mediaType: .video, position: .back)
         guard let wide = discovery.devices.first(where: { $0.deviceType == .builtInWideAngleCamera }),
@@ -67,15 +68,23 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             extrinsic = (0..<4).flatMap { c in (0..<3).map { r in matrix[c][r] } }
         }
         let capture = AVCaptureMultiCamSession()
+        ultraRate = 30
         session = capture
         capture.beginConfiguration()
         do {
             for device in devices {
-                let candidates = device.formats.filter {
-                    let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-                    return $0.isMultiCamSupported && d.width >= 1280 && d.width <= 1920 && d.width * 9 == d.height * 16 &&
-                        $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
+                func formats(at rate: Double) -> [AVCaptureDevice.Format] {
+                    device.formats.filter {
+                        let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+                        return $0.isMultiCamSupported && d.width >= 1280 && d.width <= 1920 && d.width * 9 == d.height * 16 &&
+                            $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= rate && $0.maxFrameRate >= rate }
+                    }
                 }
+                let canOversample = preferFastUltra && device === ultra
+                let fast = canOversample ? formats(at: 60) : []
+                let rate: Int32 = fast.isEmpty ? 30 : 60
+                if device === ultra { ultraRate = Int(rate) }
+                let candidates = fast.isEmpty ? formats(at: 30) : fast
                 guard let format = candidates.min(by: {
                     CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
                         CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
@@ -86,7 +95,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 try device.lockForConfiguration()
                 previous.append((device, device.activeFormat, device.activeVideoMinFrameDuration, device.activeVideoMaxFrameDuration))
                 device.activeFormat = format
-                let duration = CMTime(value: 1, timescale: 30)
+                let duration = CMTime(value: 1, timescale: rate)
                 device.activeVideoMinFrameDuration = duration
                 device.activeVideoMaxFrameDuration = duration
                 device.unlockForConfiguration()
@@ -112,6 +121,11 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             if mode == .clipWithAudio { try attachMicrophone(to: capture) }
         } catch { capture.commitConfiguration(); throw error }
         capture.commitConfiguration()
+        if ultraRate == 60, capture.hardwareCost > 1 {
+            releaseSession()
+            try start()
+            return
+        }
         guard capture.hardwareCost <= 1 else { throw Failure("所选双摄格式超出硬件预算") }
         capture.startRunning()
         guard capture.isRunning else { throw Failure("双摄会话未启动") }
@@ -155,17 +169,16 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             buffers[index].removeFirst()
             discardedFrames[index] += 1
         }
+        if mode.writesClip {
+            pairClipFrames(id: id)
+            return
+        }
         func skew(_ other: CMSampleBuffer) -> Double { abs(CMSampleBufferGetPresentationTimeStamp(other).seconds - time) }
         guard let nearest = buffers[1-index].min(by: { skew($0) < skew($1) }) else { return }
         closestSkew = min(closestSkew, skew(nearest))
         guard received.min() ?? 0 >= 10, skew(nearest) <= 1.0 / 60 else { return }
         let frames = index == 0 ? [sampleBuffer, nearest] : [nearest, sampleBuffer]
         if mode != .single {
-            if mode.writesClip && skew(nearest) > Self.maxClipSkew {
-                phaseMisses += 1
-                if phaseMisses >= 6 || !sequenceTimes.isEmpty { retryClipPhase() }
-                return
-            }
             appendSequence(frames, id: id)
             return
         }
@@ -181,6 +194,30 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         } catch {
             try? FileManager.default.removeItem(at: folder)
             fail(error.localizedDescription)
+        }
+    }
+
+    private func pairClipFrames(id: UUID) {
+        guard (received.min() ?? 0) >= 10 else { return }
+        func pts(_ sample: CMSampleBuffer) -> Double { CMSampleBufferGetPresentationTimeStamp(sample).seconds }
+        while audioWindow == nil, let anchor = buffers[0].first, let lastUltra = buffers[1].last,
+              pts(lastUltra) >= pts(anchor) {
+            let anchorTime = pts(anchor)
+            // Wait for the next ultra-wide frame so the match can use either side of the main-camera timestamp.
+            let nearest = buffers[1].min { abs(pts($0) - anchorTime) < abs(pts($1) - anchorTime) }!
+            let delta = abs(pts(nearest) - anchorTime)
+            closestSkew = min(closestSkew, delta)
+            if delta <= Self.maxClipSkew {
+                appendSequence([anchor, nearest], id: id)
+                return
+            }
+            buffers[0].removeFirst()
+            discardedFrames[0] += 1
+            phaseMisses += 1
+            if phaseMisses >= 6 || !sequenceTimes.isEmpty {
+                retryClipPhase()
+                return
+            }
         }
     }
 
@@ -234,11 +271,18 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         }
         releaseSession()
         resetSamples()
-        do { try start() } catch { fail(error.localizedDescription) }
+        do {
+            try start(preferFastUltra: phaseAttempts.count >= 2)
+        } catch {
+            guard ultraRate == 60 else { fail(error.localizedDescription); return }
+            releaseSession()
+            do { try start() } catch { fail(error.localizedDescription) }
+        }
     }
 
     private func rememberPhase() {
-        var summary: [String: Any] = ["acceptedPairs": sequenceTimes.count, "phaseMisses": phaseMisses]
+        var summary: [String: Any] = ["acceptedPairs": sequenceTimes.count, "phaseMisses": phaseMisses,
+                                     "wideSamplingFPS": 30, "ultraSamplingFPS": ultraRate]
         if closestSkew.isFinite { summary["closestSkewMS"] = closestSkew * 1_000 }
         phaseAttempts.append(summary)
     }
