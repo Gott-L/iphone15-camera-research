@@ -10,12 +10,14 @@ struct SpatialVideoPCM {
 
     enum Failure: LocalizedError {
         case format, buffer, changedSamples
+        case readback(String)
 
         var errorDescription: String? {
             switch self {
             case .format: return "原声数据格式不匹配"
             case .buffer: return "无法封装原声采样"
             case .changedSamples: return "视频原声回读校验未通过"
+            case .readback(let reason): return "视频原声回读校验未通过（" + reason + "）"
             }
         }
     }
@@ -78,30 +80,46 @@ struct SpatialVideoPCM {
     func verify(in movie: URL) async throws {
         let asset = AVURLAsset(url: movie)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
-        guard tracks.count == 1 else { throw Failure.changedSamples }
+        guard tracks.count == 1, let track = tracks.first else { throw Failure.readback("audioTrackCount") }
+        let sampleClock = CMTimeScale(capture.sampleRate)
+        let timeRange = try await track.load(.timeRange)
+        let expectedDuration = CMTime(value: Int64(capture.samplesPerChannel), timescale: sampleClock)
+        guard CMTimeCompare(timeRange.start, .zero) == 0, CMTimeCompare(timeRange.duration, expectedDuration) == 0
+        else { throw Failure.readback("trackTimeRange") }
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: nil)
-        guard reader.canAdd(output) else { throw Failure.changedSamples }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: capture.sampleRate,
+            AVNumberOfChannelsKey: capture.channels,
+            AVLinearPCMBitDepthKey: 8 * bytesPerFrame / capture.channels,
+            AVLinearPCMIsFloatKey: capture.pcmFormat == "f32le",
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw Failure.readback("output") }
         reader.add(output)
-        guard reader.startReading() else { throw reader.error ?? Failure.changedSamples }
+        guard reader.startReading() else { throw reader.error ?? Failure.readback("readerStart") }
         defer { if reader.status == .reading { reader.cancelReading() } }
         var recovered = Data()
         var frames = 0
         while let sample = output.copyNextSampleBuffer() {
-            let pts = CMTime(value: Int64(frames), timescale: Int32(capture.sampleRate))
+            let pts = sample.presentationTimeStamp.convertScale(sampleClock, method: .roundHalfAwayFromZero)
             let count = sample.numSamples
-            guard CMTimeCompare(sample.presentationTimeStamp, pts) == 0, count > 0,
-                  frames + count <= capture.samplesPerChannel, let block = sample.dataBuffer,
-                  CMBlockBufferGetDataLength(block) == count * bytesPerFrame else { throw Failure.changedSamples }
+            guard pts.isNumeric, pts.value == Int64(frames) else {
+                throw Failure.readback("packetTime expected=" + String(frames) + " decoded=" + String(pts.value))
+            }
+            guard count > 0, frames + count <= capture.samplesPerChannel, let block = sample.dataBuffer,
+                  CMBlockBufferGetDataLength(block) == count * bytesPerFrame else { throw Failure.readback("packetSize") }
             var chunk = Data(count: count * bytesPerFrame)
             let status = chunk.withUnsafeMutableBytes { bytes in
                 CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count, destination: bytes.baseAddress!)
             }
-            guard status == noErr else { throw Failure.changedSamples }
+            guard status == noErr else { throw Failure.readback("packetCopy") }
             recovered.append(chunk)
             frames += count
         }
-        guard reader.status == .completed, frames == capture.samplesPerChannel, recovered == data
-        else { throw reader.error ?? Failure.changedSamples }
+        guard reader.status == .completed, frames == capture.samplesPerChannel
+        else { throw reader.error ?? Failure.readback("decodedFrameCount=" + String(frames)) }
+        guard recovered == data else { throw Failure.readback("decodedPCMBytes") }
     }
 }
