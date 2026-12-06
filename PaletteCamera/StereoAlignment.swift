@@ -60,8 +60,9 @@ enum StereoAlignment {
         let backward = reciprocal(1, direction: 1).map { ($0.1, $0.0) }
         var combined: [(Point, Point)] = []
         func notNear(_ a: Point, _ b: Point) -> Bool {
-            let d = a - b
-            return d.x * d.x + d.y * d.y >= 36
+            let dx = a.x - b.x
+            let dy = a.y - b.y
+            return dx * dx + dy * dy >= 36
         }
         for pair in forward + backward where combined.allSatisfy({ notNear(pair.0, $0.0) && notNear(pair.1, $0.1) }) {
             combined.append(pair)
@@ -130,8 +131,9 @@ enum StereoAlignment {
         guard spacing > 0 else { return ranked.prefix(240).map(\.point) }
         var picked: [Point] = []
         for candidate in ranked where picked.allSatisfy({
-            let difference = $0 - candidate.point
-            return difference.x * difference.x + difference.y * difference.y >= spacing * spacing
+            let dx = $0.x - candidate.point.x
+            let dy = $0.y - candidate.point.y
+            return dx * dx + dy * dy >= spacing * spacing
         }) {
             picked.append(candidate.point)
             if picked.count == 240 { break }
