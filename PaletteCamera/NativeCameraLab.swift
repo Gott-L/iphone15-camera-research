@@ -738,6 +738,13 @@ struct NativeCameraLab: View {
                     NativeLabLog.write(await SpatialVideoProbe.run(pair: pair, command: token))
                 }
             }
+        case "verifyComputerSpatialVideo":
+            if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
+               let token = UUID(uuidString: id), let hash = command["sha256"], hash.count == 64 {
+                Task.detached(priority: .utility) {
+                    NativeLabLog.write(await SpatialVideoProbe.verifyComputerMovie(command: token, hash: hash))
+                }
+            }
         case "stereoStill":
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoStillCapture.shared.capture()

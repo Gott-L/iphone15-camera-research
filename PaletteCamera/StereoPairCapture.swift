@@ -3,7 +3,7 @@ import CoreImage
 import simd
 
 /// Captures one synchronized rear pair for rectification. Files stay in the app's lab directory.
-final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDataOutputSynchronizerDelegate {
+final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     static let shared = StereoPairCapture()
     private let queue = DispatchQueue(label: "local.palette.stereopair")
     private var session: AVCaptureMultiCamSession?
@@ -14,10 +14,8 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var devices: [AVCaptureDevice] = []
     private var extrinsic = [Float]()
     private var requestID: UUID?
-    private var synchronizer: AVCaptureDataOutputSynchronizer?
     private var wantsSequence = false
-    private var syncGroups = 0
-    private var rejectedGroups = 0
+    private var discardedFrames = [0, 0]
     private var sequenceTimes: [[Double]] = []
     private var firstFrames: [CMSampleBuffer]?
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
@@ -89,16 +87,11 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
                 if connection.isCameraIntrinsicMatrixDeliverySupported { connection.isCameraIntrinsicMatrixDeliveryEnabled = true }
                 outputs.append(output)
-                if !wantsSequence { output.setSampleBufferDelegate(self, queue: queue) }
+                output.setSampleBufferDelegate(self, queue: queue)
             }
         } catch { capture.commitConfiguration(); throw error }
         capture.commitConfiguration()
         guard capture.hardwareCost <= 1 else { throw Failure("所选双摄格式超出硬件预算") }
-        if wantsSequence {
-            let synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: outputs)
-            synchronizer.setDelegate(self, queue: queue)
-            self.synchronizer = synchronizer
-        }
         capture.startRunning()
         guard capture.isRunning else { throw Failure("双摄会话未启动") }
     }
@@ -110,12 +103,19 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         guard time.isFinite else { return }
         received[index] += 1
         buffers[index].append(sampleBuffer)
-        if buffers[index].count > 3 { buffers[index].removeFirst() }
+        if buffers[index].count > 3 {
+            buffers[index].removeFirst()
+            discardedFrames[index] += 1
+        }
         func skew(_ other: CMSampleBuffer) -> Double { abs(CMSampleBufferGetPresentationTimeStamp(other).seconds - time) }
         guard let nearest = buffers[1-index].min(by: { skew($0) < skew($1) }) else { return }
         closestSkew = min(closestSkew, skew(nearest))
         guard received.min() ?? 0 >= 10, skew(nearest) <= 1.0 / 60 else { return }
         let frames = index == 0 ? [sampleBuffer, nearest] : [nearest, sampleBuffer]
+        if wantsSequence {
+            appendSequence(frames, id: id)
+            return
+        }
         let folder = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: id.uuidString)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -131,21 +131,14 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         }
     }
 
-    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
-                                didOutput collection: AVCaptureSynchronizedDataCollection) {
-        guard self.synchronizer === synchronizer, let id = requestID else { return }
-        syncGroups += 1
-        if syncGroups <= 10 { return }
-        let frames = outputs.compactMap { output -> CMSampleBuffer? in
-            guard let sample = collection.synchronizedData(for: output) as? AVCaptureSynchronizedSampleBufferData,
-                  !sample.sampleBufferWasDropped, CMSampleBufferGetImageBuffer(sample.sampleBuffer) != nil else { return nil }
-            return sample.sampleBuffer
-        }
-        guard frames.count == 2 else { rejectedGroups += 1; return }
+    private func appendSequence(_ frames: [CMSampleBuffer], id: UUID) {
         let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0).seconds }
-        guard times.allSatisfy(\.isFinite), abs(times[0] - times[1]) <= 1.0 / 60,
-              sequenceTimes.last.map({ times[0] > $0[0] && times[1] > $0[1] }) ?? true
-        else { rejectedGroups += 1; return }
+        guard sequenceTimes.last.map({ times[0] > $0[0] && times[1] > $0[1] }) ?? true else { return }
+        for lens in buffers.indices {
+            let count = buffers[lens].count
+            buffers[lens].removeAll { CMSampleBufferGetPresentationTimeStamp($0).seconds <= times[lens] }
+            discardedFrames[lens] += count - buffers[lens].count - 1
+        }
         sequenceTimes.append(times)
         if firstFrames == nil { firstFrames = frames }
         guard sequenceTimes.count == 30, let firstFrames else { return }
@@ -159,7 +152,8 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 return try saveFrames(pair, at: directory, context: context)
             }
             let report: [String: Any] = ["stage": "stereo_video_sequence", "pair": id.uuidString,
-                                         "ptsSeconds": sequenceTimes, "rejectedGroups": rejectedGroups,
+                                         "ptsSeconds": sequenceTimes, "discardedFrames": discardedFrames,
+                                         "receivedFrames": received,
                                          "endpoints": endpoints]
             try JSONSerialization.data(withJSONObject: report).write(to: folder.appending(path: "sequence.json"), options: .atomic)
             NativeLabLog.write(report)
@@ -195,17 +189,14 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         if closestSkew.isFinite { diagnostics["closestSkewMS"] = closestSkew * 1000 }
         if wantsSequence {
             diagnostics["stage"] = "stereo_video_sequence_failed"
-            diagnostics["syncGroups"] = syncGroups
             diagnostics["acceptedPairs"] = sequenceTimes.count
-            diagnostics["rejectedGroups"] = rejectedGroups
+            diagnostics["discardedFrames"] = discardedFrames
         }
         NativeLabLog.write(diagnostics)
         stop()
     }
 
     private func stop() {
-        synchronizer?.setDelegate(nil, queue: nil)
-        synchronizer = nil
         for output in outputs { output.setSampleBufferDelegate(nil, queue: nil) }
         session?.stopRunning()
         session = nil
@@ -221,6 +212,6 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         }
         outputs = []; devices = []; extrinsic = []; previous = []; requestID = nil
         buffers = [[], []]; received = [0, 0]; closestSkew = .infinity
-        wantsSequence = false; syncGroups = 0; rejectedGroups = 0; sequenceTimes = []; firstFrames = nil
+        wantsSequence = false; discardedFrames = [0, 0]; sequenceTimes = []; firstFrames = nil
     }
 }

@@ -7,7 +7,7 @@ import VideoToolbox
 enum SpatialVideoProbe {
     private enum Failure: String, Error {
         case rejectedPair, writerSettings, writerInput, writerStart, bufferPool, bufferAllocation
-        case writerBackpressure, append, writerFinish, stereoTrack, reader, eyeTags, frameTimes, frameCount
+        case writerBackpressure, append, writerFinish, stereoTrack, reader, eyeTags, frameTimes, frameCount, changedInput
     }
 
     static func run(pair: UUID, command: UUID) async -> [String: Any] {
@@ -32,9 +32,9 @@ enum SpatialVideoProbe {
             let readback = try await decode(movie, samples: samples)
             let space = CGColorSpace(name: CGColorSpace.sRGB)!
             for (label, original, decoded) in [("left", images.left, readback.left), ("right", images.right, readback.right)] {
-                try context.writePNGRepresentation(of: CIImage(cgImage: original), to: directory.appending(path: "(label)-source.png"),
+                try context.writePNGRepresentation(of: CIImage(cgImage: original), to: directory.appending(path: label + "-source.png"),
                                                    format: .RGBA8, colorSpace: space)
-                try context.writePNGRepresentation(of: decoded, to: directory.appending(path: "(label)-decoded.png"),
+                try context.writePNGRepresentation(of: decoded, to: directory.appending(path: label + "-decoded.png"),
                                                    format: .RGBA8, colorSpace: space)
             }
             report["decodedStereoFrames"] = samples
@@ -42,6 +42,31 @@ enum SpatialVideoProbe {
             report["height"] = images.left.height
             report["baselineMicrometers"] = Int((images.baseline * 1_000).rounded())
             report["fieldOfViewMillidegrees"] = fieldOfView(images)
+        } catch {
+            report["failure"] = String(describing: error)
+        }
+        return report
+    }
+
+    static func verifyComputerMovie(command: UUID, hash: String) async -> [String: Any] {
+        var report: [String: Any] = ["stage": "computer_spatial_video_readback", "commandID": command.uuidString]
+        do {
+            let directory = URL.documentsDirectory.appending(path: "SpatialVideoProbes").appending(path: command.uuidString)
+            let movie = directory.appending(path: "computer.mov")
+            let size = try movie.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, size <= 8 * 1024 * 1024,
+                  SystemPhotos.hash(try Data(contentsOf: movie, options: .mappedIfSafe)) == hash else { throw Failure.changedInput }
+            let sample = try await decode(movie, samples: 18)
+            let context = CIContext()
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            for (eye, image) in [("left", sample.left), ("right", sample.right)] {
+                let output = directory.appending(path: eye + "-decoded.png")
+                try context.writePNGRepresentation(of: image, to: output, format: .RGBA8, colorSpace: space)
+            }
+            report["videoSHA256"] = hash
+            report["decodedStereoFrames"] = 18
+            report["width"] = Int(sample.left.extent.width)
+            report["height"] = Int(sample.left.extent.height)
         } catch {
             report["failure"] = String(describing: error)
         }
