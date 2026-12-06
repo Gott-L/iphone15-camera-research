@@ -2,11 +2,18 @@ import AVFoundation
 import Foundation
 
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case timeLapse, slowMotion, photo, video
+    case timeLapse, slowMotion, photo, video, cinematic, stabilized
     var id: String { rawValue }
     var isMovie: Bool { self != .photo }
     var label: String {
-        switch self { case .photo: return "照片"; case .video: return "视频"; case .slowMotion: return "慢动作"; case .timeLapse: return "延时摄影" }
+        switch self {
+        case .photo: "照片"
+        case .video: "视频"
+        case .slowMotion: "慢动作"
+        case .timeLapse: "延时摄影"
+        case .cinematic: "电影效果"
+        case .stabilized: "运动防抖"
+        }
     }
 }
 

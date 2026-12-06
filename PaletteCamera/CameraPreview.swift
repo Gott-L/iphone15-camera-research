@@ -8,6 +8,7 @@ struct CameraPreview: UIViewRepresentable {
     var onLock: ((CGPoint) -> Void)? = nil
     var onZoom: ((Double) -> Void)? = nil
     var zoomFactor: Double = 1
+    var cinematicFocus = false
     var deviceStyleEnabled = false
     var deviceStyleTone: Double = 0
     var deviceStyleWarmth: Double = 0
@@ -48,6 +49,7 @@ struct CameraPreview: UIViewRepresentable {
         context.coordinator.onLock = onLock
         context.coordinator.onZoom = onZoom
         context.coordinator.zoomFactor = zoomFactor
+        context.coordinator.cinematicFocus = cinematicFocus
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
             uiView.setNeedsLayout()
@@ -70,6 +72,7 @@ struct CameraPreview: UIViewRepresentable {
         var onLock: ((CGPoint) -> Void)?
         var onZoom: ((Double) -> Void)?
         var zoomFactor: Double
+        var cinematicFocus = false
         var initialZoom: Double = 1
         var styleKey = ""
         var reportWork:DispatchWorkItem?
@@ -87,7 +90,7 @@ struct CameraPreview: UIViewRepresentable {
                   let view = gesture.view as? PreviewView else { return }
             let layerPoint = gesture.location(in: view)
             // This accounts for aspect-fill cropping, rotation and mirroring.
-            let normalizedPoint = view.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+            let normalizedPoint = focusPoint(layerPoint, in: view)
             view.showFocus(at: layerPoint, locked: false)
             onFocus?(normalizedPoint)
         }
@@ -96,7 +99,14 @@ struct CameraPreview: UIViewRepresentable {
             guard gesture.state == .began, let view = gesture.view as? PreviewView else { return }
             let point = gesture.location(in: view)
             view.showFocus(at: point, locked: true)
-            onLock?(view.previewLayer.captureDevicePointConverted(fromLayerPoint: point))
+            onLock?(focusPoint(point, in: view))
+        }
+
+        private func focusPoint(_ point: CGPoint, in view: PreviewView) -> CGPoint {
+            if cinematicFocus {
+                return view.previewLayer.metadataOutputRectConverted(fromLayerRect: CGRect(origin: point, size: .zero)).origin
+            }
+            return view.previewLayer.captureDevicePointConverted(fromLayerPoint: point)
         }
 
         @objc func didPinch(_ gesture: UIPinchGestureRecognizer) {

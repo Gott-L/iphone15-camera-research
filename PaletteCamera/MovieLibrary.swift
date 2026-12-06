@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Cinematic
 import Foundation
 import Photos
 import SwiftUI
@@ -19,6 +20,26 @@ struct MovieRecord: Identifiable {
 }
 
 enum MovieLibrary {
+    static func formatReceipt(_ url: URL) async throws -> [String: Any] {
+        let asset = AVURLAsset(url: url)
+        let times = try await asset.load(.duration)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = video.first else { throw MovieCaptureError.unavailable }
+        let size = try await track.load(.naturalSize)
+        let fps = try await track.load(.nominalFrameRate)
+        var result: [String: Any] = ["seconds": times.seconds, "actualFPS": fps,
+            "width": size.width, "height": size.height, "hasAudio": !audio.isEmpty]
+        if #available(iOS 17, *) {
+            let cinematic = try? await CNAssetInfo(asset: asset)
+            result["cinematic"] = cinematic != nil
+            if let cinematic {
+                result["cinematicTrackCount"] = cinematic.allCinematicTracks.count
+            }
+        }
+        return result
+    }
+
     static func annotate(_ url: URL, mode: CaptureMode, fps: Int) throws {
         try JSONSerialization.data(withJSONObject: ["mode":mode.rawValue,"fps":fps], options:.sortedKeys)
             .write(to: url.appendingPathExtension("json"), options:.atomic)
@@ -26,15 +47,9 @@ enum MovieLibrary {
 
     static func audit(_ url: URL) async {
         do {
-            let asset = AVURLAsset(url: url)
-            let seconds = try await asset.load(.duration).seconds
-            let tracks = try await asset.loadTracks(withMediaType:.video)
-            let audio = try await asset.loadTracks(withMediaType:.audio)
-            guard let track = tracks.first else { return }
-            let fps = try await track.load(.nominalFrameRate)
-            let size = try await track.load(.naturalSize)
-            NativeLabLog.write(["stage":"native_movie_file_result", "seconds":seconds,"actualFPS":fps,
-                "width":size.width,"height":size.height,"hasAudio":!audio.isEmpty])
+            var result = try await formatReceipt(url)
+            result["stage"] = "native_movie_file_result"
+            NativeLabLog.write(result)
         } catch { NativeLabLog.write(["stage":"native_movie_file_result","error":error.localizedDescription]) }
     }
 

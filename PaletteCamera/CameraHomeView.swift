@@ -346,6 +346,7 @@ struct CameraHomeView: View {
         ZStack {
             CameraPreview(session: camera.session, onFocus: camera.focus,
                           onLock: camera.lockFocus, onZoom: camera.setZoom, zoomFactor: camera.zoomFactor,
+                          cinematicFocus: camera.mode == .cinematic,
                           deviceStyleEnabled:cameraStyle == nil && camera.deviceStyleEnabled && camera.mode == .photo,
                           deviceStyleTone:camera.deviceStyleTone,deviceStyleWarmth:camera.deviceStyleWarmth,
                           cameraRunning:camera.isRunning,
@@ -406,7 +407,7 @@ struct CameraHomeView: View {
                 }
             } label: { Image(systemName: "hand.raised") }
             .accessibilityLabel(camera.stabilizationSummary)
-            .disabled(camera.mode == .photo || camera.mode == .timeLapse || camera.isRecording)
+            .disabled(camera.mode == .photo || camera.mode == .timeLapse || camera.mode == .stabilized || camera.isRecording)
             Button { showFeatureBatch = true } label: { Image(systemName: "checklist") }
                 .accessibilityLabel("本批功能验证清单")
                 .disabled(camera.isRecording)
@@ -423,11 +424,12 @@ struct CameraHomeView: View {
     }
 
     private var modePicker: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 13) {
             ForEach(CaptureMode.allCases) { mode in
                 Button { camera.setMode(mode) } label: {
                     Text(mode.label).font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(camera.mode == mode ? .yellow : .white)
+                        .lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
         }

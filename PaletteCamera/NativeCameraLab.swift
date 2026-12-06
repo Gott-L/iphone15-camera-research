@@ -37,6 +37,7 @@ struct NativeCameraLab: View {
     @State private var spatialPhotoStatus: String?
     @State private var spatialVideoRecording = false
     @State private var spatialVideoStatus: String?
+    @State private var specialVideoRecording = false
     @State private var showSpatialViewfinder = false
     @State private var spatialViewfinderCommand: String?
     @StateObject private var nativeLibrary = SystemPhotosModel()
@@ -60,6 +61,50 @@ struct NativeCameraLab: View {
     private var supportsSpatialExperiment: Bool {
         let bundle = Bundle.main.bundleIdentifier ?? ""
         return bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
+    }
+
+    @MainActor private func recordSpecialVideo(_ mode: CaptureMode, command: String) async {
+        var result: [String: Any] = ["stage": "special_video_result", "commandID": command, "mode": mode.rawValue]
+        guard !showNative, !showSoftware, !showSpatialViewfinder, !metadataAudit.running,
+              !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording, !specialVideoRecording,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+              AVCaptureDevice.authorizationStatus(for: .audio) != .notDetermined else {
+            result["error"] = "相机会话忙碌或尚未确认拍摄权限。"
+            log(result)
+            return
+        }
+        specialVideoRecording = true
+        let camera = CameraService()
+        var file: URL?
+        camera.onMovie = { file = $0 }
+        defer { camera.stop(); specialVideoRecording = false; log(result) }
+        do {
+            camera.setMode(mode)
+            camera.start()
+            let clock = ContinuousClock()
+            var deadline = clock.now + .seconds(6)
+            while (!camera.isRunning || camera.mode != mode), camera.errorMessage == nil, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard camera.isRunning, camera.mode == mode else { throw MovieCaptureError.unavailable }
+            camera.toggleRecording()
+            deadline = clock.now + .seconds(6)
+            while !camera.isRecording, camera.errorMessage == nil, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard camera.isRecording else { throw MovieCaptureError.unavailable }
+            try await Task.sleep(for: .seconds(2))
+            camera.toggleRecording()
+            deadline = clock.now + .seconds(10)
+            while file == nil, camera.errorMessage == nil, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard let file else { throw MovieCaptureError.writerFailed }
+            result["file"] = file.lastPathComponent
+            result.merge(try await MovieLibrary.formatReceipt(file)) { _, new in new }
+        } catch {
+            result["error"] = camera.errorMessage ?? error.localizedDescription
+        }
     }
 
     private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false, saveToPhotos: Bool = false) {
@@ -219,7 +264,7 @@ struct NativeCameraLab: View {
                     log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                     showNative = true
                 }
-                .disabled(metadataAudit.running || nativeProcessor.running || spatialPhotoRunning || spatialVideoRecording)
+                .disabled(metadataAudit.running || nativeProcessor.running || spatialPhotoRunning || spatialVideoRecording || specialVideoRecording)
                 Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -237,6 +282,7 @@ struct NativeCameraLab: View {
                     if let spatialVideoStatus { Text(spatialVideoStatus).font(.caption) }
                 }
             }
+            if specialVideoRecording { ProgressView("正在录制系统视频样片") }
             Section("本次运行证据") {
                 Button("读取物理主摄 1× 原生帧元数据") { metadataAudit.start(zoom: 1) }
                     .disabled(metadataAudit.running || showNative || showSoftware || nativeProcessor.running)
@@ -789,6 +835,11 @@ struct NativeCameraLab: View {
             }
         case "stereoVideoClipWithAudio":
             if onCameraExit == nil, let token = UUID(uuidString: id) { recordSpatialClip(id: token) }
+        case "recordSpecialVideo":
+            if onCameraExit == nil, let mode = command["mode"].flatMap(CaptureMode.init(rawValue:)),
+               [.cinematic, .stabilized, .video].contains(mode) {
+                Task { await recordSpecialVideo(mode, command: id) }
+            }
         case "recordAndSaveSpatialClip":
             if #available(iOS 18, *), onCameraExit == nil, let token = UUID(uuidString: id) {
                 recordSpatialClip(id: token, saveToPhotos: true)

@@ -132,6 +132,8 @@ final class CameraService: NSObject, ObservableObject {
         case outputUnavailable
         case resolutionUnavailable
         case videoFormatUnavailable
+        case cinematicUnavailable
+        case enhancedStabilizationUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -140,6 +142,8 @@ final class CameraService: NSObject, ObservableObject {
             case .outputUnavailable: return "无法配置照片输出。"
             case .resolutionUnavailable: return "当前摄像头没有适用的静态照片分辨率。"
             case .videoFormatUnavailable: return "当前摄像头不支持所选视频分辨率与帧率组合。"
+            case .cinematicUnavailable: return "当前系统或镜头未开放电影效果录制。请试用后置 1× 或前置镜头。"
+            case .enhancedStabilizationUnavailable: return "当前镜头和帧率不支持系统增强防抖。"
             }
         }
     }
@@ -202,7 +206,10 @@ final class CameraService: NSObject, ObservableObject {
             let previous = self.selectedMode
             self.selectedMode = mode
             let oldRate = self.selectedVideoFPS
-            if mode == .slowMotion { self.selectedVideoFPS = 120; self.selectedVideoResolution = .hd }
+            let oldResolution = self.selectedVideoResolution
+            if mode == .cinematic { self.selectedVideoFPS = 30; self.selectedVideoResolution = .hd }
+            else if mode == .stabilized { self.selectedVideoFPS = 60; self.selectedVideoResolution = .hd }
+            else if mode == .slowMotion { self.selectedVideoFPS = 120; self.selectedVideoResolution = .hd }
             else if oldRate > 60 { self.selectedVideoFPS = 30 }
             do {
                 if self.isConfigured { try self.reconfigureOutput() }
@@ -210,6 +217,7 @@ final class CameraService: NSObject, ObservableObject {
             } catch {
                 self.selectedMode = previous
                 self.selectedVideoFPS = oldRate
+                self.selectedVideoResolution = oldResolution
                 try? self.reconfigureOutput()
                 self.report(error.localizedDescription)
             }
@@ -345,7 +353,8 @@ final class CameraService: NSObject, ObservableObject {
     func setVideo(resolution: VideoResolution, fps: Int) {
         guard [24, 30, 60, 120, 240].contains(fps) else { return }
         sessionQueue.async { [weak self] in
-            guard let self, !self.movieOutput.isRecording, !self.recordingRequested else { return }
+            guard let self, !self.movieOutput.isRecording, !self.recordingRequested,
+                  self.selectedMode == .video || self.selectedMode == .slowMotion else { return }
             let previous = (self.selectedVideoResolution, self.selectedVideoFPS)
             self.selectedVideoResolution = resolution
             self.selectedVideoFPS = fps
@@ -384,12 +393,19 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     func lockFocus(at point: CGPoint) {
-        focus(at: point)
+        if mode != .cinematic { focus(at: point) }
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoInput?.device else { return }
+            guard let self, let input = self.videoInput, point.x.isFinite, point.y.isFinite else { return }
+            let device = input.device
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
+                if #available(iOS 26, *), input.isCinematicVideoCaptureEnabled {
+                    let location = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+                    device.setCinematicVideoFixedFocus(at: location, focusMode: .strong)
+                    self.publish { $0.focusLocked = true }
+                    return
+                }
                 if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
                 if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
                 self.publish { $0.focusLocked = true }
@@ -449,11 +465,28 @@ final class CameraService: NSObject, ObservableObject {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = selectedLens == .front
         }
-        if connection.isVideoStabilizationSupported {
-            let supported = videoInput?.device.activeFormat.isVideoStabilizationModeSupported(selectedStabilization.mode) == true
+        if selectedMode == .stabilized, #available(iOS 18, *) {
+            guard connection.isVideoStabilizationSupported,
+                  videoInput?.device.activeFormat.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced) == true else {
+                recordingRequested = false
+                publish { $0.isPreparingRecording = false }
+                report(CameraError.enhancedStabilizationUnavailable.localizedDescription)
+                return
+            }
+            connection.preferredVideoStabilizationMode = .cinematicExtendedEnhanced
+            publish { $0.stabilizationSummary = "系统增强防抖" }
+        } else if connection.isVideoStabilizationSupported {
+            let requested = selectedStabilization.mode
+            let mode: AVCaptureVideoStabilizationMode
+            if selectedMode == .cinematic, #available(iOS 18, *),
+               videoInput?.device.activeFormat.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced) == true {
+                mode = .cinematicExtendedEnhanced
+            } else { mode = requested }
+            let supported = videoInput?.device.activeFormat.isVideoStabilizationModeSupported(mode) == true
             let fallback: AVCaptureVideoStabilizationMode = videoInput?.device.activeFormat.isVideoStabilizationModeSupported(.standard) == true ? .standard : .off
-            connection.preferredVideoStabilizationMode = supported ? selectedStabilization.mode : fallback
-            publish { $0.stabilizationSummary = supported ? self.selectedStabilization.label : "所选防抖不支持，使用当前格式支持的模式" }
+            connection.preferredVideoStabilizationMode = supported ? mode : fallback
+            let label = mode == requested ? selectedStabilization.label : "系统增强防抖"
+            publish { $0.stabilizationSummary = supported ? label : "所选防抖不支持，使用当前格式支持的模式" }
             NativeLabLog.write(["stage":"native_video_stabilization", "requested":selectedStabilization.rawValue,
                 "requestedSupported":supported,"chosenMode":connection.preferredVideoStabilizationMode.rawValue])
         } else {
@@ -467,7 +500,10 @@ final class CameraService: NSObject, ObservableObject {
         playback.value = NSNumber(value: selectedMode == .slowMotion ? 0 : 1)
         movieOutput.metadata = [playback]
         }
-        if movieOutput.availableVideoCodecTypes.contains(.hevc) {
+        if selectedMode == .cinematic {
+            movieOutput.setOutputSettings(nil, for: connection)
+        } else if movieOutput.availableVideoCodecTypes.contains(.hevc),
+                  movieOutput.supportedOutputSettingsKeys(for: connection).contains(AVVideoCodecKey) {
             movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
         }
         do {
@@ -507,10 +543,16 @@ final class CameraService: NSObject, ObservableObject {
         let normalizedPoint = CGPoint(x: min(max(point.x, 0), 1),
                                       y: min(max(point.y, 0), 1))
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoInput?.device else { return }
+            guard let self, let input = self.videoInput else { return }
+            let device = input.device
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
+                if #available(iOS 26, *), input.isCinematicVideoCaptureEnabled {
+                    device.setCinematicVideoTrackingFocus(at: normalizedPoint, focusMode: .weak)
+                    self.publish { $0.focusLocked = false }
+                    return
+                }
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = normalizedPoint
                     if device.isFocusModeSupported(.autoFocus) {
@@ -729,23 +771,11 @@ final class CameraService: NSObject, ObservableObject {
         let input = try makeInput(for: selectedLens)
         guard session.canAddInput(input) else { throw CameraError.inputUnavailable }
         session.addInput(input)
-        guard session.canAddOutput(photoOutput) else {
-            session.removeInput(input)
-            throw CameraError.outputUnavailable
-        }
-        session.addOutput(photoOutput)
-        do {
-            try configureDevice(input.device, lens: selectedLens)
-            try configurePhotoOutput(for: input.device)
-        } catch {
-            session.removeOutput(photoOutput)
-            session.removeInput(input)
-            throw error
-        }
         videoInput = input
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
         do {
-            if selectedMode.isMovie { try configureOutputWithinConfiguration() }
+            try configureDevice(input.device, lens: selectedLens)
+            try configureOutputWithinConfiguration()
             isConfigured = true
         } catch {
             for output in session.outputs { session.removeOutput(output) }
@@ -757,13 +787,11 @@ final class CameraService: NSObject, ObservableObject {
         publish { $0.currentLens = lens }
     }
 
-    private func changeInput(to lens: CameraLens) throws {
+    private func changeInput(to lens: CameraLens, configureOutput: Bool = true) throws {
         guard let previous = videoInput else { throw CameraError.inputUnavailable }
         // 1× and 2× share the same physical main camera.
-        let wantsVirtual = selectedSemanticInputs && selectedMode == .photo &&
-            AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back) != nil
         if (selectedLens == .wide || selectedLens == .telephoto2x),
-           (lens == .wide || lens == .telephoto2x), previous.device.isVirtualDevice == wantsVirtual {
+           (lens == .wide || lens == .telephoto2x), previous.device.isVirtualDevice == wantsDualWide {
             try configureDevice(previous.device, lens: lens)
             return
         }
@@ -778,10 +806,11 @@ final class CameraService: NSObject, ObservableObject {
         session.addInput(replacement)
         do {
             try configureDevice(replacement.device, lens: lens)
-            if selectedMode == .photo {
-                if session.outputs.contains(photoOutput) { try configurePhotoOutput(for: replacement.device) }
+            if configureOutput {
+                if selectedMode == .photo {
+                    if session.outputs.contains(photoOutput) { try configurePhotoOutput(for: replacement.device) }
+                } else { try configureVideoInput(replacement) }
             }
-            else { try configureVideoDevice(replacement.device) }
         } catch {
             session.removeInput(replacement)
             session.addInput(previous)
@@ -791,13 +820,18 @@ final class CameraService: NSObject, ObservableObject {
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: replacement.device, previewLayer: nil)
     }
 
+    private var wantsDualWide: Bool {
+        (selectedMode == .cinematic || (selectedSemanticInputs && selectedMode == .photo)) &&
+            AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) != nil
+    }
+
     private func makeInput(for lens: CameraLens) throws -> AVCaptureDeviceInput {
         let device: AVCaptureDevice?
         switch lens {
         case .ultraWide:
             device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
         case .wide, .telephoto2x:
-            if selectedSemanticInputs, selectedMode == .photo {
+            if wantsDualWide {
                 device = AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back)
                     ?? AVCaptureDevice.default(.builtInWideAngleCamera, for:.video, position:.back)
             } else { device = AVCaptureDevice.default(.builtInWideAngleCamera, for:.video, position:.back) }
@@ -978,20 +1012,22 @@ final class CameraService: NSObject, ObservableObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         // A depth/semantic photo session may use the device's own dual-wide input.
-        // Return movie modes to the physical wide camera for high frame rates.
+        // Cinematic needs the same dual-wide input. Ordinary movies can use the physical camera.
+        if #available(iOS 26, *), videoInput?.isCinematicVideoCaptureEnabled == true {
+            videoInput?.isCinematicVideoCaptureEnabled = false
+        }
         if let device = videoInput?.device, selectedLens == .wide || selectedLens == .telephoto2x {
-            let wantsVirtual = selectedSemanticInputs && selectedMode == .photo &&
-                AVCaptureDevice.default(.builtInDualWideCamera, for:.video, position:.back) != nil
-            if device.isVirtualDevice != wantsVirtual {
+            if device.isVirtualDevice != wantsDualWide {
                 for output in session.outputs { session.removeOutput(output) }
-                try changeInput(to:selectedLens)
+                try changeInput(to: selectedLens, configureOutput: false)
             }
         }
         try configureOutputWithinConfiguration()
     }
 
     private func configureOutputWithinConfiguration() throws {
-        guard let device = videoInput?.device else { throw CameraError.inputUnavailable }
+        guard let videoInput else { throw CameraError.inputUnavailable }
+        let device = videoInput.device
         if selectedMode == .photo {
             if session.outputs.contains(frameOutput) { session.removeOutput(frameOutput) }
             if session.outputs.contains(movieOutput) { session.removeOutput(movieOutput) }
@@ -1021,29 +1057,47 @@ final class CameraService: NSObject, ObservableObject {
                 session.addOutput(movieOutput)
             }
             if selectedMode == .timeLapse, session.outputs.contains(movieOutput) { session.removeOutput(movieOutput) }
-            try configureVideoDevice(device)
+            try configureVideoInput(videoInput)
             if selectedMode == .timeLapse { installFrameOutput() }
         }
     }
 
-    private func configureVideoDevice(_ device: AVCaptureDevice) throws {
+    private func configureVideoInput(_ input: AVCaptureDeviceInput) throws {
+        let device = input.device
+        let mode = selectedMode
         let targetWidth: Int32 = selectedMode == .video && selectedVideoResolution == .uhd ? 3840 : 1920
         let targetHeight: Int32 = selectedMode == .video && selectedVideoResolution == .uhd ? 2160 : 1080
         let rate = Double(selectedMode == .timeLapse ? 30 : selectedVideoFPS)
         let supports: (AVCaptureDevice.Format) -> Bool = { format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return dimensions.width == targetWidth && dimensions.height == targetHeight &&
-                format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= rate && $0.maxFrameRate >= rate }
+            guard dimensions.width == targetWidth && dimensions.height == targetHeight,
+                  format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= rate && $0.maxFrameRate >= rate })
+            else { return false }
+            if mode == .cinematic {
+                if #available(iOS 26, *) { return format.isCinematicVideoCaptureSupported }
+                return false
+            }
+            if mode == .stabilized {
+                if #available(iOS 18, *) { return format.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced) }
+                return false
+            }
+            return true
         }
         guard let format = supports(device.activeFormat) ? device.activeFormat : device.formats.first(where: supports) else {
+            if mode == .cinematic { throw CameraError.cinematicUnavailable }
+            if mode == .stabilized { throw CameraError.enhancedStabilizationUnavailable }
             throw CameraError.videoFormatUnavailable
         }
         try device.lockForConfiguration()
-        defer { device.unlockForConfiguration() }
         if device.activeFormat !== format { device.activeFormat = format }
         let duration = CMTime(value: 1, timescale: CMTimeScale(Int(rate)))
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
+        device.unlockForConfiguration()
+        if mode == .cinematic, #available(iOS 26, *) {
+            guard input.isCinematicVideoCaptureSupported else { throw CameraError.cinematicUnavailable }
+            input.isCinematicVideoCaptureEnabled = true
+        }
         let label = "\(selectedVideoResolution.label) · \(selectedVideoFPS)"
         let available = (selectedMode == .slowMotion ? [120, 240] : [24, 30, 60]).filter { fps in
             device.formats.contains { format in
@@ -1088,8 +1142,23 @@ extension CameraService: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
                     from connections: [AVCaptureConnection]) {
         sessionQueue.async { [weak self] in
-            self?.recordingRequested = false
-            self?.publish { $0.isPreparingRecording = false; $0.isRecording = true; $0.recordingStarted = Date() }
+            guard let self else { return }
+            self.recordingRequested = false
+            if self.selectedMode == .cinematic || self.selectedMode == .stabilized,
+               let connection = self.movieOutput.connection(with: .video) {
+                var receipt: [String: Any] = ["stage": "special_video_recording",
+                    "mode": self.selectedMode.rawValue,
+                    "file": fileURL.lastPathComponent,
+                    "activeStabilization": connection.activeVideoStabilizationMode.rawValue]
+                if #available(iOS 26, *) {
+                    receipt["cinematicEnabled"] = self.videoInput?.isCinematicVideoCaptureEnabled == true
+                }
+                if #available(iOS 18, *) {
+                    receipt["enhancedStabilizationActive"] = connection.activeVideoStabilizationMode == .cinematicExtendedEnhanced
+                }
+                NativeLabLog.write(receipt)
+            }
+            self.publish { $0.isPreparingRecording = false; $0.isRecording = true; $0.recordingStarted = Date() }
         }
     }
 
