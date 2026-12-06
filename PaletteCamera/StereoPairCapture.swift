@@ -4,6 +4,8 @@ import simd
 
 /// Captures one synchronized rear pair for rectification. Files stay in the app's lab directory.
 final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    enum Mode { case single, timing, clip }
+
     static let shared = StereoPairCapture()
     private let queue = DispatchQueue(label: "local.palette.stereopair")
     private var session: AVCaptureMultiCamSession?
@@ -14,22 +16,25 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var devices: [AVCaptureDevice] = []
     private var extrinsic = [Float]()
     private var requestID: UUID?
-    private var wantsSequence = false
+    private var mode = Mode.single
     private var discardedFrames = [0, 0]
     private var sequenceTimes: [[Double]] = []
     private var firstFrames: [CMSampleBuffer]?
+    private var clipFrames: [[ClipFrame]] = []
+    private var phaseAttempts: [[String: Any]] = []
+    private var phaseMisses = 0
+    private static let maxClipSkew = 0.004
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
     private struct Failure: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
 
-    func capture(sequence: Bool = false) {
+    func capture(mode: Mode = .single, id: UUID = UUID()) {
         queue.async {
             guard self.requestID == nil else { return }
-            let id = UUID()
             self.requestID = id
-            self.wantsSequence = sequence
+            self.mode = mode
             do { try self.start() } catch { self.fail(error.localizedDescription); return }
             self.queue.asyncAfter(deadline: .now() + 10) {
                 if self.requestID == id { self.fail("双摄未及时返回可用的同步帧") }
@@ -84,6 +89,11 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 let connection = AVCaptureConnection(inputPorts: [port], output: output)
                 guard capture.canAddConnection(connection) else { throw Failure("无法同时连接两枚镜头") }
                 capture.addConnection(connection)
+                if mode == .clip {
+                    let format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    guard output.availableVideoPixelFormatTypes.contains(format) else { throw Failure("双摄无法输出录像像素格式") }
+                    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+                }
                 if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
                 if connection.isCameraIntrinsicMatrixDeliverySupported { connection.isCameraIntrinsicMatrixDeliveryEnabled = true }
                 outputs.append(output)
@@ -112,7 +122,12 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         closestSkew = min(closestSkew, skew(nearest))
         guard received.min() ?? 0 >= 10, skew(nearest) <= 1.0 / 60 else { return }
         let frames = index == 0 ? [sampleBuffer, nearest] : [nearest, sampleBuffer]
-        if wantsSequence {
+        if mode != .single {
+            if mode == .clip && skew(nearest) > Self.maxClipSkew {
+                phaseMisses += 1
+                if phaseMisses >= 6 || !sequenceTimes.isEmpty { retryClipPhase() }
+                return
+            }
             appendSequence(frames, id: id)
             return
         }
@@ -134,12 +149,21 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private func appendSequence(_ frames: [CMSampleBuffer], id: UUID) {
         let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0).seconds }
         guard sequenceTimes.last.map({ times[0] > $0[0] && times[1] > $0[1] }) ?? true else { return }
+        if mode == .clip, let previous = sequenceTimes.last,
+           zip(times, previous).contains(where: { $0.0 - $0.1 > 0.05 }) {
+            retryClipPhase()
+            return
+        }
         for lens in buffers.indices {
             let count = buffers[lens].count
             buffers[lens].removeAll { CMSampleBufferGetPresentationTimeStamp($0).seconds <= times[lens] }
             discardedFrames[lens] += count - buffers[lens].count - 1
         }
         sequenceTimes.append(times)
+        if mode == .clip {
+            appendClipPixels(frames, id: id)
+            return
+        }
         if firstFrames == nil { firstFrames = frames }
         guard sequenceTimes.count == 30, let firstFrames else { return }
         let folder = URL.documentsDirectory.appending(path: "StereoVideoSequences").appending(path: id.uuidString)
@@ -164,6 +188,99 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         }
     }
 
+    private func retryClipPhase() {
+        rememberPhase()
+        guard phaseAttempts.count < 5 else {
+            fail("多次启动后，双摄仍未达到空间视频的时间差要求")
+            return
+        }
+        releaseSession()
+        resetSamples()
+        do { try start() } catch { fail(error.localizedDescription) }
+    }
+
+    private func rememberPhase() {
+        var summary: [String: Any] = ["acceptedPairs": sequenceTimes.count, "phaseMisses": phaseMisses]
+        if closestSkew.isFinite { summary["closestSkewMS"] = closestSkew * 1_000 }
+        phaseAttempts.append(summary)
+    }
+
+    private func appendClipPixels(_ frames: [CMSampleBuffer], id: UUID) {
+        let folder = URL.documentsDirectory.appending(path: "StereoVideoClips").appending(path: id.uuidString)
+        do {
+            clipFrames.append(try frames.map { try ClipFrame(sample: $0) })
+            guard clipFrames.count == 30 else { return }
+            rememberPhase()
+            let calibration = extrinsic
+            let staged = clipFrames
+            releaseSession()
+            let context = CIContext()
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let pixels: [[[String: Any]]] = try staged.enumerated().map { index, pair in
+                let directory = folder.appending(path: String(format: "%02d", index))
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                return try pair.enumerated().map { lens, frame in
+                    let name = lens == 0 ? "wide" : "ultra"
+                    try context.writeJPEGRepresentation(of: CIImage(cvPixelBuffer: frame.pixels), to: directory.appending(path: name + ".jpg"), colorSpace: space)
+                    return ["lens": name, "width": CVPixelBufferGetWidth(frame.pixels), "height": CVPixelBufferGetHeight(frame.pixels),
+                            "ptsSeconds": frame.seconds, "intrinsicsColumnMajor": frame.intrinsics]
+                }
+            }
+            let report: [String: Any] = ["stage": "stereo_video_clip", "commandID": id.uuidString, "pair": id.uuidString,
+                                         "ptsSeconds": sequenceTimes, "frames": pixels, "phaseAttempts": phaseAttempts,
+                                         "wideToUltraColumnMajorMM": calibration]
+            try JSONSerialization.data(withJSONObject: report).write(to: folder.appending(path: "clip.json"), options: .atomic)
+            NativeLabLog.write(report)
+            stop()
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            fail(error.localizedDescription)
+        }
+    }
+
+    private struct ClipFrame {
+        let pixels: CVPixelBuffer
+        let seconds: Double
+        let intrinsics: [Float]
+
+        init(sample: CMSampleBuffer) throws {
+            guard let source = CMSampleBufferGetImageBuffer(sample) else { throw Failure("缺少镜头像素") }
+            let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+            var copy: CVPixelBuffer?
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, CVPixelBufferGetPixelFormatType(source),
+                                      attributes, &copy) == kCVReturnSuccess, let copy else { throw Failure("无法复制双摄画面") }
+            guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { throw Failure("无法读取双摄画面") }
+            defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+            guard CVPixelBufferLockBaseAddress(copy, []) == kCVReturnSuccess else { throw Failure("无法写入双摄画面") }
+            defer { CVPixelBufferUnlockBaseAddress(copy, []) }
+            let planes = CVPixelBufferGetPlaneCount(source)
+            for plane in 0..<max(1, planes) {
+                let src = planes == 0 ? CVPixelBufferGetBaseAddress(source) : CVPixelBufferGetBaseAddressOfPlane(source, plane)
+                let dst = planes == 0 ? CVPixelBufferGetBaseAddress(copy) : CVPixelBufferGetBaseAddressOfPlane(copy, plane)
+                let srcStride = planes == 0 ? CVPixelBufferGetBytesPerRow(source) : CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+                let dstStride = planes == 0 ? CVPixelBufferGetBytesPerRow(copy) : CVPixelBufferGetBytesPerRowOfPlane(copy, plane)
+                let rows = planes == 0 ? height : CVPixelBufferGetHeightOfPlane(source, plane)
+                guard let src, let dst else { throw Failure("双摄画面的存储不完整") }
+                for row in 0..<rows {
+                    dst.advanced(by: row * dstStride).copyMemory(from: src.advanced(by: row * srcStride), byteCount: min(srcStride, dstStride))
+                }
+            }
+            CVBufferPropagateAttachments(source, copy)
+            self.pixels = copy
+            self.seconds = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            self.intrinsics = StereoPairCapture.intrinsics(of: sample)
+        }
+    }
+
+    private static func intrinsics(of sample: CMSampleBuffer) -> [Float] {
+        guard let data = CMGetAttachment(sample, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+                                        attachmentModeOut: nil) as? Data, data.count == MemoryLayout<simd_float3x3>.size else { return [] }
+        let matrix = data.withUnsafeBytes { $0.loadUnaligned(as: simd_float3x3.self) }
+        return (0..<3).flatMap { c in (0..<3).map { r in matrix[c][r] } }
+    }
+
     private func saveFrames(_ frames: [CMSampleBuffer], at folder: URL, context: CIContext) throws -> [String: Any] {
         let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0).seconds }
         let records = try frames.enumerated().map { index, sample -> [String: Any] in
@@ -171,14 +288,8 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             let name = index == 0 ? "wide" : "ultra"
             try context.writeJPEGRepresentation(of: CIImage(cvPixelBuffer: buffer), to: folder.appending(path: name + ".jpg"),
                                                 colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
-            var intrinsic = [Float]()
-            if let data = CMGetAttachment(sample, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
-                                          attachmentModeOut: nil) as? Data, data.count == MemoryLayout<simd_float3x3>.size {
-                let m = data.withUnsafeBytes { $0.loadUnaligned(as: simd_float3x3.self) }
-                intrinsic = (0..<3).flatMap { c in (0..<3).map { r in m[c][r] } }
-            }
             return ["lens": name, "width": CVPixelBufferGetWidth(buffer), "height": CVPixelBufferGetHeight(buffer),
-                    "ptsSeconds": times[index], "intrinsicsColumnMajor": intrinsic]
+                    "ptsSeconds": times[index], "intrinsicsColumnMajor": Self.intrinsics(of: sample)]
         }
         return ["frames": records, "wideToUltraColumnMajorMM": extrinsic, "pairSkewMS": abs(times[0] - times[1]) * 1_000]
     }
@@ -187,16 +298,29 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         var diagnostics: [String: Any] = ["stage": "stereo_pair_failed", "reason": message, "framesPerLens": received,
                                          "running": session?.isRunning == true, "interrupted": session?.isInterrupted == true]
         if closestSkew.isFinite { diagnostics["closestSkewMS"] = closestSkew * 1000 }
-        if wantsSequence {
+        if mode != .single {
             diagnostics["stage"] = "stereo_video_sequence_failed"
             diagnostics["acceptedPairs"] = sequenceTimes.count
             diagnostics["discardedFrames"] = discardedFrames
+        }
+        if mode == .clip {
+            diagnostics["stage"] = "stereo_video_clip_failed"
+            diagnostics["commandID"] = requestID?.uuidString
+            diagnostics["phaseAttempts"] = phaseAttempts
         }
         NativeLabLog.write(diagnostics)
         stop()
     }
 
     private func stop() {
+        releaseSession()
+        resetSamples()
+        requestID = nil
+        mode = .single
+        phaseAttempts = []
+    }
+
+    private func releaseSession() {
         for output in outputs { output.setSampleBufferDelegate(nil, queue: nil) }
         session?.stopRunning()
         session = nil
@@ -210,8 +334,12 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 device.unlockForConfiguration()
             }
         }
-        outputs = []; devices = []; extrinsic = []; previous = []; requestID = nil
+        outputs = []; devices = []; extrinsic = []; previous = []
+    }
+
+    private func resetSamples() {
         buffers = [[], []]; received = [0, 0]; closestSkew = .infinity
-        wantsSequence = false; discardedFrames = [0, 0]; sequenceTimes = []; firstFrames = nil
+        discardedFrames = [0, 0]; sequenceTimes = []; firstFrames = nil
+        phaseMisses = 0; clipFrames = []
     }
 }
