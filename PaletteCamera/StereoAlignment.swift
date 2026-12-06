@@ -35,22 +35,38 @@ enum StereoAlignment {
         let images = [blur(left, width: width, height: height), blur(right, width: width, height: height)]
         let offsets = video ? videoOffsets : photoOffsets
         let radius = offsets.last!
-        let tile = video ? 20 : 36
+        let tile = video ? 10 : 36
         let horizontal = min(160, max(32, video ? width / 4 : width / 8))
-        let points = corners(images[0], width: width, height: height, radius: radius, tileSize: tile)
         let patch = offsets.flatMap { y in offsets.map { y * width + $0 } }
-        return images[0].withUnsafeBufferPointer { a in
-            images[1].withUnsafeBufferPointer { b in
-                points.compactMap { point -> (Point, Point)? in
-                    guard let right = match(a, to: b, at: point, width: width, height: height,
-                                            offsets: patch, radius: radius, horizontal: horizontal),
-                          let left = match(b, to: a, at: right, width: width, height: height,
-                                           offsets: patch, radius: radius, horizontal: horizontal),
-                          max(abs(left.x - point.x), abs(left.y - point.y)) <= 1 else { return nil }
-                    return (point, right)
+        func reciprocal(_ from: Int, direction: Int) -> [(Point, Point)] {
+            let points = corners(images[from], width: width, height: height, radius: radius, tileSize: tile, spacing: video ? 8 : 0)
+            return images[from].withUnsafeBufferPointer { a in
+                images[1-from].withUnsafeBufferPointer { b in
+                    points.compactMap { point -> (Point, Point)? in
+                        guard let other = match(a, to: b, at: point, width: width, height: height,
+                                                offsets: patch, radius: radius, horizontal: horizontal, direction: direction),
+                              let back = match(b, to: a, at: other, width: width, height: height,
+                                               offsets: patch, radius: radius, horizontal: horizontal, direction: -direction),
+                              max(abs(back.x - point.x), abs(back.y - point.y)) <= 1 else { return nil }
+                        return (point, other)
+                    }
                 }
             }
         }
+        let forward = reciprocal(0, direction: video ? -1 : 0)
+        guard video else { return forward }
+        // After rectification, near objects have positive horizontal disparity.
+        // Keep independent correspondences from both viewpoints.
+        let backward = reciprocal(1, direction: 1).map { ($0.1, $0.0) }
+        var combined: [(Point, Point)] = []
+        func notNear(_ a: Point, _ b: Point) -> Bool {
+            let d = a - b
+            return d.x * d.x + d.y * d.y >= 36
+        }
+        for pair in forward + backward where combined.allSatisfy({ notNear(pair.0, $0.0) && notNear(pair.1, $0.1) }) {
+            combined.append(pair)
+        }
+        return combined
     }
 
     static func metrics(_ matches: [(Point, Point)], width: Int, height: Int) -> Metrics {
@@ -84,7 +100,7 @@ enum StereoAlignment {
         return smoothed
     }
 
-    private static func corners(_ pixels: [UInt8], width: Int, height: Int, radius: Int, tileSize: Int) -> [Point] {
+    private static func corners(_ pixels: [UInt8], width: Int, height: Int, radius: Int, tileSize: Int, spacing: Int) -> [Point] {
         var points: [(strength: Double, point: Point)] = []
         for top in stride(from: radius, to: height - radius, by: tileSize) {
             for left in stride(from: radius, to: width - radius, by: tileSize) {
@@ -110,19 +126,30 @@ enum StereoAlignment {
                 if best.0 > 40 { points.append(best) }
             }
         }
-        return points.sorted { $0.strength > $1.strength }.prefix(240).map(\.point)
+        let ranked = points.sorted { $0.strength > $1.strength }
+        guard spacing > 0 else { return ranked.prefix(240).map(\.point) }
+        var picked: [Point] = []
+        for candidate in ranked where picked.allSatisfy({
+            let difference = $0 - candidate.point
+            return difference.x * difference.x + difference.y * difference.y >= spacing * spacing
+        }) {
+            picked.append(candidate.point)
+            if picked.count == 240 { break }
+        }
+        return picked
     }
 
     private static func match(_ source: UnsafeBufferPointer<UInt8>, to target: UnsafeBufferPointer<UInt8>,
                               at point: Point, width: Int, height: Int,
-                              offsets: [Int], radius: Int, horizontal: Int) -> Point? {
+                              offsets: [Int], radius: Int, horizontal: Int, direction: Int) -> Point? {
         let samples = offsets.map { Int(source[point.y * width + point.x + $0]) }
         let n = samples.count
         let sum = samples.reduce(0, +)
         let centered = samples.map { n * $0 - sum }
         let energy = zip(samples, centered).reduce(0) { $0 + $1.0 * $1.1 }
         guard energy >= n * n * 16 else { return nil }
-        let firstX = max(radius, point.x - horizontal), lastX = min(width - radius - 1, point.x + horizontal)
+        let firstX = max(radius, point.x - (direction > 0 ? 2 : horizontal))
+        let lastX = min(width - radius - 1, point.x + (direction < 0 ? 2 : horizontal))
         let firstY = max(radius, point.y - 12), lastY = min(height - radius - 1, point.y + 12)
         let rowLength = lastX - firstX + 1
         var scores = [Float](repeating: -1, count: rowLength * (lastY - firstY + 1))
