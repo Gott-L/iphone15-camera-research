@@ -56,7 +56,8 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             self.clipLength = length
             self.didFinish = didFinish
             do { try self.start() } catch { self.fail(error.localizedDescription); return }
-            self.queue.asyncAfter(deadline: .now() + (mode.writesClip ? 7 + 3 * length.rawValue : 10)) {
+            let seconds = mode.writesClip ? 7 + 3 * length.rawValue : 10
+            self.queue.asyncAfter(deadline: .now() + .seconds(seconds)) {
                 if self.requestID == id { self.fail("双摄未及时返回可用的同步帧") }
             }
         }
