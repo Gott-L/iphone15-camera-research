@@ -3,8 +3,14 @@
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
 @class AVCapturePhoto, AVCapturePhotoOutput, AVCapturePhotoSettings, AVCaptureVideoPreviewLayer, PHAsset;
+@class AVCaptureDevice, AVCaptureDeviceFormat, AVCaptureDeviceInput;
 
 NS_ASSUME_NONNULL_BEGIN
+FOUNDATION_EXPORT BOOL PaletteCinematicFormatSupported(AVCaptureDeviceFormat *format);
+FOUNDATION_EXPORT BOOL PaletteCinematicEnabled(AVCaptureDeviceInput *input);
+FOUNDATION_EXPORT BOOL PaletteSetCinematicEnabled(AVCaptureDeviceInput *input, BOOL enabled);
+FOUNDATION_EXPORT void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint point, BOOL fixed);
+
 @interface PaletteThumbnailStyleProbe : NSObject
 - (instancetype)initWithLog:(void (^)(NSDictionary<NSString *,id> *))log NS_SWIFT_NAME(init(log:));
 - (void)start;

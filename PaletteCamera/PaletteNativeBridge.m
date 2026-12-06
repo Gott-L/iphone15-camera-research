@@ -6,6 +6,61 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 
+// Public AVFoundation selectors introduced in iOS 26. The older CI SDK can
+// compile the typed declarations, and only a supporting runtime receives them.
+#if __IPHONE_OS_VERSION_MAX_ALLOWED < 260000
+@interface AVCaptureDeviceFormat (PaletteCinematicSDK)
+@property(nonatomic, readonly, getter=isCinematicVideoCaptureSupported) BOOL cinematicVideoCaptureSupported;
+@end
+@interface AVCaptureDeviceInput (PaletteCinematicSDK)
+@property(nonatomic, readonly, getter=isCinematicVideoCaptureSupported) BOOL cinematicVideoCaptureSupported;
+@property(nonatomic, getter=isCinematicVideoCaptureEnabled) BOOL cinematicVideoCaptureEnabled;
+@end
+typedef NS_ENUM(NSInteger, AVCaptureCinematicVideoFocusMode) {
+    AVCaptureCinematicVideoFocusModeStrong = 1,
+    AVCaptureCinematicVideoFocusModeWeak = 2
+};
+@interface AVCaptureDevice (PaletteCinematicSDK)
+- (void)setCinematicVideoFixedFocusAtPoint:(CGPoint)point focusMode:(AVCaptureCinematicVideoFocusMode)mode;
+- (void)setCinematicVideoTrackingFocusAtPoint:(CGPoint)point focusMode:(AVCaptureCinematicVideoFocusMode)mode;
+@end
+#endif
+
+BOOL PaletteCinematicFormatSupported(AVCaptureDeviceFormat *format) {
+    if (@available(iOS 26.0, *)) {
+        return [format respondsToSelector:@selector(isCinematicVideoCaptureSupported)] && format.isCinematicVideoCaptureSupported;
+    }
+    return NO;
+}
+
+BOOL PaletteCinematicEnabled(AVCaptureDeviceInput *input) {
+    if (@available(iOS 26.0, *)) {
+        return [input respondsToSelector:@selector(isCinematicVideoCaptureEnabled)] && input.isCinematicVideoCaptureEnabled;
+    }
+    return NO;
+}
+
+BOOL PaletteSetCinematicEnabled(AVCaptureDeviceInput *input, BOOL enabled) {
+    if (@available(iOS 26.0, *)) {
+        if (![input respondsToSelector:@selector(setCinematicVideoCaptureEnabled:)]) return NO;
+        if (enabled && (![input respondsToSelector:@selector(isCinematicVideoCaptureSupported)] ||
+                        !input.isCinematicVideoCaptureSupported)) return NO;
+        input.cinematicVideoCaptureEnabled = enabled;
+        return PaletteCinematicEnabled(input) == enabled;
+    }
+    return NO;
+}
+
+void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint point, BOOL fixed) {
+    if (@available(iOS 26.0, *)) {
+        if (fixed && [device respondsToSelector:@selector(setCinematicVideoFixedFocusAtPoint:focusMode:)]) {
+            [device setCinematicVideoFixedFocusAtPoint:point focusMode:AVCaptureCinematicVideoFocusModeStrong];
+        } else if (!fixed && [device respondsToSelector:@selector(setCinematicVideoTrackingFocusAtPoint:focusMode:)]) {
+            [device setCinematicVideoTrackingFocusAtPoint:point focusMode:AVCaptureCinematicVideoFocusModeWeak];
+        }
+    }
+}
+
 // Research adapter: loads the framework already present on this iPhone.
 // It never changes MobileGestalt, CFPreferences domains, system files or entitlements.
 static id PaletteCapabilities;

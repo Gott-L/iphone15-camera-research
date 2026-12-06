@@ -400,9 +400,9 @@ final class CameraService: NSObject, ObservableObject {
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                if #available(iOS 26, *), input.isCinematicVideoCaptureEnabled {
+                if PaletteCinematicEnabled(input) {
                     let location = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
-                    device.setCinematicVideoFixedFocus(at: location, focusMode: .strong)
+                    PaletteSetCinematicFocus(device, location, true)
                     self.publish { $0.focusLocked = true }
                     return
                 }
@@ -548,8 +548,8 @@ final class CameraService: NSObject, ObservableObject {
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                if #available(iOS 26, *), input.isCinematicVideoCaptureEnabled {
-                    device.setCinematicVideoTrackingFocus(at: normalizedPoint, focusMode: .weak)
+                if PaletteCinematicEnabled(input) {
+                    PaletteSetCinematicFocus(device, normalizedPoint, false)
                     self.publish { $0.focusLocked = false }
                     return
                 }
@@ -851,7 +851,8 @@ final class CameraService: NSObject, ObservableObject {
         let requestedZoom = CGFloat((lens == .telephoto2x ? 2.0 : 1.0) * wideBase)
         device.videoZoomFactor = min(max(requestedZoom, device.minAvailableVideoZoomFactor),
                                      device.maxAvailableVideoZoomFactor)
-        if device.isFocusModeSupported(.continuousAutoFocus) {
+        let usesCinematicFocus = videoInput.map { $0.device === device && PaletteCinematicEnabled($0) } ?? false
+        if !usesCinematicFocus, device.isFocusModeSupported(.continuousAutoFocus) {
             device.focusMode = .continuousAutoFocus
         }
         if device.isExposureModeSupported(.continuousAutoExposure) {
@@ -1013,8 +1014,8 @@ final class CameraService: NSObject, ObservableObject {
         defer { session.commitConfiguration() }
         // A depth/semantic photo session may use the device's own dual-wide input.
         // Cinematic needs the same dual-wide input. Ordinary movies can use the physical camera.
-        if #available(iOS 26, *), videoInput?.isCinematicVideoCaptureEnabled == true {
-            videoInput?.isCinematicVideoCaptureEnabled = false
+        if let videoInput, PaletteCinematicEnabled(videoInput) {
+            _ = PaletteSetCinematicEnabled(videoInput, false)
         }
         if let device = videoInput?.device, selectedLens == .wide || selectedLens == .telephoto2x {
             if device.isVirtualDevice != wantsDualWide {
@@ -1073,10 +1074,7 @@ final class CameraService: NSObject, ObservableObject {
             guard dimensions.width == targetWidth && dimensions.height == targetHeight,
                   format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= rate && $0.maxFrameRate >= rate })
             else { return false }
-            if mode == .cinematic {
-                if #available(iOS 26, *) { return format.isCinematicVideoCaptureSupported }
-                return false
-            }
+            if mode == .cinematic { return PaletteCinematicFormatSupported(format) }
             if mode == .stabilized {
                 if #available(iOS 18, *) { return format.isVideoStabilizationModeSupported(.cinematicExtendedEnhanced) }
                 return false
@@ -1094,9 +1092,8 @@ final class CameraService: NSObject, ObservableObject {
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
         device.unlockForConfiguration()
-        if mode == .cinematic, #available(iOS 26, *) {
-            guard input.isCinematicVideoCaptureSupported else { throw CameraError.cinematicUnavailable }
-            input.isCinematicVideoCaptureEnabled = true
+        if mode == .cinematic, !PaletteSetCinematicEnabled(input, true) {
+            throw CameraError.cinematicUnavailable
         }
         let label = "\(selectedVideoResolution.label) · \(selectedVideoFPS)"
         let available = (selectedMode == .slowMotion ? [120, 240] : [24, 30, 60]).filter { fps in
@@ -1150,9 +1147,7 @@ extension CameraService: AVCaptureFileOutputRecordingDelegate {
                     "mode": self.selectedMode.rawValue,
                     "file": fileURL.lastPathComponent,
                     "activeStabilization": connection.activeVideoStabilizationMode.rawValue]
-                if #available(iOS 26, *) {
-                    receipt["cinematicEnabled"] = self.videoInput?.isCinematicVideoCaptureEnabled == true
-                }
+                receipt["cinematicEnabled"] = self.videoInput.map { PaletteCinematicEnabled($0) } ?? false
                 if #available(iOS 18, *) {
                     receipt["enhancedStabilizationActive"] = connection.activeVideoStabilizationMode == .cinematicExtendedEnhanced
                 }

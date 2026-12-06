@@ -1,6 +1,8 @@
 import AVFoundation
 import AVKit
+#if canImport(Cinematic)
 import Cinematic
+#endif
 import Foundation
 import Photos
 import SwiftUI
@@ -30,6 +32,7 @@ enum MovieLibrary {
         let fps = try await track.load(.nominalFrameRate)
         var result: [String: Any] = ["seconds": times.seconds, "actualFPS": fps,
             "width": size.width, "height": size.height, "hasAudio": !audio.isEmpty]
+        #if canImport(Cinematic)
         if #available(iOS 17, *) {
             let cinematic = try? await CNAssetInfo(asset: asset)
             result["cinematic"] = cinematic != nil
@@ -37,6 +40,7 @@ enum MovieLibrary {
                 result["cinematicTrackCount"] = cinematic.allCinematicTracks.count
             }
         }
+        #endif
         return result
     }
 
@@ -65,12 +69,13 @@ enum MovieLibrary {
             }.sorted { $0.date > $1.date }
     }
 
-    static func saveToPhotos(_ url:URL) async throws {
+    @discardableResult static func saveToPhotos(_ url:URL) async throws -> String {
         let link=url.appendingPathExtension("photos.json")
         if FileManager.default.fileExists(atPath:link.path),
-           let data=try? Data(contentsOf:link),let existing=try? JSONDecoder().decode(String.self,from:data),!existing.isEmpty {return}
+           let data=try? Data(contentsOf:link),let existing=try? JSONDecoder().decode(String.self,from:data),!existing.isEmpty {return existing}
         let identifier=try await SystemPhotos.saveMovie(url)
         try JSONEncoder().encode(identifier).write(to:link,options:.atomic)
+        return identifier
     }
 
 }

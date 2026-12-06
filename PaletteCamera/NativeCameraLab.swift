@@ -63,7 +63,7 @@ struct NativeCameraLab: View {
         return bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
     }
 
-    @MainActor private func recordSpecialVideo(_ mode: CaptureMode, command: String) async {
+    @MainActor private func recordSpecialVideo(_ mode: CaptureMode, command: String, save: Bool) async {
         var result: [String: Any] = ["stage": "special_video_result", "commandID": command, "mode": mode.rawValue]
         guard !showNative, !showSoftware, !showSpatialViewfinder, !metadataAudit.running,
               !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording, !specialVideoRecording,
@@ -102,6 +102,21 @@ struct NativeCameraLab: View {
             guard let file else { throw MovieCaptureError.writerFailed }
             result["file"] = file.lastPathComponent
             result.merge(try await MovieLibrary.formatReceipt(file)) { _, new in new }
+            if save {
+                let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                guard status == .authorized || status == .limited else { throw PhotoStoreError.photosAccessDenied }
+                let identifier = try await MovieLibrary.saveToPhotos(file)
+                let expires = clock.now + .seconds(6)
+                while clock.now < expires {
+                    if let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+                        let cinematic = asset.mediaSubtypes.contains(.videoCinematic)
+                        result["photosCinematic"] = cinematic
+                        result["assetToken"] = SystemPhotos.token(identifier)
+                        if mode != .cinematic || cinematic { break }
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            }
         } catch {
             result["error"] = camera.errorMessage ?? error.localizedDescription
         }
@@ -838,7 +853,7 @@ struct NativeCameraLab: View {
         case "recordSpecialVideo":
             if onCameraExit == nil, let mode = command["mode"].flatMap(CaptureMode.init(rawValue:)),
                [.cinematic, .stabilized, .video].contains(mode) {
-                Task { await recordSpecialVideo(mode, command: id) }
+                Task { await recordSpecialVideo(mode, command: id, save: command["save"] == "true") }
             }
         case "recordAndSaveSpatialClip":
             if #available(iOS 18, *), onCameraExit == nil, let token = UUID(uuidString: id) {
