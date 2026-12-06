@@ -3,8 +3,12 @@ import CoreImage
 import simd
 
 /// Captures one synchronized rear pair for rectification. Files stay in the app's lab directory.
-final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    enum Mode { case single, timing, clip }
+final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    enum Mode {
+        case single, timing, clip, clipWithAudio
+
+        var writesClip: Bool { self == .clip || self == .clipWithAudio }
+    }
 
     static let shared = StereoPairCapture()
     private let queue = DispatchQueue(label: "local.palette.stereopair")
@@ -13,9 +17,13 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var received = [0, 0]
     private var closestSkew = Double.infinity
     private var outputs: [AVCaptureVideoDataOutput] = []
+    private var audioOutput: AVCaptureAudioDataOutput?
+    private var clipAudio: StereoClipAudio?
+    private var audioWindow: (start: Double, end: Double)?
     private var devices: [AVCaptureDevice] = []
     private var extrinsic = [Float]()
     private var requestID: UUID?
+    private var didFinish: (@Sendable (Bool) -> Void)?
     private var mode = Mode.single
     private var discardedFrames = [0, 0]
     private var sequenceTimes: [[Double]] = []
@@ -24,17 +32,19 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var phaseAttempts: [[String: Any]] = []
     private var phaseMisses = 0
     private static let maxClipSkew = 0.004
+    private static let clipFrameCount = 30
     private var previous: [(AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)] = []
     private struct Failure: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
 
-    func capture(mode: Mode = .single, id: UUID = UUID()) {
+    func capture(mode: Mode = .single, id: UUID = UUID(), didFinish: (@Sendable (Bool) -> Void)? = nil) {
         queue.async {
-            guard self.requestID == nil else { return }
+            guard self.requestID == nil else { didFinish?(false); return }
             self.requestID = id
             self.mode = mode
+            self.didFinish = didFinish
             do { try self.start() } catch { self.fail(error.localizedDescription); return }
             self.queue.asyncAfter(deadline: .now() + 10) {
                 if self.requestID == id { self.fail("双摄未及时返回可用的同步帧") }
@@ -89,7 +99,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 let connection = AVCaptureConnection(inputPorts: [port], output: output)
                 guard capture.canAddConnection(connection) else { throw Failure("无法同时连接两枚镜头") }
                 capture.addConnection(connection)
-                if mode == .clip {
+                if mode.writesClip {
                     let format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                     guard output.availableVideoPixelFormatTypes.contains(format) else { throw Failure("双摄无法输出录像像素格式") }
                     output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
@@ -99,6 +109,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 outputs.append(output)
                 output.setSampleBufferDelegate(self, queue: queue)
             }
+            if mode == .clipWithAudio { try attachMicrophone(to: capture) }
         } catch { capture.commitConfiguration(); throw error }
         capture.commitConfiguration()
         guard capture.hardwareCost <= 1 else { throw Failure("所选双摄格式超出硬件预算") }
@@ -106,8 +117,35 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         guard capture.isRunning else { throw Failure("双摄会话未启动") }
     }
 
+    private func attachMicrophone(to capture: AVCaptureMultiCamSession) throws {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw Failure("麦克风权限尚未开启") }
+        guard let microphone = AVCaptureDevice.default(for: .audio) else { throw Failure("没有可用的麦克风") }
+        let input = try AVCaptureDeviceInput(device: microphone)
+        let output = AVCaptureAudioDataOutput()
+        guard capture.canAddInput(input), let port = input.ports.first(where: { $0.mediaType == .audio }) else {
+            throw Failure("双摄会话无法添加麦克风")
+        }
+        capture.addInputWithNoConnections(input)
+        guard capture.canAddOutput(output) else { throw Failure("双摄会话无法输出麦克风音频") }
+        capture.addOutputWithNoConnections(output)
+        let connection = AVCaptureConnection(inputPorts: [port], output: output)
+        guard capture.canAddConnection(connection) else { throw Failure("双摄会话无法连接麦克风") }
+        capture.addConnection(connection)
+        clipAudio = StereoClipAudio()
+        audioOutput = output
+        output.setSampleBufferDelegate(self, queue: queue)
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let id = requestID, let index = outputs.firstIndex(where: { $0 === output }),
+        guard let id = requestID else { return }
+        if output === audioOutput {
+            do {
+                try clipAudio?.append(sampleBuffer)
+                if let audioWindow, clipAudio?.covers(end: audioWindow.end) == true { finishClip(id: id) }
+            } catch { fail(error.localizedDescription) }
+            return
+        }
+        guard audioWindow == nil, let index = outputs.firstIndex(where: { $0 === output }),
               CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         guard time.isFinite else { return }
@@ -123,7 +161,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         guard received.min() ?? 0 >= 10, skew(nearest) <= 1.0 / 60 else { return }
         let frames = index == 0 ? [sampleBuffer, nearest] : [nearest, sampleBuffer]
         if mode != .single {
-            if mode == .clip && skew(nearest) > Self.maxClipSkew {
+            if mode.writesClip && skew(nearest) > Self.maxClipSkew {
                 phaseMisses += 1
                 if phaseMisses >= 6 || !sequenceTimes.isEmpty { retryClipPhase() }
                 return
@@ -149,7 +187,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private func appendSequence(_ frames: [CMSampleBuffer], id: UUID) {
         let times = frames.map { CMSampleBufferGetPresentationTimeStamp($0).seconds }
         guard sequenceTimes.last.map({ times[0] > $0[0] && times[1] > $0[1] }) ?? true else { return }
-        if mode == .clip, let previous = sequenceTimes.last,
+        if mode.writesClip, let previous = sequenceTimes.last,
            zip(times, previous).contains(where: { $0.0 - $0.1 > 0.05 }) {
             retryClipPhase()
             return
@@ -160,7 +198,7 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             discardedFrames[lens] += count - buffers[lens].count - 1
         }
         sequenceTimes.append(times)
-        if mode == .clip {
+        if mode.writesClip {
             appendClipPixels(frames, id: id)
             return
         }
@@ -206,10 +244,22 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     }
 
     private func appendClipPixels(_ frames: [CMSampleBuffer], id: UUID) {
-        let folder = URL.documentsDirectory.appending(path: "StereoVideoClips").appending(path: id.uuidString)
         do {
             clipFrames.append(try frames.map { try ClipFrame(sample: $0) })
-            guard clipFrames.count == 30 else { return }
+        } catch { fail(error.localizedDescription); return }
+        guard clipFrames.count == Self.clipFrameCount else { return }
+        if mode == .clipWithAudio, let start = sequenceTimes.first {
+            let midpoint = (start[0] + start[1]) / 2
+            let deadline = midpoint + Double(Self.clipFrameCount) / 30
+            audioWindow = (midpoint, deadline)
+            guard clipAudio?.covers(end: deadline) == true else { return }
+        }
+        finishClip(id: id)
+    }
+
+    private func finishClip(id: UUID) {
+        let folder = URL.documentsDirectory.appending(path: "StereoVideoClips").appending(path: id.uuidString)
+        do {
             rememberPhase()
             let calibration = extrinsic
             let staged = clipFrames
@@ -227,9 +277,13 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                             "ptsSeconds": frame.seconds, "intrinsicsColumnMajor": frame.intrinsics]
                 }
             }
-            let report: [String: Any] = ["stage": "stereo_video_clip", "commandID": id.uuidString, "pair": id.uuidString,
+            var report: [String: Any] = ["stage": "stereo_video_clip", "commandID": id.uuidString, "pair": id.uuidString,
                                          "ptsSeconds": sequenceTimes, "frames": pixels, "phaseAttempts": phaseAttempts,
                                          "wideToUltraColumnMajorMM": calibration]
+            if let audioWindow, let clipAudio {
+                report["audio"] = try clipAudio.export(start: audioWindow.start, end: audioWindow.end,
+                                                       to: folder.appending(path: "microphone.pcm"))
+            }
             try JSONSerialization.data(withJSONObject: report).write(to: folder.appending(path: "clip.json"), options: .atomic)
             NativeLabLog.write(report)
             stop()
@@ -303,27 +357,32 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             diagnostics["acceptedPairs"] = sequenceTimes.count
             diagnostics["discardedFrames"] = discardedFrames
         }
-        if mode == .clip {
+        if mode.writesClip {
             diagnostics["stage"] = "stereo_video_clip_failed"
             diagnostics["commandID"] = requestID?.uuidString
             diagnostics["phaseAttempts"] = phaseAttempts
         }
         NativeLabLog.write(diagnostics)
-        stop()
+        stop(success: false)
     }
 
-    private func stop() {
+    private func stop(success: Bool = true) {
+        let completion = didFinish
+        didFinish = nil
         releaseSession()
         resetSamples()
         requestID = nil
         mode = .single
         phaseAttempts = []
+        completion?(success)
     }
 
     private func releaseSession() {
         for output in outputs { output.setSampleBufferDelegate(nil, queue: nil) }
+        audioOutput?.setSampleBufferDelegate(nil, queue: nil)
         session?.stopRunning()
         session = nil
+        audioOutput = nil
         for (device, format, minDuration, maxDuration) in previous {
             if (try? device.lockForConfiguration()) != nil {
                 device.activeFormat = format
@@ -340,6 +399,6 @@ final class StereoPairCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private func resetSamples() {
         buffers = [[], []]; received = [0, 0]; closestSkew = .infinity
         discardedFrames = [0, 0]; sequenceTimes = []; firstFrames = nil
-        phaseMisses = 0; clipFrames = []
+        phaseMisses = 0; clipFrames = []; clipAudio = nil; audioWindow = nil
     }
 }

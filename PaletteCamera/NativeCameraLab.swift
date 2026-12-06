@@ -35,6 +35,8 @@ struct NativeCameraLab: View {
     @State private var nativeLiveEnabled = false
     @State private var spatialPhotoRunning = false
     @State private var spatialPhotoStatus: String?
+    @State private var spatialVideoRecording = false
+    @State private var spatialVideoStatus: String?
     @State private var showSpatialViewfinder = false
     @State private var spatialViewfinderCommand: String?
     @StateObject private var nativeLibrary = SystemPhotosModel()
@@ -60,10 +62,37 @@ struct NativeCameraLab: View {
         return bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
     }
 
+    private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false) {
+        guard supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder,
+              !metadataAudit.running, !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording else { return }
+        spatialVideoRecording = true
+        spatialVideoStatus = nil
+        Task {
+            for media in [AVMediaType.video, .audio] {
+                let permission = AVCaptureDevice.authorizationStatus(for: media)
+                let allowed = mayPrompt && permission == .notDetermined
+                    ? await AVCaptureDevice.requestAccess(for: media) : permission == .authorized
+                guard allowed else {
+                    spatialVideoRecording = false
+                    let message = media == .audio ? "请允许访问麦克风" : "请允许访问相机"
+                    spatialVideoStatus = message
+                    log(["stage": "stereo_video_clip_failed", "commandID": id.uuidString, "reason": message])
+                    return
+                }
+            }
+            StereoPairCapture.shared.capture(mode: .clipWithAudio, id: id) { success in
+                Task { @MainActor in
+                    spatialVideoRecording = false
+                    spatialVideoStatus = success ? "已采集两路画面和原声，等待校正与合成" : "录制未通过检查"
+                }
+            }
+        }
+    }
+
     @available(iOS 18, *)
     private func runSpatialPhoto(archive: UUID? = nil, commandID: String = "") {
         guard supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder, !metadataAudit.running,
-              !nativeProcessor.running, !spatialPhotoRunning else { return }
+              !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording else { return }
         spatialPhotoRunning = true
         spatialPhotoStatus = nil
         Task {
@@ -169,16 +198,22 @@ struct NativeCameraLab: View {
                     log(["stage": "before_native_controller", "requestedStyles": requestStyles])
                     showNative = true
                 }
-                .disabled(metadataAudit.running || nativeProcessor.running || spatialPhotoRunning)
+                .disabled(metadataAudit.running || nativeProcessor.running || spatialPhotoRunning || spatialVideoRecording)
                 Text("双指长按取景画面可退出实验。现有原片保留；能力请求仅作用于本 App 的内存，关闭实验后恢复，不修改系统设置或系统文件。出现控件不代表预览、拍摄和保存都成功。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if #available(iOS 18, *), supportsSpatialExperiment {
                 Section("空间照片实验") {
                     Button("打开空间照片取景") { showSpatialViewfinder = true }
-                        .disabled(spatialPhotoRunning || metadataAudit.running || nativeProcessor.running)
+                        .disabled(spatialPhotoRunning || spatialVideoRecording || metadataAudit.running || nativeProcessor.running)
                     if spatialPhotoRunning { ProgressView("正在拍摄和校正") }
                     if let spatialPhotoStatus { Text(spatialPhotoStatus).font(.caption) }
+                }
+                Section("空间视频实验") {
+                    Button("录制 1 秒含原声的测试片段") { recordSpatialClip(mayPrompt: true) }
+                        .disabled(spatialPhotoRunning || spatialVideoRecording || metadataAudit.running || nativeProcessor.running)
+                    if spatialVideoRecording { ProgressView("正在录制双摄和原声") }
+                    if let spatialVideoStatus { Text(spatialVideoStatus).font(.caption) }
                 }
             }
             Section("本次运行证据") {
@@ -728,9 +763,11 @@ struct NativeCameraLab: View {
             }
         case "stereoVideoSequence", "stereoVideoClip":
             if onCameraExit == nil, supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder,
-               !metadataAudit.running, !spatialPhotoRunning, let token = UUID(uuidString: id) {
+               !metadataAudit.running, !spatialPhotoRunning, !spatialVideoRecording, let token = UUID(uuidString: id) {
                 StereoPairCapture.shared.capture(mode: action == "stereoVideoClip" ? .clip : .timing, id: token)
             }
+        case "stereoVideoClipWithAudio":
+            if onCameraExit == nil, let token = UUID(uuidString: id) { recordSpatialClip(id: token) }
         case "probeSpatialVideoCodec":
             if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
                let key = command["assetKey"], let pair = UUID(uuidString: key), let token = UUID(uuidString: id) {
@@ -756,7 +793,7 @@ struct NativeCameraLab: View {
             if #available(iOS 18, *), onCameraExit == nil { runSpatialPhoto(commandID: id) }
         case "openSpatialViewfinder":
             if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
-               !showNative, !showSoftware, !spatialPhotoRunning, !metadataAudit.running, !nativeProcessor.running {
+               !showNative, !showSoftware, !spatialPhotoRunning, !spatialVideoRecording, !metadataAudit.running, !nativeProcessor.running {
                 showSpatialViewfinder = true
             }
         case "captureFromSpatialViewfinder":
