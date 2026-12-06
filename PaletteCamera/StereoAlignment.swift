@@ -34,10 +34,11 @@ enum StereoAlignment {
         let images = [blur(left, width: width, height: height), blur(right, width: width, height: height)]
         let tile = video ? 10 : 36
         let horizontal = min(160, max(32, video ? width / 4 : width / 8))
-        func reciprocal(_ from: Int, direction: Int, offsets: [Int]) -> [(Point, Point)] {
+        func reciprocal(_ from: Int, direction: Int, offsets: [Int], gridOffset: Int = 0) -> [(Point, Point)] {
             let radius = offsets.last!
             let patch = offsets.flatMap { y in offsets.map { y * width + $0 } }
-            let points = corners(images[from], width: width, height: height, radius: radius, tileSize: tile, spacing: video ? 8 : 0)
+            let points = corners(images[from], width: width, height: height, radius: radius,
+                                 tileSize: tile, spacing: video ? 8 : 0, gridOffset: gridOffset)
             return images[from].withUnsafeBufferPointer { a in
                 images[1-from].withUnsafeBufferPointer { b in
                     points.compactMap { point -> (Point, Point)? in
@@ -60,10 +61,11 @@ enum StereoAlignment {
             let dy = a.y - b.y
             return dx * dx + dy * dy >= 36
         }
-        for radius in [6, 4, 8, 10] {
+        // A regular grid can miss corners near tile boundaries. Shift it only after the first four passes.
+        for (radius, gridOffset) in [(6, 0), (4, 0), (8, 0), (10, 0), (6, 5), (4, 5)] {
             let offsets = Array(stride(from: -radius, through: radius, by: 2))
-            let forward = reciprocal(0, direction: -1, offsets: offsets)
-            let backward = reciprocal(1, direction: 1, offsets: offsets).map { ($0.1, $0.0) }
+            let forward = reciprocal(0, direction: -1, offsets: offsets, gridOffset: gridOffset)
+            let backward = reciprocal(1, direction: 1, offsets: offsets, gridOffset: gridOffset).map { ($0.1, $0.0) }
             for pair in forward + backward where combined.allSatisfy({ notNear(pair.0, $0.0) && notNear(pair.1, $0.1) }) {
                 combined.append(pair)
             }
@@ -103,10 +105,11 @@ enum StereoAlignment {
         return smoothed
     }
 
-    private static func corners(_ pixels: [UInt8], width: Int, height: Int, radius: Int, tileSize: Int, spacing: Int) -> [Point] {
+    private static func corners(_ pixels: [UInt8], width: Int, height: Int, radius: Int, tileSize: Int,
+                                spacing: Int, gridOffset: Int) -> [Point] {
         var points: [(strength: Double, point: Point)] = []
-        for top in stride(from: radius, to: height - radius, by: tileSize) {
-            for left in stride(from: radius, to: width - radius, by: tileSize) {
+        for top in stride(from: radius + gridOffset, to: height - radius, by: tileSize) {
+            for left in stride(from: radius + gridOffset, to: width - radius, by: tileSize) {
                 var best: (Double, Point) = (40, Point.zero)
                 for y in stride(from: top, to: min(top + tileSize, height - radius), by: 3) {
                     for x in stride(from: left, to: min(left + tileSize, width - radius), by: 3) {
