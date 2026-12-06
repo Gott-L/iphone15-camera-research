@@ -726,6 +726,18 @@ struct NativeCameraLab: View {
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoPairCapture.shared.capture()
             }
+        case "stereoVideoSequence":
+            if onCameraExit == nil, supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder,
+               !metadataAudit.running, !spatialPhotoRunning {
+                StereoPairCapture.shared.capture(sequence: true)
+            }
+        case "probeSpatialVideoCodec":
+            if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
+               let key = command["assetKey"], let pair = UUID(uuidString: key), let token = UUID(uuidString: id) {
+                Task.detached(priority: .utility) {
+                    NativeLabLog.write(await SpatialVideoProbe.run(pair: pair, command: token))
+                }
+            }
         case "stereoStill":
             if onCameraExit == nil && !showNative && !showSoftware && !metadataAudit.running {
                 StereoStillCapture.shared.capture()

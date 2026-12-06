@@ -1,0 +1,143 @@
+import AVFoundation
+import CoreImage
+import VideoToolbox
+
+/// Exercises the device's stereo video codec using a calibrated, already captured stereo photo.
+@available(iOS 18, *)
+enum SpatialVideoProbe {
+    private enum Failure: String, Error {
+        case rejectedPair, writerSettings, writerInput, writerStart, bufferPool, bufferAllocation
+        case writerBackpressure, append, writerFinish, stereoTrack, reader, eyeTags, frameTimes, frameCount
+    }
+
+    static func run(pair: UUID, command: UUID) async -> [String: Any] {
+        var report: [String: Any] = [
+            "stage": "native_spatial_video_codec", "pair": pair.uuidString, "commandID": command.uuidString,
+            "codecAdvertised": VTIsStereoMVHEVCEncodeSupported(),
+            "decoderAdvertised": VTIsStereoMVHEVCDecodeSupported(),
+            "input": "rectifiedStillRepeatedAt30FPS"
+        ]
+        do {
+            let sources = URL.documentsDirectory.appending(path: "StereoPairs").appending(path: pair.uuidString)
+            let images = try StereoRectification.rectify(pair: pair, at: sources)
+            guard images.metrics.accepted else { throw Failure.rejectedPair }
+            let directory = URL.documentsDirectory.appending(path: "SpatialVideoProbes").appending(path: command.uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let movie = directory.appending(path: "stereo.mov")
+            let samples = 18
+            let context = CIContext()
+            try await encode(images, at: movie, samples: samples, context: context)
+            report["encoded"] = true
+            report["videoSHA256"] = SystemPhotos.hash(try Data(contentsOf: movie))
+            let readback = try await decode(movie, samples: samples)
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            for (label, original, decoded) in [("left", images.left, readback.left), ("right", images.right, readback.right)] {
+                try context.writePNGRepresentation(of: CIImage(cgImage: original), to: directory.appending(path: "(label)-source.png"),
+                                                   format: .RGBA8, colorSpace: space)
+                try context.writePNGRepresentation(of: decoded, to: directory.appending(path: "(label)-decoded.png"),
+                                                   format: .RGBA8, colorSpace: space)
+            }
+            report["decodedStereoFrames"] = samples
+            report["width"] = images.left.width
+            report["height"] = images.left.height
+            report["baselineMicrometers"] = Int((images.baseline * 1_000).rounded())
+            report["fieldOfViewMillidegrees"] = fieldOfView(images)
+        } catch {
+            report["failure"] = String(describing: error)
+        }
+        return report
+    }
+
+    private static func fieldOfView(_ images: StereoRectification.Result) -> UInt32 {
+        UInt32((2 * atan(Double(images.left.width) / (2 * images.intrinsics[0])) * 180_000 / .pi).rounded())
+    }
+
+    private static func encode(_ images: StereoRectification.Result, at movie: URL, samples: Int, context: CIContext) async throws {
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: images.left.width,
+            kCVPixelBufferHeightKey as String: images.left.height
+        ]
+        let compression: [String: Any] = [
+            kVTCompressionPropertyKey_MVHEVCVideoLayerIDs as String: [0, 1],
+            kVTCompressionPropertyKey_MVHEVCViewIDs as String: [0, 1],
+            kVTCompressionPropertyKey_MVHEVCLeftAndRightViewIDs as String: [0, 1],
+            kVTCompressionPropertyKey_HasLeftStereoEyeView as String: true,
+            kVTCompressionPropertyKey_HasRightStereoEyeView as String: true,
+            kVTCompressionPropertyKey_ProjectionKind as String: kCMFormatDescriptionProjectionKind_Rectilinear,
+            kVTCompressionPropertyKey_StereoCameraBaseline as String: UInt32((images.baseline * 1_000).rounded()),
+            kVTCompressionPropertyKey_HorizontalFieldOfView as String: fieldOfView(images),
+            kVTCompressionPropertyKey_HorizontalDisparityAdjustment as String: Int32(0)
+        ]
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: images.left.width, AVVideoHeightKey: images.left.height,
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
+        guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw Failure.writerSettings }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        guard writer.canAdd(input) else { throw Failure.writerInput }
+        let adaptor = AVAssetWriterInputTaggedPixelBufferGroupAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attributes)
+        writer.add(input)
+        defer { if writer.status == .writing { writer.cancelWriting() } }
+        guard writer.startWriting() else { throw writer.error ?? Failure.writerStart }
+        writer.startSession(atSourceTime: .zero)
+        guard let pool = adaptor.pixelBufferPool else { throw Failure.bufferPool }
+
+        func pixels(_ image: CGImage) throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess,
+                  let buffer else { throw Failure.bufferAllocation }
+            let source = CIImage(cgImage: image)
+            context.render(source, to: buffer, bounds: source.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            return buffer
+        }
+        let left = try pixels(images.left)
+        let right = try pixels(images.right)
+        let views = [
+            CMTaggedBuffer(tags: [.videoLayerID(0), .stereoView(.leftEye)], buffer: .pixelBuffer(left)),
+            CMTaggedBuffer(tags: [.videoLayerID(1), .stereoView(.rightEye)], buffer: .pixelBuffer(right))
+        ]
+        for frame in 0..<samples {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? Failure.append }
+                guard ContinuousClock.now < deadline else { throw Failure.writerBackpressure }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let pts = CMTime(value: Int64(frame), timescale: 30)
+            guard adaptor.appendTaggedBuffers(views, withPresentationTime: pts) else { throw writer.error ?? Failure.append }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? Failure.writerFinish }
+    }
+
+    private static func decode(_ movie: URL, samples: Int) async throws -> (left: CIImage, right: CIImage) {
+        let asset = AVURLAsset(url: movie)
+        guard let track = try await asset.loadTracks(withMediaCharacteristic: .containsStereoMultiviewVideo).first
+        else { throw Failure.stereoTrack }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVVideoDecompressionPropertiesKey: [kVTDecompressionPropertyKey_RequestedMVHEVCVideoLayerIDs as String: [0, 1]]
+        ])
+        guard reader.canAdd(output) else { throw Failure.reader }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? Failure.reader }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var first: (CIImage, CIImage)?
+        var frames = 0
+        while let sample = output.copyNextSampleBuffer() {
+            guard CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTime(value: Int64(frames), timescale: 30)) == 0
+            else { throw Failure.frameTimes }
+            guard let buffers = sample.taggedBuffers, buffers.count == 2,
+                  let left = buffers.first(where: { $0.tags.contains(.stereoView(.leftEye)) }),
+                  let right = buffers.first(where: { $0.tags.contains(.stereoView(.rightEye)) }),
+                  case let .pixelBuffer(l) = left.buffer, case let .pixelBuffer(r) = right.buffer else { throw Failure.eyeTags }
+            if frames == 0 { first = (CIImage(cvPixelBuffer: l), CIImage(cvPixelBuffer: r)) }
+            frames += 1
+        }
+        guard reader.status == .completed, frames == samples, let first else { throw reader.error ?? Failure.frameCount }
+        return first
+    }
+}
