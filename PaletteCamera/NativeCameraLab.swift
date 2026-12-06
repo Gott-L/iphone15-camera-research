@@ -62,12 +62,22 @@ struct NativeCameraLab: View {
         return bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
     }
 
-    private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false) {
+    private func recordSpatialClip(id: UUID = UUID(), mayPrompt: Bool = false, saveToPhotos: Bool = false) {
         guard supportsSpatialExperiment, !showNative, !showSoftware, !showSpatialViewfinder,
               !metadataAudit.running, !nativeProcessor.running, !spatialPhotoRunning, !spatialVideoRecording else { return }
         spatialVideoRecording = true
         spatialVideoStatus = nil
         Task {
+            if saveToPhotos {
+                let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                let permission = mayPrompt && status == .notDetermined ? await PHPhotoLibrary.requestAuthorization(for: .readWrite) : status
+                guard permission == .authorized || permission == .limited else {
+                    spatialVideoRecording = false
+                    spatialVideoStatus = "请允许保存和校验相册原件"
+                    log(["stage": "native_spatial_clip", "commandID": id.uuidString, "failure": "photosAccessDenied"])
+                    return
+                }
+            }
             for media in [AVMediaType.video, .audio] {
                 let permission = AVCaptureDevice.authorizationStatus(for: media)
                 let allowed = mayPrompt && permission == .notDetermined
@@ -82,6 +92,17 @@ struct NativeCameraLab: View {
             }
             StereoPairCapture.shared.capture(mode: .clipWithAudio, id: id) { success in
                 Task { @MainActor in
+                    if success, saveToPhotos, #available(iOS 18, *) {
+                        spatialVideoStatus = "正在校正双摄并写入空间视频"
+                        let result = await Task.detached(priority: .userInitiated) {
+                            await SpatialVideoProbe.assemble(recording: id, command: id, saveToPhotos: true)
+                        }.value
+                        log(result)
+                        spatialVideoRecording = false
+                        spatialVideoStatus = result["spatialSubtype"] as? Bool == true && result["libraryAudioPCMUnchanged"] as? Bool == true
+                            ? "空间视频和原声已保存到相册" : "空间视频未通过校验，录制数据已保留"
+                        return
+                    }
                     spatialVideoRecording = false
                     spatialVideoStatus = success ? "已采集两路画面和原声，等待校正与合成" : "录制未通过检查"
                 }
@@ -210,7 +231,7 @@ struct NativeCameraLab: View {
                     if let spatialPhotoStatus { Text(spatialPhotoStatus).font(.caption) }
                 }
                 Section("空间视频实验") {
-                    Button("录制 1 秒含原声的测试片段") { recordSpatialClip(mayPrompt: true) }
+                    Button("录制并保存 1 秒含原声的空间视频") { recordSpatialClip(mayPrompt: true, saveToPhotos: true) }
                         .disabled(spatialPhotoRunning || spatialVideoRecording || metadataAudit.running || nativeProcessor.running)
                     if spatialVideoRecording { ProgressView("正在录制双摄和原声") }
                     if let spatialVideoStatus { Text(spatialVideoStatus).font(.caption) }
@@ -768,6 +789,19 @@ struct NativeCameraLab: View {
             }
         case "stereoVideoClipWithAudio":
             if onCameraExit == nil, let token = UUID(uuidString: id) { recordSpatialClip(id: token) }
+        case "recordAndSaveSpatialClip":
+            if #available(iOS 18, *), onCameraExit == nil, let token = UUID(uuidString: id) {
+                recordSpatialClip(id: token, saveToPhotos: true)
+            }
+        case "assembleSpatialClip":
+            if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment, !showNative, !showSoftware,
+               !showSpatialViewfinder, !spatialPhotoRunning, !spatialVideoRecording,
+               let token = UUID(uuidString: id), let recording = command["recording"].flatMap(UUID.init(uuidString:)) {
+                Task.detached(priority: .utility) {
+                    NativeLabLog.write(await SpatialVideoProbe.assemble(recording: recording, command: token,
+                                                                        saveToPhotos: command["save"] == "true"))
+                }
+            }
         case "probeSpatialVideoCodec":
             if #available(iOS 18, *), onCameraExit == nil, supportsSpatialExperiment,
                let key = command["assetKey"], let pair = UUID(uuidString: key), let token = UUID(uuidString: id) {

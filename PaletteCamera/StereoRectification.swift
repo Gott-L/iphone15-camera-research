@@ -15,6 +15,20 @@ enum StereoRectification {
         let metrics: StereoAlignment.Metrics
     }
 
+    struct VideoFrame: Decodable {
+        let lens: String
+        let width, height: Int
+        let ptsSeconds: Double
+        let intrinsicsColumnMajor: [Double]
+    }
+
+    struct Video {
+        let width, height: Int
+        let baseline, focal: Double
+        let frames: [(left: CGImage, right: CGImage)]
+        let alignment: [StereoAlignment.Metrics]
+    }
+
     private struct Projection {
         let lenses: [Lens]
         let canvas: Canvas
@@ -134,6 +148,84 @@ enum StereoRectification {
                       intrinsics: [canvas.focal, 0, c.x, 0, canvas.focal, c.y, 0, 0, 1], metrics: metrics)
     }
 
+    static func rectifyVideo(_ frames: [[VideoFrame]], extrinsics: [Double], at folder: URL) throws -> Video {
+        guard frames.count == 30 else { throw Failure.calibration }
+        let calibration = try cameraBasis(extrinsics)
+        var dimensions: [(Int, Int)]?
+        var lastTimes: [Double]?
+        let lenses = try frames.map { pair in
+            guard pair.count == 2, pair[0].lens == "wide", pair[1].lens == "ultra",
+                  pair.allSatisfy({ $0.ptsSeconds.isFinite && $0.width <= 1920 && $0.height <= 1080 }),
+                  abs(pair[0].ptsSeconds - pair[1].ptsSeconds) <= 0.004,
+                  dimensions.map({ zip($0, pair).allSatisfy { $0.0.0 == $0.1.width && $0.0.1 == $0.1.height } }) ?? true,
+                  lastTimes.map({ zip(pair, $0).allSatisfy { $0.0.ptsSeconds > $0.1 && $0.0.ptsSeconds - $0.1 <= 0.05 } }) ?? true
+            else { throw Failure.calibration }
+            dimensions = pair.map { ($0.width, $0.height) }
+            lastTimes = pair.map(\.ptsSeconds)
+            return try zip(pair, calibration.rays).map { raw, rays in
+                try Lens(frame: Frame(lens: raw.lens, width: raw.width, height: raw.height, orientation: 1,
+                                      ptsSeconds: raw.ptsSeconds, intrinsicsColumnMajor: raw.intrinsicsColumnMajor,
+                                      calibrationReferenceSize: [Double(raw.width), Double(raw.height)],
+                                      distortionCenterReference: [0, 0], distortion: nil), rays: rays)
+            }
+        }
+        let allLenses = lenses.flatMap { $0 }
+        let focal = min(allLenses.map(\.nativeFocal).min() ?? 0, 2_048)
+        let maxBlocks = Int(focal / 16)
+        guard maxBlocks >= 8, let blocks = (8...maxBlocks).reversed().first(where: {
+            Canvas(width: 32 * $0, height: 18 * $0, focal: focal).fits(allLenses)
+        }) else { throw Failure.overlap }
+        let canvas = Canvas(width: 32 * blocks, height: 18 * blocks, focal: focal)
+        let training = try (0..<6).flatMap { index in
+            let directory = folder.appending(path: String(format: "%02d", index))
+            let left = try render(lens: lenses[index][calibration.leftIndex], canvas: canvas, in: directory)
+            let right = try render(lens: lenses[index][1 - calibration.leftIndex], canvas: canvas, in: directory)
+            return StereoAlignment.correspondences(left.gray, right.gray, width: canvas.width, height: canvas.height, video: true)
+        }
+        let correction = try residualFit(training, width: canvas.width, height: canvas.height)
+        let margin = Int(ceil(abs(correction.x) + abs(correction.y) + abs(correction.z))) + 2
+        guard margin < canvas.height / 8 else { throw Failure.overlap }
+        let height = canvas.height - 2 * margin
+        var alignment: [StereoAlignment.Metrics] = []
+        let output = try lenses.enumerated().map { index, pair in
+            try autoreleasepool {
+                let directory = folder.appending(path: String(format: "%02d", index))
+                let left = try render(lens: pair[calibration.leftIndex], canvas: canvas, in: directory, margin: margin)
+                let right = try render(lens: pair[1 - calibration.leftIndex], canvas: canvas, in: directory,
+                                       margin: margin, correction: correction)
+                let matches = StereoAlignment.correspondences(left.gray, right.gray, width: canvas.width, height: height, video: true)
+                alignment.append(StereoAlignment.metrics(matches, width: canvas.width, height: height))
+                return (left: left.image, right: right.image)
+            }
+        }
+        return Video(width: canvas.width, height: height, baseline: calibration.baseline, focal: focal,
+                     frames: output, alignment: alignment)
+    }
+
+    private static func residualFit(_ matches: [(StereoAlignment.Point, StereoAlignment.Point)],
+                                    width: Int, height: Int) throws -> SIMD3<Double> {
+        let points = matches.compactMap { a, b -> (SIMD3<Double>, Double)? in
+            guard a.x >= b.x - 1, abs(a.y - b.y) < 7 else { return nil }
+            return (SIMD3(1, 2 * Double(b.x) / Double(width) - 1, 2 * Double(b.y) / Double(height) - 1), Double(a.y - b.y))
+        }
+        guard points.count >= 30 else { throw Failure.calibration }
+        var fit = SIMD3<Double>.zero
+        for _ in 0..<8 {
+            var normal = simd_double3x3(columns: (.zero, .zero, .zero))
+            var target = SIMD3<Double>.zero
+            for (row, dy) in points {
+                let w = 1 / max(1, abs(simd_dot(row, fit) - dy) / 0.65).squareRoot()
+                normal += simd_double3x3(columns: (row * (w * row.x), row * (w * row.y), row * (w * row.z)))
+                target += w * dy * row
+            }
+            guard abs(simd_determinant(normal)) > 0.001 else { throw Failure.calibration }
+            fit = normal.inverse * target
+        }
+        guard fit.x.isFinite, fit.y.isFinite, fit.z.isFinite,
+              abs(fit.x) + abs(fit.y) + abs(fit.z) <= 6 else { throw Failure.calibration }
+        return fit
+    }
+
     static func latestViewfinderGuide(extrinsics: [Float]) -> [CGPoint] {
         let stereo = URL.documentsDirectory.appending(path: "StereoPairs")
         let folders = (try? FileManager.default.contentsOfDirectory(at: stereo,
@@ -176,6 +268,23 @@ enum StereoRectification {
                   zip(m, expectedExtrinsics).allSatisfy({ abs($0.0 - Double($0.1)) < 0.001 })
             else { throw Failure.calibration }
         }
+        let calibration = try cameraBasis(m)
+        let lenses = try zip([wide, ultra], calibration.rays).map { try Lens(frame: $0, rays: $1) }
+        let focal = min(lenses[0].nativeFocal, lenses[1].nativeFocal, 2_048)
+        var low = 0
+        var high = Int(focal / 4)
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if Canvas(width: 8 * mid, height: 6 * mid, focal: focal).fits(lenses) { low = mid }
+            else { high = mid - 1 }
+        }
+        guard low >= 40 else { throw Failure.overlap }
+        let canvas = Canvas(width: 8 * low, height: 6 * low, focal: focal)
+        return Projection(lenses: lenses, canvas: canvas, baseline: calibration.baseline, leftIndex: calibration.leftIndex)
+    }
+
+    private static func cameraBasis(_ m: [Double]) throws -> (rays: [simd_double3x3], baseline: Double, leftIndex: Int) {
+        guard m.count == 12, m.allSatisfy(\.isFinite) else { throw Failure.calibration }
         let rotation = simd_double3x3(columns: (SIMD3(m[0], m[1], m[2]), SIMD3(m[3], m[4], m[5]), SIMD3(m[6], m[7], m[8])))
         let gram = rotation.transpose * rotation
         let unit = matrix_identity_double3x3
@@ -193,21 +302,11 @@ enum StereoRectification {
         guard simd_length(cross) > 0.001 else { throw Failure.calibration }
         let down = simd_normalize(cross)
         let rectifiedToWide = simd_double3x3(columns: (right, down, simd_cross(right, down)))
-        let lenses = [try Lens(frame: wide, rays: rectifiedToWide), try Lens(frame: ultra, rays: rotation * rectifiedToWide)]
-        let focal = min(lenses[0].nativeFocal, lenses[1].nativeFocal, 2_048)
-        var low = 0
-        var high = Int(focal / 4)
-        while low < high {
-            let mid = (low + high + 1) / 2
-            if Canvas(width: 8 * mid, height: 6 * mid, focal: focal).fits(lenses) { low = mid }
-            else { high = mid - 1 }
-        }
-        guard low >= 40 else { throw Failure.overlap }
-        let canvas = Canvas(width: 8 * low, height: 6 * low, focal: focal)
-        return Projection(lenses: lenses, canvas: canvas, baseline: baseline, leftIndex: signedBaseline < 0 ? 1 : 0)
+        return ([rectifiedToWide, rotation * rectifiedToWide], baseline, signedBaseline < 0 ? 1 : 0)
     }
 
-    private static func render(lens: Lens, canvas: Canvas, in folder: URL) throws -> (image: CGImage, gray: [UInt8]) {
+    private static func render(lens: Lens, canvas: Canvas, in folder: URL, margin: Int = 0,
+                               correction: SIMD3<Double> = .zero) throws -> (image: CGImage, gray: [UInt8]) {
         let url = folder.appending(path: lens.frame.lens + ".jpg")
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
@@ -223,11 +322,14 @@ enum StereoRectification {
             return true
         }
         guard drawn else { throw Failure.image }
-        var output = [UInt8](repeating: 255, count: canvas.width * canvas.height * 4)
-        var gray = [UInt8](repeating: 0, count: canvas.width * canvas.height)
-        for y in 0..<canvas.height {
+        let height = canvas.height - 2 * margin
+        var output = [UInt8](repeating: 255, count: canvas.width * height * 4)
+        var gray = [UInt8](repeating: 0, count: canvas.width * height)
+        for y in 0..<height {
             for x in 0..<canvas.width {
-                guard let src = lens.sample(canvas.ray(x: Double(x), y: Double(y))) else { throw Failure.overlap }
+                let worldY = (Double(y + margin) - correction.x - correction.y * (2 * Double(x) / Double(canvas.width) - 1) + correction.z)
+                    / (1 + 2 * correction.z / Double(canvas.height))
+                guard let src = lens.sample(canvas.ray(x: Double(x), y: worldY)) else { throw Failure.overlap }
                 let xx = Int(src.x), yy = Int(src.y)
                 let dx = src.x - Double(xx), dy = src.y - Double(yy)
                 let top = yy * sourceStride + xx * 4
@@ -243,7 +345,7 @@ enum StereoRectification {
             }
         }
         guard let provider = CGDataProvider(data: Data(output) as CFData),
-              let rectified = CGImage(width: canvas.width, height: canvas.height, bitsPerComponent: 8, bitsPerPixel: 32,
+              let rectified = CGImage(width: canvas.width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                       bytesPerRow: canvas.width * 4, space: space, bitmapInfo: bitmapInfo, provider: provider,
                                       decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { throw Failure.image }
         return (rectified, gray)

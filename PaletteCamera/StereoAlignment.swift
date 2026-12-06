@@ -22,22 +22,38 @@ enum StereoAlignment {
         }
     }
 
-    private typealias Point = SIMD2<Int>
-    private static let radius = 4
+    typealias Point = SIMD2<Int>
+    private static let photoOffsets = [-4, -2, 0, 2, 4]
+    private static let videoOffsets = [-6, -4, -2, 0, 2, 4, 6]
 
     static func measure(_ left: [UInt8], _ right: [UInt8], width: Int, height: Int) -> Metrics {
+        metrics(correspondences(left, right, width: width, height: height), width: width, height: height)
+    }
+
+    static func correspondences(_ left: [UInt8], _ right: [UInt8], width: Int, height: Int,
+                                video: Bool = false) -> [(Point, Point)] {
         let images = [blur(left, width: width, height: height), blur(right, width: width, height: height)]
-        let points = corners(images[0], width: width, height: height)
-        let matches = images[0].withUnsafeBufferPointer { a in
+        let offsets = video ? videoOffsets : photoOffsets
+        let radius = offsets.last!
+        let tile = video ? 20 : 36
+        let horizontal = min(160, max(32, video ? width / 4 : width / 8))
+        let points = corners(images[0], width: width, height: height, radius: radius, tileSize: tile)
+        let patch = offsets.flatMap { y in offsets.map { y * width + $0 } }
+        return images[0].withUnsafeBufferPointer { a in
             images[1].withUnsafeBufferPointer { b in
                 points.compactMap { point -> (Point, Point)? in
-                    guard let right = match(a, to: b, at: point, width: width, height: height),
-                          let left = match(b, to: a, at: right, width: width, height: height),
+                    guard let right = match(a, to: b, at: point, width: width, height: height,
+                                            offsets: patch, radius: radius, horizontal: horizontal),
+                          let left = match(b, to: a, at: right, width: width, height: height,
+                                           offsets: patch, radius: radius, horizontal: horizontal),
                           max(abs(left.x - point.x), abs(left.y - point.y)) <= 1 else { return nil }
                     return (point, right)
                 }
             }
         }
+    }
+
+    static func metrics(_ matches: [(Point, Point)], width: Int, height: Int) -> Metrics {
         guard !matches.isEmpty else {
             return Metrics(matches: 0, medianVertical: 0, p90Vertical: 0, horizontalCoverage: 0,
                            verticalCoverage: 0, correctlyOrderedFraction: 0)
@@ -68,9 +84,8 @@ enum StereoAlignment {
         return smoothed
     }
 
-    private static func corners(_ pixels: [UInt8], width: Int, height: Int) -> [Point] {
+    private static func corners(_ pixels: [UInt8], width: Int, height: Int, radius: Int, tileSize: Int) -> [Point] {
         var points: [(strength: Double, point: Point)] = []
-        let tileSize = 36
         for top in stride(from: radius, to: height - radius, by: tileSize) {
             for left in stride(from: radius, to: width - radius, by: tileSize) {
                 var best: (Double, Point) = (40, Point.zero)
@@ -99,15 +114,14 @@ enum StereoAlignment {
     }
 
     private static func match(_ source: UnsafeBufferPointer<UInt8>, to target: UnsafeBufferPointer<UInt8>,
-                              at point: Point, width: Int, height: Int) -> Point? {
-        let offsets = [-4, -2, 0, 2, 4].flatMap { y in [-4, -2, 0, 2, 4].map { y * width + $0 } }
+                              at point: Point, width: Int, height: Int,
+                              offsets: [Int], radius: Int, horizontal: Int) -> Point? {
         let samples = offsets.map { Int(source[point.y * width + point.x + $0]) }
         let n = samples.count
         let sum = samples.reduce(0, +)
         let centered = samples.map { n * $0 - sum }
         let energy = zip(samples, centered).reduce(0) { $0 + $1.0 * $1.1 }
         guard energy >= n * n * 16 else { return nil }
-        let horizontal = min(160, max(32, width / 8))
         let firstX = max(radius, point.x - horizontal), lastX = min(width - radius - 1, point.x + horizontal)
         let firstY = max(radius, point.y - 12), lastY = min(height - radius - 1, point.y + 12)
         let rowLength = lastX - firstX + 1

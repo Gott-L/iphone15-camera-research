@@ -9,12 +9,67 @@ enum SpatialVideoProbe {
     private enum Failure: String, Error {
         case rejectedPair, writerSettings, writerInput, writerStart, bufferPool, bufferAllocation
         case writerBackpressure, append, writerFinish, stereoTrack, reader, eyeTags, frameTimes, frameCount, changedInput
-        case libraryBusy, libraryAsset, libraryOriginal
+        case libraryBusy, libraryAsset, libraryOriginal, sceneAlignment
     }
 
     private typealias Eyes = (left: CIImage, right: CIImage)
     private typealias DecodedClip = (first: Eyes, last: Eyes)
     @MainActor private static var saving = Set<String>()
+
+    private struct RecordedClip: Decodable {
+        let pair: UUID
+        let frames: [[StereoRectification.VideoFrame]]
+        let wideToUltraColumnMajorMM: [Double]
+        let audio: SpatialVideoPCM.Capture
+    }
+
+    static func assemble(recording: UUID, command: UUID, saveToPhotos: Bool) async -> [String: Any] {
+        var report: [String: Any] = ["stage": "native_spatial_clip", "commandID": command.uuidString,
+                                     "recording": recording.uuidString]
+        do {
+            let start = Date()
+            let source = URL.documentsDirectory.appending(path: "StereoVideoClips").appending(path: recording.uuidString)
+            let manifest = try JSONDecoder().decode(RecordedClip.self, from: Data(contentsOf: source.appending(path: "clip.json")))
+            guard manifest.pair == recording else { throw Failure.changedInput }
+            let pcm = try SpatialVideoPCM(manifest.audio, bytes: Data(contentsOf: source.appending(path: "microphone.pcm")),
+                                          videoFrames: manifest.frames.count)
+            let video = try StereoRectification.rectifyVideo(manifest.frames, extrinsics: manifest.wideToUltraColumnMajorMM, at: source)
+            report["alignment"] = video.alignment.map(\.receipt)
+            report["rectificationSeconds"] = Date().timeIntervalSince(start)
+            // Integer-pixel patch matches can round a subpixel error up to one pixel.
+            guard video.alignment.allSatisfy({ $0.matches >= 30 && $0.medianVertical <= 1 && $0.p90Vertical <= 2
+                && min($0.horizontalCoverage, $0.verticalCoverage) > 0.35 && $0.correctlyOrderedFraction >= 0.9 })
+            else { throw Failure.sceneAlignment }
+            let directory = URL.documentsDirectory.appending(path: "SpatialVideoProbes").appending(path: command.uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let movie = directory.appending(path: "Palette-Spatial-" + String(recording.uuidString.prefix(8)) + ".mov")
+            let context = CIContext()
+            let field = UInt32((2 * atan(Double(video.width) / (2 * video.focal)) * 180_000 / .pi).rounded())
+            try await encode(video.frames, baseline: video.baseline, field: field, audio: pcm, at: movie, context: context)
+            let decoded = try await decode(movie, samples: video.frames.count)
+            try await pcm.verify(in: movie)
+            let content = try Data(contentsOf: movie)
+            let hash = SystemPhotos.hash(content)
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            for (name, image) in [("left-decoded", decoded.first.left), ("right-decoded", decoded.first.right),
+                                  ("left-last-decoded", decoded.last.left), ("right-last-decoded", decoded.last.right)] {
+                try context.writePNGRepresentation(of: image, to: directory.appending(path: name + ".png"), format: .RGBA8, colorSpace: space)
+            }
+            report.merge(["movie": movie.lastPathComponent, "videoSHA256": hash, "decodedStereoFrames": video.frames.count,
+                          "width": video.width, "height": video.height, "fieldOfViewMillidegrees": field,
+                          "audioPCMUnchanged": true, "audioSHA256": SystemPhotos.hash(pcm.data)]) { _, next in next }
+            if saveToPhotos {
+                report.merge(try await saveAndVerify(movie, source: content, hash: hash, samples: video.frames.count, directory: directory)) {
+                    _, next in next
+                }
+                try await pcm.verify(in: directory.appending(path: "photos-original.mov"))
+                report["libraryAudioPCMUnchanged"] = true
+            }
+        } catch {
+            report["failure"] = String(describing: error)
+        }
+        return report
+    }
 
     static func run(pair: UUID, command: UUID) async -> [String: Any] {
         var report: [String: Any] = [
@@ -32,7 +87,8 @@ enum SpatialVideoProbe {
             let movie = directory.appending(path: "stereo.mov")
             let samples = 18
             let context = CIContext()
-            try await encode(images, at: movie, samples: samples, context: context)
+            try await encode(Array(repeating: (images.left, images.right), count: samples), baseline: images.baseline,
+                             field: fieldOfView(images), audio: nil, at: movie, context: context)
             report["encoded"] = true
             report["videoSHA256"] = SystemPhotos.hash(try Data(contentsOf: movie))
             let readback = try await decode(movie, samples: samples)
@@ -139,11 +195,14 @@ enum SpatialVideoProbe {
         UInt32((2 * atan(Double(images.left.width) / (2 * images.intrinsics[0])) * 180_000 / .pi).rounded())
     }
 
-    private static func encode(_ images: StereoRectification.Result, at movie: URL, samples: Int, context: CIContext) async throws {
+    private static func encode(_ frames: [(left: CGImage, right: CGImage)], baseline: Double, field: UInt32,
+                               audio: SpatialVideoPCM?, at movie: URL, context: CIContext) async throws {
+        guard let first = frames.first else { throw Failure.frameCount }
+        let width = first.left.width, height = first.left.height
         let attributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: images.left.width,
-            kCVPixelBufferHeightKey as String: images.left.height
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
         ]
         let compression: [String: Any] = [
             kVTCompressionPropertyKey_MVHEVCVideoLayerIDs as String: [0, 1],
@@ -152,12 +211,12 @@ enum SpatialVideoProbe {
             kVTCompressionPropertyKey_HasLeftStereoEyeView as String: true,
             kVTCompressionPropertyKey_HasRightStereoEyeView as String: true,
             kVTCompressionPropertyKey_ProjectionKind as String: kCMFormatDescriptionProjectionKind_Rectilinear,
-            kVTCompressionPropertyKey_StereoCameraBaseline as String: UInt32((images.baseline * 1_000).rounded()),
-            kVTCompressionPropertyKey_HorizontalFieldOfView as String: fieldOfView(images),
+            kVTCompressionPropertyKey_StereoCameraBaseline as String: UInt32((baseline * 1_000).rounded()),
+            kVTCompressionPropertyKey_HorizontalFieldOfView as String: field,
             kVTCompressionPropertyKey_HorizontalDisparityAdjustment as String: Int32(0)
         ]
         let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: images.left.width, AVVideoHeightKey: images.left.height,
+            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: compression
         ]
         let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
@@ -166,6 +225,13 @@ enum SpatialVideoProbe {
         guard writer.canAdd(input) else { throw Failure.writerInput }
         let adaptor = AVAssetWriterInputTaggedPixelBufferGroupAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attributes)
         writer.add(input)
+        let audioInput: AVAssetWriterInput?
+        if let audio {
+            let track = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audio.format)
+            guard writer.canAdd(track) else { throw Failure.writerInput }
+            writer.add(track)
+            audioInput = track
+        } else { audioInput = nil }
         defer { if writer.status == .writing { writer.cancelWriting() } }
         guard writer.startWriting() else { throw writer.error ?? Failure.writerStart }
         writer.startSession(atSourceTime: .zero)
@@ -179,23 +245,30 @@ enum SpatialVideoProbe {
             context.render(source, to: buffer, bounds: source.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
             return buffer
         }
-        let left = try pixels(images.left)
-        let right = try pixels(images.right)
-        let views = [
-            CMTaggedBuffer(tags: [.videoLayerID(0), .stereoView(.leftEye)], buffer: .pixelBuffer(left)),
-            CMTaggedBuffer(tags: [.videoLayerID(1), .stereoView(.rightEye)], buffer: .pixelBuffer(right))
-        ]
-        for frame in 0..<samples {
+        func waitForInput(_ input: AVAssetWriterInput) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
             while !input.isReadyForMoreMediaData {
                 guard writer.status == .writing else { throw writer.error ?? Failure.append }
                 guard ContinuousClock.now < deadline else { throw Failure.writerBackpressure }
                 try await Task.sleep(for: .milliseconds(5))
             }
+        }
+        for (frame, pair) in frames.enumerated() {
+            try await waitForInput(input)
+            let views = try autoreleasepool {
+                [CMTaggedBuffer(tags: [.videoLayerID(0), .stereoView(.leftEye)], buffer: .pixelBuffer(try pixels(pair.left))),
+                 CMTaggedBuffer(tags: [.videoLayerID(1), .stereoView(.rightEye)], buffer: .pixelBuffer(try pixels(pair.right)))]
+            }
             let pts = CMTime(value: Int64(frame), timescale: 30)
             guard adaptor.appendTaggedBuffers(views, withPresentationTime: pts) else { throw writer.error ?? Failure.append }
+            if let audio, let audioInput {
+                try await waitForInput(audioInput)
+                guard try audioInput.append(audio.sampleBuffer(forVideoFrame: frame)) else { throw writer.error ?? Failure.append }
+            }
         }
+        if audio != nil { writer.endSession(atSourceTime: CMTime(value: Int64(frames.count), timescale: 30)) }
         input.markAsFinished()
+        audioInput?.markAsFinished()
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? Failure.writerFinish }
     }
