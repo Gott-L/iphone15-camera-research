@@ -157,7 +157,7 @@ public enum RasterImport {
     /// A picture the porter can't take as it is (JPEG, PNG, a screenshot, a HEIC from another
     /// phone) converted to an iPhone-shaped HEIC; nil when it is already a HEIC the porter takes.
     /// Shared by the app and the Share extension, each deciding itself whether Any Image is on.
-    public static func convertedForPort(_ data: Data, captureDate: Date?, allowSDR: Bool) throws -> Data? {
+    public static func convertedForPort(_ data: Data, captureDate: Date?, allowSDR: Bool, fullResolution: Bool = false) throws -> Data? {
         if isHEIF(data), StylePorter.eligibility(of: data, allowSDR: allowSDR) != .unsupported {
             return nil
         }
@@ -167,6 +167,11 @@ public enum RasterImport {
         }
         let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
         let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        if fullResolution {
+            guard width > 0, height > 0, max(width, height) <= 32768, width * height <= 64_000_000 else {
+                throw StylePortError.invalidData("Full size image outside the supported memory budget.")
+            }
+        }
         // Full size, with its orientation applied.
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -175,7 +180,7 @@ public enum RasterImport {
         ] as CFDictionary) else {
             throw StylePortError.invalidData(String(localized: "The photo couldn't be read."))
         }
-        return try heic(from: image, captureDate: captureDate, source: data)
+        return try heic(from: image, captureDate: captureDate, source: data, fullResolution: fullResolution)
     }
 
     public static func isHEIF(_ data: Data) -> Bool {
@@ -194,9 +199,15 @@ public enum RasterImport {
 
     /// The HEIC for an upright picture (orientation already applied). `source` is the original
     /// file, whose Exif (location, camera, lens, dates) is carried over when it can be read.
-    public static func heic(from image: CGImage, captureDate: Date?, source: Data? = nil) throws -> Data {
-        let (width, height) = scaledSize(width: image.width, height: image.height)
-        guard let canvas = drawSRGB(image, width: width, height: height) else {
+    public static func heic(from image: CGImage, captureDate: Date?, source: Data? = nil, fullResolution: Bool = false) throws -> Data {
+        if fullResolution {
+            guard max(image.width, image.height) <= 32768, image.width * image.height <= 64_000_000 else {
+                throw StylePortError.invalidData("Full size image outside the supported memory budget.")
+            }
+        }
+        let (width, height) = fullResolution ? (image.width, image.height) : scaledSize(width: image.width, height: image.height)
+        // Convert one tile at a time. Avoid a second full-size RGBA canvas for panoramas.
+        guard let canvas = fullResolution ? Optional(image) : drawSRGB(image, width: width, height: height) else {
             throw StylePortError.invalidData("Could not draw the picture.")
         }
         let columns = (width + 511) / 512
@@ -205,10 +216,13 @@ public enum RasterImport {
         for index in 0..<(columns * rows) {
             let x = (index % columns) * 512
             let y = (index / columns) * 512
-            guard let tile = tileImage(canvas, x: x, y: y) else {
-                throw StylePortError.invalidData("Could not cut a tile.")
+            let encoded: EncodedImage = try autoreleasepool {
+                guard let tile = tileImage(canvas, x: x, y: y) else {
+                    throw StylePortError.invalidData("Could not cut a tile.")
+                }
+                return try encode(tile)
             }
-            tiles.append(try encode(tile))
+            tiles.append(encoded)
         }
         let scale = Double(thumbnailEdge) / Double(max(width, height))
         let thumbWidth = max(2, Int((Double(width) * scale / 2).rounded()) * 2)

@@ -892,7 +892,7 @@ struct NativeCameraLab: View {
                                                   "commandID": id]
                     do {
                         receipt.merge(try await SystemPhotosStyleBatch.shared.verifyNativeStill(
-                            panorama: panorama, since: since, saveCopy: command["save"] == "true")) { _, new in new }
+                            panorama: panorama, since: since, filename: command["filename"], saveCopy: command["save"] == "true")) { _, new in new }
                     } catch { receipt["error"] = error.localizedDescription }
                     log(receipt)
                 }

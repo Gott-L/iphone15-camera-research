@@ -15,9 +15,11 @@ struct StyleBatchOutput:Sendable {
 }
 
 enum StyleBatchError:LocalizedError {
-    case alreadyCompatible,unsupportedHDR,hdrTranscodeChangedBase,hdrTranscodeChangedMap,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
+    case fullSizeBase, sizeMismatch, alreadyCompatible,unsupportedHDR,hdrTranscodeChangedBase,hdrTranscodeChangedMap,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
     var errorDescription:String? {
         switch self {
+        case .fullSizeBase:return "全尺寸转码的方向、尺寸或基础颜色不一致，未保存。"
+        case .sizeMismatch:return "副本与原片的像素尺寸不同，未保存。"
         case .alreadyCompatible:return "已有苹果摄影风格，已跳过。"
         case .unsupportedHDR:return "无法在此 HDR 输入的原图结构中添加风格。"
         case .hdrTranscodeChangedBase:return "HDR JPEG 转码后基础图像的尺寸、方向或色彩偏差超出范围。"
@@ -126,7 +128,7 @@ enum StyleBatchConversion {
     static func convert(_ original:Data,date:Date?,livePhoto:Bool=false,schema:Int64=16,
                         preservePhotoGraph:Bool=false, captureStyle:CapturedPhotoStyle?=nil,
                         unstyledCapture:Data?=nil, calibrateCaptureLightMap:Bool=false,
-                        increaseLightMapHighlights:Bool=false, sample:String="") throws -> StyleBatchOutput {
+                        increaseLightMapHighlights:Bool=false, sample:String="", fullResolution:Bool=false) throws -> StyleBatchOutput {
         try autoreleasepool {
             let imageSource = CGImageSourceCreateWithData(original as CFData, nil)
             let jpeg = imageSource.flatMap { CGImageSourceGetType($0) as String? } == UTType.jpeg.identifier
@@ -164,7 +166,11 @@ enum StyleBatchConversion {
                         input = repaired
                     }
                 } else {
-                    guard let converted=try RasterImport.convertedForPort(original,captureDate:date,allowSDR:true) else{throw StyleBatchError.invalidOutput}
+                    guard let converted=try RasterImport.convertedForPort(original,captureDate:date,allowSDR:true,
+                                                                            fullResolution:fullResolution) else{throw StyleBatchError.invalidOutput}
+                    if fullResolution, try !comparableBase(original, converted) {
+                        throw StyleBatchError.fullSizeBase
+                    }
                     input=converted;raster=true
                 }
             }

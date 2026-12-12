@@ -79,7 +79,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
         var result: [String: Any] = ["width": source.pixelWidth, "height": source.pixelHeight, "panorama": panorama,
                                      "sourceToken": SystemPhotos.token(source.localIdentifier)]
         let converted: Converted
-        do { converted = try await convert(source, live: false, schema: 16) }
+        do { converted = try await convert(source, live: false, schema: 16, fullResolution: true) }
         catch StyleBatchError.alreadyCompatible {
             result["alreadyCompatible"] = true
             return result
@@ -90,7 +90,9 @@ final class SystemPhotosStyleBatch:ObservableObject {
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               [width, height].sorted() == [source.pixelWidth, source.pixelHeight].sorted()
-        else { throw StyleBatchError.invalidOutput }
+        else { throw StyleBatchError.sizeMismatch }
+        result["outputWidth"] = width
+        result["outputHeight"] = height
         result["widthPreserved"] = true
         result["hdrGainMapPreserved"] = converted.hdr
         result["rasterConverted"] = converted.raster
@@ -121,7 +123,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
         return result
     }
 
-    func verifyNativeStill(panorama: Bool, since: Date? = nil, saveCopy: Bool = false) async throws -> [String: Any] {
+    func verifyNativeStill(panorama: Bool, since: Date? = nil, filename: String? = nil, saveCopy: Bool = false) async throws -> [String: Any] {
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { throw PhotoStoreError.photosAccessDenied }
         guard !saveCopy || since != nil else { throw PhotoStoreError.invalidRecord }
@@ -140,6 +142,10 @@ final class SystemPhotosStyleBatch:ObservableObject {
             if let since, (source.creationDate ?? .distantPast) < since { break }
             guard !source.mediaSubtypes.contains(.photoLive), !source.mediaSubtypes.contains(.photoScreenshot),
                   source.mediaSubtypes.contains(.photoPanorama) == panorama, !isOutput(source) else { continue }
+            if let filename {
+                let original = PHAssetResource.assetResources(for: source).first { $0.type == .photo }
+                guard original?.originalFilename == filename else { continue }
+            }
             var result = try await prepareSystemStill(source, saveCopy: saveCopy)
             result["available"] = true
             if let date = source.creationDate {
@@ -419,7 +425,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
     private struct Converted {
         let root:URL;let photo:Data;let pair:URL?;let raster:Bool;let hdr:Bool;let pairAccepted:Bool;let mainMediaPreserved:Bool
     }
-    private func convert(_ asset:PHAsset,live:Bool,schema:Int64) async throws -> Converted {
+    private func convert(_ asset:PHAsset,live:Bool,schema:Int64,fullResolution:Bool=false) async throws -> Converted {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("StyleBatch",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         do {
@@ -455,7 +461,7 @@ final class SystemPhotosStyleBatch:ObservableObject {
             } else {
                 let date = asset.creationDate
                 output = try await Task.detached(priority: .utility) {
-                    try StyleBatchConversion.convert(data, date: date, livePhoto: live, schema: schema)
+                    try StyleBatchConversion.convert(data, date: date, livePhoto: live, schema: schema, fullResolution: fullResolution)
                 }.value
             }
             try Task.checkCancellation()

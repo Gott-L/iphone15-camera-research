@@ -11,6 +11,20 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testFullResolutionWideImportKeepsEdgeTiles() throws {
+        // 13 columns, four rows. Old 48-tile budget would truncate this panorama.
+        let width = 6146, height = 1538
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        ctx.setFillColor(UIColor.red.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let data = try RasterImport.heic(from: XCTUnwrap(ctx.makeImage()), captureDate: nil, fullResolution: true)
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(props[kCGImagePropertyPixelWidth] as? Int, width)
+        XCTAssertEqual(props[kCGImagePropertyPixelHeight] as? Int, height)
+    }
+
     func testStyledHDRKeepsNativeDifferencesBeyondWhite() throws {
         let space = try XCTUnwrap(CGColorSpace(name:CGColorSpace.extendedLinearSRGB))
         let size = CGSize(width:2,height:1)
