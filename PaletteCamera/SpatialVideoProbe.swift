@@ -245,30 +245,45 @@ enum SpatialVideoProbe {
             context.render(source, to: buffer, bounds: source.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
             return buffer
         }
-        func waitForInput(_ input: AVAssetWriterInput) async throws {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-            while !input.isReadyForMoreMediaData {
-                guard writer.status == .writing else { throw writer.error ?? Failure.append }
-                guard ContinuousClock.now < deadline else { throw Failure.writerBackpressure }
+        // A compressor may buffer more than one audio queue of frames before
+        // returning its first picture. Never wait on one input while the other
+        // can advance. Each track keeps its own timestamp and completion.
+        var cursor = SpatialWriterCursor(count: frames.count, sound: audio != nil)
+        var lastProgress = ContinuousClock.now
+        while !cursor.finished {
+            try Task.checkCancellation()
+            guard writer.status == .writing else { throw writer.error ?? Failure.append }
+            let work = cursor.ready(video: cursor.video < frames.count && input.isReadyForMoreMediaData,
+                                    audio: cursor.audio < frames.count && audioInput?.isReadyForMoreMediaData == true)
+            if !work.video && !work.audio {
+                guard ContinuousClock.now < lastProgress.advanced(by: .seconds(4)) else {
+                    NativeLabLog.write(["stage": "spatial_writer_stall", "videoFrames": cursor.video,
+                                        "audioPackets": cursor.audio, "total": frames.count])
+                    throw Failure.writerBackpressure
+                }
                 try await Task.sleep(for: .milliseconds(5))
+                continue
             }
-        }
-        for (frame, pair) in frames.enumerated() {
-            try await waitForInput(input)
-            let views = try autoreleasepool {
-                [CMTaggedBuffer(tags: [.videoLayerID(0), .stereoView(.leftEye)], buffer: .pixelBuffer(try pixels(pair.left))),
-                 CMTaggedBuffer(tags: [.videoLayerID(1), .stereoView(.rightEye)], buffer: .pixelBuffer(try pixels(pair.right)))]
+            var progressed = false
+            if work.video {
+                let pair = frames[cursor.video]
+                let views = try autoreleasepool {
+                    [CMTaggedBuffer(tags: [.videoLayerID(0), .stereoView(.leftEye)], buffer: .pixelBuffer(try pixels(pair.left))),
+                     CMTaggedBuffer(tags: [.videoLayerID(1), .stereoView(.rightEye)], buffer: .pixelBuffer(try pixels(pair.right)))]
+                }
+                let pts = CMTime(value: Int64(cursor.video), timescale: 30)
+                guard adaptor.appendTaggedBuffers(views, withPresentationTime: pts) else { throw writer.error ?? Failure.append }
+                progressed = true
+                if cursor.advanceVideo() { input.markAsFinished() }
             }
-            let pts = CMTime(value: Int64(frame), timescale: 30)
-            guard adaptor.appendTaggedBuffers(views, withPresentationTime: pts) else { throw writer.error ?? Failure.append }
-            if let audio, let audioInput {
-                try await waitForInput(audioInput)
-                guard try audioInput.append(audio.sampleBuffer(forVideoFrame: frame)) else { throw writer.error ?? Failure.append }
+            if work.audio, let audio, let audioInput, audioInput.isReadyForMoreMediaData {
+                guard try audioInput.append(audio.sampleBuffer(forVideoFrame: cursor.audio)) else { throw writer.error ?? Failure.append }
+                progressed = true
+                if cursor.advanceAudio() { audioInput.markAsFinished() }
             }
+            if progressed { lastProgress = ContinuousClock.now }
         }
         if audio != nil { writer.endSession(atSourceTime: CMTime(value: Int64(frames.count), timescale: 30)) }
-        input.markAsFinished()
-        audioInput?.markAsFinished()
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? Failure.writerFinish }
     }
@@ -305,4 +320,21 @@ enum SpatialVideoProbe {
         guard reader.status == .completed, frames == samples, let first, let last else { throw reader.error ?? Failure.frameCount }
         return (first, last)
     }
+}
+
+/// Audio packet i covers the same time interval as picture i, even if written later.
+struct SpatialWriterCursor {
+    let count: Int
+    private(set) var audio: Int
+    private(set) var video = 0
+    init(count: Int, sound: Bool) {
+        self.count = count
+        self.audio = sound ? 0 : count
+    }
+    var finished: Bool { video == count && audio == count }
+    func ready(video videoReady: Bool, audio audioReady: Bool) -> (video: Bool, audio: Bool) {
+        (video < count && videoReady, audio < count && audioReady)
+    }
+    mutating func advanceVideo() -> Bool { video += 1; return video == count }
+    mutating func advanceAudio() -> Bool { audio += 1; return audio == count }
 }

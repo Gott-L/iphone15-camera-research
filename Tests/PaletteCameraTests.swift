@@ -11,6 +11,40 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testSpatialWriterDrainsVideoWhenPCMIsBlocked() {
+        var cursor = SpatialWriterCursor(count: 90, sound: true)
+        for i in 0..<90 {
+            let ready = cursor.ready(video: true, audio: i < 30)
+            XCTAssertTrue(ready.video)
+            XCTAssertEqual(cursor.advanceVideo(), i == 89)
+            if ready.audio { XCTAssertFalse(cursor.advanceAudio()) }
+        }
+        XCTAssertFalse(cursor.finished)
+        XCTAssertEqual(cursor.audio, 30)
+        for i in 30..<90 {
+            let ready = cursor.ready(video: true, audio: true)
+            XCTAssertFalse(ready.video)
+            XCTAssertTrue(ready.audio)
+            XCTAssertEqual(cursor.advanceAudio(), i == 89)
+        }
+        XCTAssertTrue(cursor.finished)
+    }
+
+    func testSpatialWriterHandlesAudioLeadAndSilentMovie() {
+        var cursor = SpatialWriterCursor(count: 30, sound: true)
+        let idle = cursor.ready(video: false, audio: false)
+        XCTAssertFalse(idle.video || idle.audio)
+        for _ in 0..<30 { _ = cursor.advanceAudio() }
+        XCTAssertFalse(cursor.ready(video: true, audio: true).audio)
+        XCTAssertFalse(cursor.finished)
+        var silent = SpatialWriterCursor(count: 30, sound: false)
+        for _ in 0..<30 {
+            XCTAssertFalse(silent.ready(video: true, audio: true).audio)
+            _ = silent.advanceVideo()
+        }
+        XCTAssertTrue(silent.finished)
+    }
+
     func testFailedStereoFitDistinguishesObstructionFromBlankWall() {
         XCTAssertEqual(StereoRectification.trainingFailure([3, 4, 2, 1, 1, 2]), .insufficientLight)
         XCTAssertEqual(StereoRectification.trainingFailure([181, 183, 180]), .insufficientTexture)
