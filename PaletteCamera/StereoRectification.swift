@@ -5,7 +5,7 @@ import simd
 
 /// Projects both physical camera frames onto a shared, centered pinhole camera.
 enum StereoRectification {
-    enum Failure: String, Error { case calibration, overlap, image }
+    enum Failure: String, Error { case calibration, overlap, image, insufficientLight, insufficientTexture }
 
     struct Result {
         let left: CGImage
@@ -148,6 +148,11 @@ enum StereoRectification {
                       intrinsics: [canvas.focal, 0, c.x, 0, canvas.focal, c.y, 0, 0, 1], metrics: metrics)
     }
 
+    // Classify a failed fit only. A well-matched dark scene must still be allowed through.
+    static func trainingFailure(_ peaks: [UInt8]) -> Failure {
+        !peaks.isEmpty && peaks.allSatisfy { $0 < 12 } ? .insufficientLight : .insufficientTexture
+    }
+
     static func rectifyVideo(_ frames: [[VideoFrame]], extrinsics: [Double], at folder: URL) throws -> Video {
         guard SpatialClipLength.allCases.contains(where: { $0.frameCount == frames.count }) else { throw Failure.calibration }
         let calibration = try cameraBasis(extrinsics)
@@ -176,13 +181,17 @@ enum StereoRectification {
             Canvas(width: 32 * $0, height: 18 * $0, focal: focal).fits(allLenses)
         }) else { throw Failure.overlap }
         let canvas = Canvas(width: 32 * blocks, height: 18 * blocks, focal: focal)
+        var peaks: [UInt8] = []
         let training = try (0..<6).flatMap { index in
             let directory = folder.appending(path: String(format: "%02d", index))
             let left = try render(lens: lenses[index][calibration.leftIndex], canvas: canvas, in: directory)
             let right = try render(lens: lenses[index][1 - calibration.leftIndex], canvas: canvas, in: directory)
+            peaks.append(min(left.gray.max() ?? 0, right.gray.max() ?? 0))
             return StereoAlignment.correspondences(left.gray, right.gray, width: canvas.width, height: canvas.height, video: true)
         }
-        let correction = try residualFit(training, width: canvas.width, height: canvas.height)
+        let correction: SIMD3<Double>
+        do { correction = try residualFit(training, width: canvas.width, height: canvas.height) }
+        catch Failure.insufficientTexture { throw trainingFailure(peaks) }
         let margin = Int(ceil(abs(correction.x) + abs(correction.y) + abs(correction.z))) + 2
         guard margin < canvas.height / 8 else { throw Failure.overlap }
         let height = canvas.height - 2 * margin
@@ -208,7 +217,7 @@ enum StereoRectification {
             guard a.x >= b.x - 1, abs(a.y - b.y) < 7 else { return nil }
             return (SIMD3(1, 2 * Double(b.x) / Double(width) - 1, 2 * Double(b.y) / Double(height) - 1), Double(a.y - b.y))
         }
-        guard points.count >= 30 else { throw Failure.calibration }
+        guard points.count >= 30 else { throw Failure.insufficientTexture }
         var fit = SIMD3<Double>.zero
         for _ in 0..<8 {
             var normal = simd_double3x3(columns: (.zero, .zero, .zero))

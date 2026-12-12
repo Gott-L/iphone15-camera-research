@@ -112,7 +112,7 @@ struct PhotoEditorView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(model.isWorking)
             }
-            Text("向原始 HEIC 的副本添加风格辅助数据，再交给系统“照片”编辑。此处的预览属于上方自定义风格，不代表苹果的原生成像效果。")
+            Text("选中系统照片后可以保留原片，另存带摄影风格的 HEIC 副本。全景和夜景请先用苹果相机拍摄，再在这里转换。")
                 .font(.subheadline).foregroundStyle(.secondary)
             Toggle("允许 SDR 照片（实验）", isOn: $model.allowSDR)
                 .disabled(model.isWorking)

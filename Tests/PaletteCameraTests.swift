@@ -11,6 +11,12 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testFailedStereoFitDistinguishesObstructionFromBlankWall() {
+        XCTAssertEqual(StereoRectification.trainingFailure([3, 4, 2, 1, 1, 2]), .insufficientLight)
+        XCTAssertEqual(StereoRectification.trainingFailure([181, 183, 180]), .insufficientTexture)
+        XCTAssertEqual(StereoRectification.trainingFailure([]), .insufficientTexture)
+    }
+
     func testFullResolutionWideImportKeepsEdgeTiles() throws {
         // 13 columns, four rows. Old 48-tile budget would truncate this panorama.
         let width = 6146, height = 1538

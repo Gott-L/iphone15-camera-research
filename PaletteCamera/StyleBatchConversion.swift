@@ -15,9 +15,10 @@ struct StyleBatchOutput:Sendable {
 }
 
 enum StyleBatchError:LocalizedError {
-    case fullSizeBase, sizeMismatch, alreadyCompatible,unsupportedHDR,hdrTranscodeChangedBase,hdrTranscodeChangedMap,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
+    case readbackMismatch, fullSizeBase, sizeMismatch, alreadyCompatible,unsupportedHDR,hdrTranscodeChangedBase,hdrTranscodeChangedMap,hdrGainMapChanged,invalidOutput,insufficientSpace,missingPhoto,animationPending
     var errorDescription:String? {
         switch self {
+        case .readbackMismatch:return "相册里的副本未通过尺寸或风格复核，原片已保留。"
         case .fullSizeBase:return "全尺寸转码的方向、尺寸或基础颜色不一致，未保存。"
         case .sizeMismatch:return "副本与原片的像素尺寸不同，未保存。"
         case .alreadyCompatible:return "已有苹果摄影风格，已跳过。"

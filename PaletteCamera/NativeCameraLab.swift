@@ -170,8 +170,20 @@ struct NativeCameraLab: View {
                         }.value
                         log(result)
                         spatialVideoRecording = false
-                        spatialVideoStatus = result["spatialSubtype"] as? Bool == true && result["libraryAudioPCMUnchanged"] as? Bool == true
-                            ? "空间视频和原声已保存到相册" : "空间视频未通过校验，录制数据已保留"
+                        if result["spatialSubtype"] as? Bool == true && result["libraryAudioPCMUnchanged"] as? Bool == true {
+                            spatialVideoStatus = "空间视频和原声已保存到相册"
+                        } else {
+                            switch result["failure"] as? String {
+                            case "insufficientLight":
+                                spatialVideoStatus = "画面太暗，双摄无法对齐。请检查镜头有无遮挡，或在亮处重拍。"
+                            case "insufficientTexture":
+                                spatialVideoStatus = "两颗镜头找不到足够的共同细节。请对准有纹理的物体重拍。"
+                            case "sceneAlignment":
+                                spatialVideoStatus = "左右画面有错位。请保持手机平稳，让主体稍微离远一些。"
+                            default:
+                                spatialVideoStatus = "空间视频未通过校验，录制数据已保留"
+                            }
+                        }
                         return
                     }
                     spatialVideoRecording = false

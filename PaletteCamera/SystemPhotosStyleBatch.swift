@@ -116,9 +116,26 @@ final class SystemPhotosStyleBatch:ObservableObject {
             ledger = next
             updateCounts()
             result["assetToken"] = SystemPhotos.token(identifier)
-            if let copy = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions()).firstObject {
-                result["photosPanorama"] = copy.mediaSubtypes.contains(.photoPanorama)
+            guard let copy = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions()).firstObject,
+                  let photo = PHAssetResource.assetResources(for: copy).first(where: { $0.type == .photo }) else {
+                throw StyleBatchError.missingPhoto
             }
+            result["photosPanorama"] = copy.mediaSubtypes.contains(.photoPanorama)
+            result["photosWidth"] = copy.pixelWidth
+            result["photosHeight"] = copy.pixelHeight
+            let savedFile = converted.root.appendingPathComponent("readback.heic")
+            try await SystemPhotos.writeResource(photo, to: savedFile)
+            let saved = try Data(contentsOf: savedFile, options: .mappedIfSafe)
+            let kind = StylePorter.eligibility(of: saved, allowSDR: true)
+            guard kind == .addTexture || kind == .alreadyStyled,
+                  copy.pixelWidth == source.pixelWidth, copy.pixelHeight == source.pixelHeight,
+                  try StyleBatchConversion.pixelSignature(saved) == StyleBatchConversion.pixelSignature(converted.photo),
+                  !converted.hdr || StyleBatchConversion.hdrGainMap(saved) != nil else {
+                throw StyleBatchError.readbackMismatch
+            }
+            result["photosStyleVerified"] = true
+            result["photosOriginalSHA256"] = SystemPhotos.hash(saved)
+            result["sameEncodedBytes"] = saved == converted.photo
         }
         return result
     }
