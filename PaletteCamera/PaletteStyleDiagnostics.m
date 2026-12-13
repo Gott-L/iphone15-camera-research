@@ -151,6 +151,11 @@ static NSDictionary *PaletteInputSummary(id value) {
 
 // Fixed operations on this app's embedded CameraUI controller only. The 23C55
 // viewfinder compares the graph's mode to 3 for the panorama overlay.
++ (NSInteger)currentPhotoMode:(UIViewController *)controller {
+    id mode = PaletteRead(controller, @"captureMode");
+    return [mode isKindOfClass:NSNumber.class] ? [mode integerValue] : -1;
+}
+
 + (NSDictionary *)specialState:(UIViewController *)controller {
     id vf = PaletteRead(controller, @"viewfinderViewController");
     NSMutableDictionary *r = [PaletteScalars(controller, @[@"captureMode", @"captureDevice",
@@ -167,6 +172,11 @@ static NSDictionary *PaletteInputSummary(id value) {
         for (id item in modes) if ([item isKindOfClass:NSNumber.class]) [values addObject:item];
         r[@"supportedModes"] = values;
     }
+    id bar = PaletteRead(vf, @"_panoramaViewController");
+    if ([bar isKindOfClass:UIViewController.class]) {
+        UIView *v = [bar viewIfLoaded];
+        r[@"panoramaOverlay"] = @(v.window != nil && !v.hidden && v.alpha > 0);
+    }
     id delegate = PaletteRead(controller, @"captureDelegate");
     r[@"receiver"] = delegate == NSNull.null ? @"none" : NSStringFromClass([delegate class]);
     return r;
@@ -179,8 +189,15 @@ static NSDictionary *PaletteInputSummary(id value) {
         if (old == delegate) return YES;
         if ((delegate && old != NSNull.null) || !PaletteVoidMethod(controller, selector, 3) ||
             *[[controller methodSignatureForSelector:selector] getArgumentTypeAtIndex:2] != '@') return NO;
+        // Request a local resource returned to the embedding client. The
+        // default behavior in this configuration delivered no photo.
+        SEL save = NSSelectorFromString(@"setPersistenceBehavior:");
+        if (!PaletteVoidMethod(controller,save,3) ||
+            *[[controller methodSignatureForSelector:save] getArgumentTypeAtIndex:2] != 'Q') return NO;
         ((void(*)(id,SEL,id))objc_msgSend)(controller,selector,delegate);
-        return PaletteRead(controller, @"captureDelegate") == (delegate ?: NSNull.null);
+        ((void(*)(id,SEL,NSUInteger))objc_msgSend)(controller,save,delegate ? 1 : 0);
+        return PaletteRead(controller, @"captureDelegate") == (delegate ?: NSNull.null) &&
+            [PaletteRead(controller, @"persistenceBehavior") isEqual:(delegate ? @1 : @0)];
     } @catch (__unused NSException *e) { return NO; }
 }
 
@@ -202,6 +219,15 @@ static NSDictionary *PaletteInputSummary(id value) {
 
 + (BOOL)triggerSystemPhoto:(UIViewController *)controller {
     @try {
+        if ([PaletteRead(controller, @"captureMode") isEqual:@3]) {
+            id vf = PaletteRead(controller, @"viewfinderViewController");
+            SEL down = NSSelectorFromString(@"accessoryShutterButtonPressed");
+            SEL up = NSSelectorFromString(@"accessoryShutterButtonReleased");
+            if (!PaletteVoidMethod(vf,down,2) || !PaletteVoidMethod(vf,up,2)) return NO;
+            ((void(*)(id,SEL))objc_msgSend)(vf,down);
+            ((void(*)(id,SEL))objc_msgSend)(vf,up);
+            return YES;
+        }
         SEL s = NSSelectorFromString(@"capturePhoto");
         NSMethodSignature *sig = [controller methodSignatureForSelector:s];
         if (sig.numberOfArguments != 2 || !strchr("Bc", *sig.methodReturnType)) return NO;

@@ -11,6 +11,12 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testNightNeedsActualCameraSupport() {
+        XCTAssertFalse(SystemStillMode.supportsNight(["captureMode":0]))
+        XCTAssertFalse(SystemStillMode.supportsNight(["isNightModeSupported":true,"isBackNightModeSupported":false]))
+        XCTAssertTrue(SystemStillMode.supportsNight(["isNightModeSupported":true,"isBackNightModeSupported":true]))
+    }
+
     func testSystemCaptureModeRejectsUnconfirmedSwitch() {
         XCTAssertFalse(SystemStillMode.panorama.isReady([:]))
         XCTAssertFalse(SystemStillMode.panorama.isReady(["captureMode":0]))

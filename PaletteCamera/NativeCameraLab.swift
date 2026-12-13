@@ -38,6 +38,9 @@ struct NativeCameraLab: View {
     @State private var pendingMovie: CaptureMode?
     @State private var activeMovie: CaptureMode?
     @State private var pendingSpatial = false
+    @State private var awaitingAppleCamera = false
+    @State private var appleCameraLeft = false
+    @State private var pickReturnedStill = false
     @State private var chosenStill: PhotosPickerItem?
     @State private var importingStill = false
     @State private var spatialPhotoRunning = false
@@ -321,6 +324,13 @@ struct NativeCameraLab: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { metadataAudit.cancel() }
+            if awaitingAppleCamera, phase == .background { appleCameraLeft = true }
+            if awaitingAppleCamera, appleCameraLeft, phase == .active {
+                awaitingAppleCamera = false
+                appleCameraLeft = false
+                pickReturnedStill = true
+                log(["stage":"system_apple_camera_return"])
+            }
         }
     }
 
@@ -419,6 +429,19 @@ struct NativeCameraLab: View {
         }
     }
 
+    private func openAppleNight() {
+        guard !awaitingAppleCamera, let url = URL(string:"camera://") else { return }
+        awaitingAppleCamera = true
+        appleCameraLeft = false
+        UIApplication.shared.open(url,options:[:]) { opened in
+            NativeLabLog.write(["stage":"system_apple_camera_open","opened":opened])
+            if !opened {
+                awaitingAppleCamera = false
+                showCaptureNotice("请用苹果相机拍夜景，回到菜单选择原片调色")
+            }
+        }
+    }
+
     private func chooseStillMode(_ mode: SystemStillMode, command: String = "") {
         host?.selectSpecial(mode,command:command) { selected in
             stillMode = selected
@@ -450,6 +473,7 @@ struct NativeCameraLab: View {
 
     private var modeMenu: some View {
         Menu {
+            Button { openAppleNight() } label: { Label("夜间 · 打开苹果相机",systemImage:"moon.fill") }
             ForEach(SystemStillMode.allCases,id:\.rawValue) { mode in
                 Button { chooseStillMode(mode) } label: {
                     Label(mode.title,systemImage:stillMode == mode ? "checkmark" : mode.icon)
@@ -477,13 +501,18 @@ struct NativeCameraLab: View {
         .accessibilityLabel("拍摄模式")
         .accessibilityValue(stillMode.title)
         .disabled(importingStill)
+        .photosPicker(isPresented:$pickReturnedStill,selection:$chosenStill,
+                      matching:.all(of:[.images,.not(.livePhotos)]),preferredItemEncoding:.current,photoLibrary:.shared())
         .onChange(of:chosenStill) { _, item in
             if let item { Task { await convertPickedStill(item) } }
         }
     }
 
     private var nativeCameraScreen: some View {
-        NativeCameraSurface(hostReady: { host = $0 }, close: { showNative = false },
+        NativeCameraSurface(hostReady: { controller in
+            host = controller
+            controller.syncMode = { mode in stillMode = mode; nativeLiveEnabled = false }
+        }, close: { showNative = false },
                             captureStatus: showCaptureNotice,
                             captureThumbnail: { nativeThumbnail = ($0, $1) })
             .overlay(alignment: .topLeading) {
@@ -509,6 +538,7 @@ struct NativeCameraLab: View {
                         .disabled(stillMode != .photo)
                         .accessibilityLabel("主摄近摄")
                     Button { takeNativeStylePhoto() } label: { toolIcon("camera.aperture") }
+                        .disabled(stillMode == .panorama)
                         .accessibilityLabel("按当前原生风格拍照")
                     Button { host?.showStylePicker() } label: { toolIcon("paintpalette") }
                         .accessibilityLabel("显示原生二维风格盘")
@@ -835,6 +865,39 @@ struct NativeCameraLab: View {
         nativeProcessor.startInputs(rendering: rendering)
     }
 
+    private func replaySystemStill(key: String, test: UUID, cast: String) async {
+        var logItem: [String:Any] = ["stage":"system_pano_replay","commandID":test.uuidString,
+                                     "sourceToken":key,"cast":cast]
+        defer { log(logItem) }
+        do {
+            guard let album = PHAssetCollection.fetchAssetCollections(with:.smartAlbum,subtype:.smartAlbumPanoramas,
+                options:nil).firstObject else { throw StyleBatchError.missingPhoto }
+            let assets = PHAsset.fetchAssets(in:album,options:nil)
+            var match: PHAsset?
+            for i in 0..<assets.count {
+                let candidate = assets.object(at:i)
+                if !candidate.isHidden, candidate.mediaSubtypes.contains(.photoPanorama),
+                   SystemPhotos.token(candidate.localIdentifier) == key { match = candidate;break }
+            }
+            guard let match else { throw StyleBatchError.missingPhoto }
+            let original = try await SystemPhotos.original(match)
+            defer { try? FileManager.default.removeItem(at:original.fileURL.deletingLastPathComponent()) }
+            let bytes = original.data
+            let look = cast == "Standard" ? CameraStyleSelection() : CameraStyleSelection(cast:cast,tone:-0.3,color:0.33)
+            let output = try await Task.detached(priority:.userInitiated) {
+                try SystemStillRenderer.render(bytes,look:look)
+            }.value
+            let root = URL.documentsDirectory.appending(path:"SystemStillProbe").appending(path:test.uuidString)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+            try output.data.write(to:root.appending(path:"result.heic"),options:.atomic)
+            logItem["thumbnailSource"] = false
+            logItem["dimensions"] = try SystemStillRenderer.dimensions(output.data)
+            logItem["outputSHA256"] = SystemPhotos.hash(output.data)
+            logItem["sourceSHA256"] = SystemPhotos.hash(bytes)
+            logItem["hdr"] = output.hdrPreserved
+        } catch { logItem["error"] = error.localizedDescription }
+    }
+
     private func pollCommand() {
         let file = URL.documentsDirectory.appendingPathComponent("NativeCameraLab/command.json")
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8192,
@@ -878,7 +941,15 @@ struct NativeCameraLab: View {
             if let name = command["mode"], let mode = SystemStillMode(rawValue:name) {
                 chooseStillMode(mode,command:id)
             } else {host?.inspectSpecial(command:id)}
+        case "replaySystemStill":
+            if !showNative, !showSoftware, !specialVideoRecording, !showSpatialViewfinder, !spatialVideoRecording,
+               supportsSpatialExperiment, let key = command["sourceToken"], key.count == 64, let test = UUID(uuidString:id),
+               let cast = command["cast"], ["Standard","Colorful"].contains(cast) {
+                Task { await replaySystemStill(key:key, test:test, cast:cast) }
+            }
         case "systemShutter": host?.triggerSpecial()
+        case "testLocalDelivery": host?.testLocalCameraDelivery()
+        case "appleNightCamera": if showNative { openAppleNight() }
         case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
@@ -1659,6 +1730,53 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private let receiver = SystemStillReceiver()
     private var systemMode: SystemStillMode = .photo
     private var systemLook = CameraStyleSelection()
+    private var systemNight = false
+    private var savedLowLightBoost: (AVCaptureDevice, Bool)?
+    var syncMode: ((SystemStillMode) -> Void)?
+    private var lastModeCheck: TimeInterval = 0
+    private var pendingCameraTest = false
+    private func restoreLowLight() {
+        guard let (device, before) = savedLowLightBoost else {return}
+        if (try? device.lockForConfiguration()) != nil {
+            device.automaticallyEnablesLowLightBoostWhenAvailable = before
+            device.unlockForConfiguration()
+            savedLowLightBoost = nil
+        }
+    }
+
+    private func configureLowLight(_ enabled: Bool) {
+        restoreLowLight()
+        guard enabled, let native,
+              let session = PaletteStyleDiagnostics.preview(for:native)?.session,
+              let device = session.inputs.compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
+                .first(where:{$0.hasMediaType(.video)}) else {return}
+        if device.isLowLightBoostSupported, (try? device.lockForConfiguration()) != nil {
+            savedLowLightBoost = (device,device.automaticallyEnablesLowLightBoostWhenAvailable)
+            device.automaticallyEnablesLowLightBoostWhenAvailable = true
+            device.unlockForConfiguration()
+        }
+        NativeLabLog.write(["stage":"system_lowlight_policy","boostSupported":device.isLowLightBoostSupported,
+            "autoBoost":device.automaticallyEnablesLowLightBoostWhenAvailable,"nativeNightSupported":systemNight])
+    }
+
+    // Test local CameraUI delivery without claiming a night exposure.
+    func testLocalCameraDelivery() {
+        guard ProcessInfo.processInfo.arguments.contains("--native-camera-lab"), let native,
+              systemMode == .photo, !pendingCameraTest, !finishingStill, pendingPhoto == nil,
+              PaletteStyleDiagnostics.setSpecialDelegate(receiver,in:native) else {return}
+        systemLook = selectedLook(native) ?? .init()
+        pendingCameraTest = true
+        inspectSpecial()
+        let triggered = PaletteStyleDiagnostics.triggerSystemPhoto(native)
+        NativeLabLog.write(["stage":"system_shutter_result","triggered":triggered,"mode":"local-test"])
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for:.seconds(15))
+            guard let self, pendingCameraTest else {return}
+            pendingCameraTest = false
+            _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
+            NativeLabLog.write(["stage":"system_still_timeout"])
+        }
+    }
     private var finishingStill = false
     private var switching = false
 
@@ -1669,18 +1787,21 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         state["commandID"] = command
         state["requestedMode"] = systemMode.rawValue
         state["ready"] = systemMode.isReady(state)
+        state["usingSystemNight"] = systemMode == .night && systemNight
+        state["lowLightOnly"] = systemMode == .night && !systemNight
         state["previewRunning"] = PaletteStyleDiagnostics.preview(for:native)?.session?.isRunning == true
         NativeLabLog.write(state)
     }
 
     func selectSpecial(_ mode: SystemStillMode, command: String, completion: @escaping (SystemStillMode) -> Void) {
-        guard let native, !switching, !finishingStill, pendingPhoto == nil, pendingBracket == nil else {
+        guard let native, !switching, !pendingCameraTest, !finishingStill, pendingPhoto == nil, pendingBracket == nil else {
             captureStatus?("请等当前拍摄结束")
             return
         }
         let state = PaletteStyleDiagnostics.specialState(native)
         guard state["isCapturingPhoto"] as? Bool != true else { captureStatus?("请先结束拍摄"); return }
-        if mode != .photo {
+        let useNight = mode == .night && SystemStillMode.supportsNight(state)
+        if mode == .panorama || useNight {
             guard PaletteStyleDiagnostics.setSpecialDelegate(receiver,in:native) else {
                 captureStatus?("系统拍摄回调不可用，可从菜单选取原片")
                 inspectSpecial(command:command)
@@ -1707,12 +1828,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             let updated = PaletteStyleDiagnostics.specialState(native)
             if mode.isReady(updated) {
                 systemMode = mode
+                systemNight = useNight
+                configureLowLight(mode == .night && !useNight)
+                if mode != .photo { requestedLivePhoto = false }
                 completion(mode)
-                if mode == .photo {
+                if mode == .photo || (mode == .night && !useNight) {
                     if updated["receiver"] as? String == NSStringFromClass(SystemStillReceiver.self) {
                         _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
                     }
-                    captureStatus?("照片")
+                    captureStatus?(mode == .photo ? "照片" : "低光优先 · 关闭闪光和实况，完整夜景请用苹果相机")
                 } else if panorama { captureStatus?("按快门后沿箭头移动，拍完可在照片中调色") }
                 else { captureStatus?("光线不足时由系统自动决定夜间曝光") }
             } else { captureStatus?("模式切换失败，请先切回后置主摄") }
@@ -1726,7 +1850,11 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         event["mode"] = systemMode.rawValue
         event["bytes"] = input?.count ?? 0
         NativeLabLog.write(event)
-        guard systemMode != .photo, !finishingStill else { return }
+        guard (pendingCameraTest || systemMode != .photo), !finishingStill else { return }
+        if pendingCameraTest, let native {
+            pendingCameraTest = false
+            _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
+        }
         guard let input else {
             captureStatus?("未收到完整原片，请检查系统照片")
             return
@@ -1738,11 +1866,15 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         Task { @MainActor in
             defer { finishingStill = false }
             do {
-                let image = try await Task.detached(priority:.userInitiated) {
-                    try SystemStillRenderer.render(input,look:look)
+                let (image,applied) = try await Task.detached(priority:.userInitiated) {
+                    do { return (try SystemStillRenderer.render(input,look:look),look) }
+                    catch where !look.isNeutral {
+                        return (try SystemStillRenderer.render(input,look:.init()),CameraStyleSelection())
+                    }
                 }.value
-                try await saveNativeCapture(image.data,hdr:image.hdrPreserved,bakedLook:true,
-                    look:look,source:"system-"+mode.rawValue,method:"CameraUI",status:{ self.captureStatus?($0) })
+                try await saveNativeCapture(image.data,hdr:image.hdrPreserved,bakedLook:applied == look,
+                    look:applied,source:"system-"+mode.rawValue,method:"CameraUI",status:{ self.captureStatus?($0) })
+                if applied != look { captureStatus?("已保留原尺寸，请在照片中选择风格") }
             } catch {
                 // Preserve a recoverable original if the style pipeline rejects the capture.
                 let url = URL.documentsDirectory.appendingPathComponent("Unprocessed-\(UUID()).image")
@@ -1755,6 +1887,11 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     func triggerSpecial() {
         guard let native, !switching, !finishingStill, systemMode != .photo else { return }
+        if systemMode == .night, !systemNight {
+            guard let look = captureSelection(native) else { captureStatus?("请等待取景稳定"); return }
+            captureStyledPhoto(look,source:"low-light",allowsHDRBracket:false) { [weak self] in self?.captureStatus?($0) }
+            return
+        }
         if systemMode == .night { systemLook = selectedLook(native) ?? .init() }
         let triggered = PaletteStyleDiagnostics.triggerSystemPhoto(native)
         NativeLabLog.write(["stage":"system_shutter_result","triggered":triggered,"mode":systemMode.rawValue])
@@ -1791,7 +1928,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        if installed { startPreviewUpdates(); return }
+        if installed { configureLowLight(systemMode == .night && !systemNight); startPreviewUpdates(); return }
         installed = true
         snapshot(stage: "host_visible_before_native_init")
         DispatchQueue.main.async { [weak self] in self?.installNative() }
@@ -1830,6 +1967,14 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 return
             }
             self.connectBottomShutter(native)
+            let now = ProcessInfo.processInfo.systemUptime
+            if !self.switching && now - self.lastModeCheck > 0.65 {
+                self.lastModeCheck = now
+                let actual = PaletteStyleDiagnostics.currentPhotoMode(native)
+                if (actual == 3 && self.systemMode != .panorama) || (actual == 0 && self.systemMode == .panorama) {
+                    self.selectSpecial(actual == 3 ? .panorama : .photo, command:"swipe") { [weak self] in self?.syncMode?($0) }
+                }
+            }
             if self.switching || self.systemMode == .panorama {
                 self.styledViewfinder.stop()
                 return
@@ -1932,7 +2077,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         bottomShutterConnected = PaletteStyleDiagnostics.setStillShutterHandler({ [weak self] in
             guard let self, let native = self.native else { return false }
             if self.switching || self.finishingStill { return true }
-            if self.systemMode != .photo {
+            if self.pendingCameraTest { return false }
+            if self.systemMode == .panorama || self.systemNight {
                 if self.systemMode == .night { self.systemLook = self.selectedLook(native) ?? .init() }
                 self.inspectSpecial()
                 return false
@@ -2051,17 +2197,18 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         let physical = device?.activePrimaryConstituent ?? device
         let mainCamera = physical?.deviceType == .builtInWideAngleCamera && physical?.position == .back
         let resolvedFlash = PaletteStyleDiagnostics.resolvedCaptureFlashMode(in: native)
-        let requestedFlash = AVCaptureDevice.FlashMode(rawValue: resolvedFlash) ?? .off
+        let lowLight = systemMode == .night && !systemNight && sample == nil
+        let requestedFlash: AVCaptureDevice.FlashMode = lowLight ? .off : (AVCaptureDevice.FlashMode(rawValue: resolvedFlash) ?? .off)
         let flash: AVCaptureDevice.FlashMode = CameraService.supportsFlash(output.supportedFlashModes, requestedFlash) ? requestedFlash : .off
         let flashScene = output.isFlashScene
         let sceneMonitoringOff = output.photoSettingsForSceneMonitoring?.flashMode == .off
         let needsFlash = flash == .on || (flash == .auto && (flashScene || sceneMonitoringOff))
         let liveMode = PaletteStyleDiagnostics.resolvedLivePhotoMode(in: native)
-        let wantsLive = sample?.live ?? requestedLivePhoto ?? (liveMode > 0)
+        let wantsLive = !lowLight && (sample?.live ?? requestedLivePhoto ?? (liveMode > 0))
         let live = wantsLive && output.isLivePhotoCaptureEnabled && !output.isLivePhotoCaptureSuspended
         let bundle = Bundle.main.bundleIdentifier ?? ""
         let lab = bundle == "local.palettecamera.a16lab" || bundle.hasPrefix("local.palettecamera.a16lab.")
-        let nativeFirst = sample.map { !$0.useBuild71 } ?? lab
+        let nativeFirst = lowLight || (sample.map { !$0.useBuild71 } ?? lab)
         let prefersCaptureGainMap = lab && (sample?.tryCaptureGainMap ?? true) && !look.isNeutral
         let auditCapture = sample != nil || ProcessInfo.processInfo.arguments.contains("--native-camera-lab")
         if (sample?.live ?? requestedLivePhoto) == true && !live {
@@ -2258,6 +2405,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         settings.maxPhotoDimensions = output.maxPhotoDimensions
         let maximumQuality = output.maxPhotoQualityPrioritization
         settings.flashMode = flash
+        if lowLight, output.isVirtualDeviceFusionSupported { settings.isAutoVirtualDeviceFusionEnabled = true }
         settings.photoQualityPrioritization = live && maximumQuality == .quality ? .balanced : maximumQuality
         settings.isDepthDataDeliveryEnabled = output.isDepthDataDeliveryEnabled
         settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
@@ -2275,7 +2423,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                 settings.livePhotoVideoCodecType = .hevc
             }
         }
-        NativeLabLog.write(["stage":"native_capture_quality_settings","liveMode":liveMode,"liveRequested":live,
+        NativeLabLog.write(["stage":"native_capture_quality_settings","lowLight":lowLight,
+                            "boostActive":device?.isLowLightBoostEnabled ?? false,
+                            "autoFusion":settings.isAutoVirtualDeviceFusionEnabled,"liveMode":liveMode,"liveRequested":live,
                             "nativeFirst":nativeFirst,"source":source,
                             "resolvedFlashMode":resolvedFlash,"requestedFlashMode":settings.flashMode.rawValue,
                             "flashScene":flashScene,"portraitEffectSelected":portrait,
@@ -2444,6 +2594,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        restoreLowLight()
         previewTimer?.invalidate()
         previewTimer = nil
         if let native, bottomShutterConnected {

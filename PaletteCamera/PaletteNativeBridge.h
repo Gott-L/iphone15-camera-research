@@ -53,6 +53,7 @@ FOUNDATION_EXPORT void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint
 @end
 
 @interface PaletteStyleDiagnostics : NSObject
++ (NSInteger)currentPhotoMode:(UIViewController *)controller NS_SWIFT_NAME(currentPhotoMode(_:));
 + (NSDictionary<NSString *,id> *)specialState:(UIViewController *)controller NS_SWIFT_NAME(specialState(_:));
 + (BOOL)setSpecialDelegate:(nullable id)delegate controller:(UIViewController *)controller NS_SWIFT_NAME(setSpecialDelegate(_:in:));
 + (BOOL)switchPanorama:(BOOL)enabled controller:(UIViewController *)controller NS_SWIFT_NAME(switchPanorama(_:in:));

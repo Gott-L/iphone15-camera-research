@@ -9,16 +9,20 @@ enum SystemStillMode: String, CaseIterable {
     var title: String {
         switch self {
         case .photo: return "照片"
-        case .night: return "夜间 · 自动"
+        case .night: return "低光 · 系统优先"
         case .panorama: return "全景"
         }
     }
     var icon: String {
         switch self {
         case .photo: return "camera"
-        case .night: return "moon"
+        case .night: return "moon.stars"
         case .panorama: return "pano"
         }
+    }
+
+    static func supportsNight(_ state: [String:Any]) -> Bool {
+        state["isBackNightModeSupported"] as? Bool == true && state["isNightModeSupported"] as? Bool == true
     }
 
     func isReady(_ state: [String:Any]) -> Bool {
@@ -62,8 +66,9 @@ final class SystemStillReceiver: NSObject {
                 if let value = props[key], let input = Self.resource(value) { data = input; break }
             }
         }
+        let details = report
         let original = data
-        DispatchQueue.main.async { [weak self] in self?.received?(original, report) }
+        DispatchQueue.main.async { [weak self] in self?.received?(original, details) }
     }
 }
 
