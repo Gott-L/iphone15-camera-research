@@ -40,6 +40,7 @@ struct NativeCameraLab: View {
     @State private var pendingSpatial = false
     @State private var awaitingAppleCamera = false
     @State private var appleCameraLeft = false
+    @State private var showAppleHint = false
     @State private var pickReturnedStill = false
     @State private var chosenStill: PhotosPickerItem?
     @State private var importingStill = false
@@ -437,7 +438,7 @@ struct NativeCameraLab: View {
             NativeLabLog.write(["stage":"system_apple_camera_open","opened":opened])
             if !opened {
                 awaitingAppleCamera = false
-                showCaptureNotice("请用苹果相机拍夜景，回到菜单选择原片调色")
+                showAppleHint = true
             }
         }
     }
@@ -466,7 +467,13 @@ struct NativeCameraLab: View {
             } else {
                 nativeThumbnail = nil
                 await nativeLibrary.refresh(requestAccess:false)
-                showCaptureNotice("可调色副本已存入「Palette · 可调摄影风格」")
+                if let token = receipt["assetToken"] as? String,
+                   let id = SystemPhotosStyleBatch.shared.savedIdentifier(token:token),
+                   let photo = PHAsset.fetchAssets(withLocalIdentifiers:[id],options:nil).firstObject,
+                   let thumbnail = await SystemPhotos.thumbnail(photo,size:CGSize(width:240,height:240)) {
+                    nativeThumbnail = (thumbnail,id)
+                }
+                showCaptureNotice(receipt["reused"] as? Bool == true ? "已找到可调色副本，点左下角查看" : "可调色副本已保存，点左下角查看")
             }
         } catch { showCaptureNotice(error.localizedDescription) }
     }
@@ -488,8 +495,7 @@ struct NativeCameraLab: View {
                 }
             }
             Section {
-                PhotosPicker(selection:$chosenStill,matching:.all(of:[.images,.not(.livePhotos)]),
-                             preferredItemEncoding:.current,photoLibrary:.shared()) {
+                Button { pickReturnedStill = true } label: {
                     Label("选取夜景或全景原片调色",systemImage:"photo.on.rectangle")
                 }
                 Button("更多设置与工具") { showNative = false }
@@ -501,6 +507,12 @@ struct NativeCameraLab: View {
         .accessibilityLabel("拍摄模式")
         .accessibilityValue(stillMode.title)
         .disabled(importingStill)
+        .alert("用苹果相机拍夜景",isPresented:$showAppleHint) {
+            Button("已拍好，选原片") { pickReturnedStill = true }
+            Button("知道了",role:.cancel) {}
+        } message: {
+            Text("这台手机没有允许直接跳转。请在苹果相机用黄色月亮拍照，再回到此菜单选择原片调色。")
+        }
         .photosPicker(isPresented:$pickReturnedStill,selection:$chosenStill,
                       matching:.all(of:[.images,.not(.livePhotos)]),preferredItemEncoding:.current,photoLibrary:.shared())
         .onChange(of:chosenStill) { _, item in
@@ -1778,6 +1790,8 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         }
     }
     private var finishingStill = false
+    private var lastPanoramaHash: String?
+    private var lastPanoramaTime: TimeInterval = 0
     private var switching = false
 
     func inspectSpecial(command: String = "") {
@@ -1856,8 +1870,17 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
             _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
         }
         guard let input else {
-            captureStatus?("未收到完整原片，请检查系统照片")
+            if ProcessInfo.processInfo.systemUptime - lastPanoramaTime > 5 {
+                captureStatus?("未收到完整原片，请检查系统照片")
+            }
             return
+        }
+        if systemMode == .panorama {
+            let hash = SystemPhotos.hash(input)
+            let now = ProcessInfo.processInfo.systemUptime
+            guard lastPanoramaHash != hash || now - lastPanoramaTime > 15 else { return }
+            lastPanoramaHash = hash
+            lastPanoramaTime = now
         }
         let mode = systemMode
         let look = systemLook
@@ -1928,10 +1951,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        if installed { configureLowLight(systemMode == .night && !systemNight); startPreviewUpdates(); return }
+        if installed { connectAfterReturn(); configureLowLight(systemMode == .night && !systemNight); startPreviewUpdates(); return }
         installed = true
         snapshot(stage: "host_visible_before_native_init")
         DispatchQueue.main.async { [weak self] in self?.installNative() }
+    }
+
+    private func connectAfterReturn() {
+        if let native, systemMode == .panorama || systemNight {
+            _ = PaletteStyleDiagnostics.setSpecialDelegate(receiver,in:native)
+        }
     }
 
     private func installNative() {
@@ -2597,6 +2626,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         restoreLowLight()
         previewTimer?.invalidate()
         previewTimer = nil
+        if let native, systemMode == .panorama || systemNight {
+            _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
+        }
         if let native, bottomShutterConnected {
             _ = PaletteStyleDiagnostics.setStillShutterHandler(nil, in: native)
             bottomShutterConnected = false

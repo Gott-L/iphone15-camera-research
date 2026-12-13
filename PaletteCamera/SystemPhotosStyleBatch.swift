@@ -39,6 +39,12 @@ final class SystemPhotosStyleBatch:ObservableObject {
          "readOnlyAlbumMemberships": ledger.albumPlacements?.values.reduce(0) { $0 + $1.readOnlyMemberships } ?? 0,
          "liveSchemaVerified":ledger.verifiedLiveSchema.map{Int($0)} ?? 0]
     }
+    func savedIdentifier(token:String) -> String? {
+        for r in ledger.receipts.values {
+            if let id = r.outputIdentifier, SystemPhotos.token(id) == token { return id }
+        }
+        return nil
+    }
     func audit() {
         guard !running else{return}
         let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
@@ -69,6 +75,34 @@ final class SystemPhotosStyleBatch:ObservableObject {
                             "unavailableRecordedCopies":unavailable,"currentUnconfirmed":remaining])
     }
 
+    private func identicalStill(_ source: PHAsset, output: Converted, excluding key: String) async throws -> String? {
+        guard !source.mediaSubtypes.contains(.photoLive), output.pair == nil else { return nil }
+        let ids = ledger.stillCandidates(source:source.localIdentifier,excluding:key,bytes:output.photo.count)
+        guard !ids.isEmpty else { return nil }
+        let candidates = PHAsset.fetchAssets(withLocalIdentifiers:ids,options:fetchOptions())
+        if candidates.count == 0, PHPhotoLibrary.authorizationStatus(for:.readWrite) == .limited {
+            throw PhotoStoreError.photosAccessDenied
+        }
+        for i in 0..<candidates.count {
+            try Task.checkCancellation()
+            let copy = candidates.object(at:i)
+            guard !copy.mediaSubtypes.contains(.photoLive),
+                  copy.pixelWidth == source.pixelWidth, copy.pixelHeight == source.pixelHeight,
+                  let original = PHAssetResource.assetResources(for:copy).first(where:{$0.type == .photo})
+            else { continue }
+            let url = output.root.appendingPathComponent("check-\(UUID()).heic")
+            defer {try? FileManager.default.removeItem(at:url)}
+            try await SystemPhotos.writeResource(original,to:url)
+            let bytes = try Data(contentsOf:url,options:.mappedIfSafe)
+            if bytes == output.photo {
+                NativeLabLog.write(["stage":"system_still_exact_reuse","sourceToken":SystemPhotos.token(source.localIdentifier),
+                                    "assetToken":SystemPhotos.token(copy.localIdentifier),"bytes":bytes.count])
+                return copy.localIdentifier
+            }
+        }
+        return nil
+    }
+
     func prepareSystemStill(_ source: PHAsset, saveCopy: Bool) async throws -> [String: Any] {
         guard !running, loadError == nil, source.mediaType == .image,
               !source.mediaSubtypes.contains(.photoLive) else { throw PhotoStoreError.invalidRecord }
@@ -97,15 +131,27 @@ final class SystemPhotosStyleBatch:ObservableObject {
         result["hdrGainMapPreserved"] = converted.hdr
         result["rasterConverted"] = converted.raster
         result["bytes"] = converted.photo.count
+        if !saveCopy, ProcessInfo.processInfo.arguments.contains("--native-camera-lab") {
+            // Exercise the modified-date path without changing the ledger or saving any file.
+            let exact = try await identicalStill(source,output:converted,excluding:key)
+            result["earlierIdenticalCopy"] = exact != nil
+        }
         if saveCopy {
             let album = try await ensureAlbum()
             let recorded = ledger.receipts[key]?.outputIdentifier
             let identifier: String
             if let recorded, PHAsset.fetchAssets(withLocalIdentifiers: [recorded], options: fetchOptions()).firstObject != nil {
                 identifier = recorded
+                result["reused"] = true
             } else if let existing = existingOutputs(in: album)[key] {
                 identifier = existing
+                result["reused"] = true
+            } else if let exact = try await identicalStill(source,output:converted,excluding:key) {
+                identifier = exact
+                result["reused"] = true
+                result["sameContentAcrossDates"] = true
             } else {
+                result["reused"] = false
                 identifier = try await save(converted.photo, pair: nil, source: source, album: album,
                                             filename: StyleBatchLedger.filename(key))
             }
@@ -417,6 +463,11 @@ final class SystemPhotosStyleBatch:ObservableObject {
                     defer {try? FileManager.default.removeItem(at:output.root)}
                     try Task.checkCancellation()
                     let filename=pilotSchema.map{"PaletteLivePilot-s\($0)-\(key).heic"} ?? StyleBatchLedger.filename(key)
+                    if !live, pilotSchema == nil,
+                       let exact = try await identicalStill(asset,output:output,excluding:key) {
+                        try record(asset,key:key,status:"converted",output:exact,detail:"沿用已核对的可调色照片",bytes:output.photo.count)
+                        continue
+                    }
                     let saved=try await save(output.photo,pair:output.pair,source:asset,album:album,filename:filename)
                     let detail = live ? "照片及原始动态/音频保留，已添加风格轨"
                         : output.raster ? (output.hdr ? "保留 HDR 增益图的 HEIC 副本" : "SDR 转码副本")

@@ -259,6 +259,16 @@ struct StyleBatchLedger:Codable,Sendable {
     var originalArchiveIdentifier: String?
     var albumPlacements: [String: StyleBatchPlacement]?
     var receipts:[String:StyleBatchReceipt]=[:]
+    // Modification dates drift after Photos finishes indexing. Only compare
+    // previous conversions of the same original. Never match by size alone.
+    func stillCandidates(source:String, excluding key:String, bytes:Int) -> [String] {
+        var identifiers = Set<String>()
+        for r in receipts.values where r.sourceKey != key && r.status == "converted"
+                && r.sourceIdentifier == source && (r.bytes == bytes || r.bytes == 0) {
+            if let id = r.outputIdentifier, id != source { identifiers.insert(id) }
+        }
+        return identifiers.sorted()
+    }
     static func key(identifier:String,modified:Date?)->String {
         let value=identifier+"|"+(modified.map{String($0.timeIntervalSince1970)} ?? "unknown")+"|styles-v1"
         return SHA256.hash(data:Data(value.utf8)).map{String(format:"%02x",$0)}.joined()

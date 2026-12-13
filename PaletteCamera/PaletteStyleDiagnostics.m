@@ -61,6 +61,41 @@ static BOOL PaletteVoidMethod(id object, SEL selector, NSUInteger args) {
     return signature && signature.numberOfArguments == args && strcmp(signature.methodReturnType, "v") == 0;
 }
 
+// CameraUI may finish panorama persistence without a still-photo delegate
+// callback. Observe delivery only on our own viewfinder, forwarding the exact
+// original invocation, and accept files only inside the app's container.
+static char PalettePanoClientKey;
+static IMP PaletteOriginalPanoLocal;
+static void PalettePanoLocal(id vf, SEL command, id request, id result, NSError *error) {
+    id client = objc_getAssociatedObject(vf, &PalettePanoClientKey);
+    SEL receive = NSSelectorFromString(@"paletteDidFinishPanoramaAtURL:error:");
+    @try {
+        if ([client respondsToSelector:receive]) {
+            id url = PaletteRead(result, @"persistenceURL");
+            ((void(*)(id,SEL,id,id))objc_msgSend)(client,receive,
+                !error && [url isKindOfClass:NSURL.class] ? url : nil,error);
+        }
+    } @catch (__unused NSException *exception) {}
+    ((void(*)(id,SEL,id,id,id))PaletteOriginalPanoLocal)(vf,command,request,result,error);
+}
+static void PaletteObservePano(id vf, id client) {
+    Class cls = NSClassFromString(@"CAMViewfinderViewController");
+    if (!cls || ![vf isKindOfClass:cls] || !NSThread.isMainThread) return;
+    if (!client) { objc_setAssociatedObject(vf,&PalettePanoClientKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
+    SEL s = NSSelectorFromString(@"panoramaRequestDidCompleteLocalPersistence:withResponse:error:");
+    Method method = class_getInstanceMethod(cls,s);
+    NSMethodSignature *sig = [vf methodSignatureForSelector:s];
+    if (!method || !PaletteVoidMethod(vf,s,5) ||
+        [vf methodForSelector:s] != method_getImplementation(method)) return;
+    for (NSUInteger i=2;i<5;i++) if (*[sig getArgumentTypeAtIndex:i] != '@') return;
+    if (!PaletteOriginalPanoLocal) {
+        PaletteOriginalPanoLocal = method_getImplementation(method);
+        method_setImplementation(method,(IMP)PalettePanoLocal);
+    }
+    if (method_getImplementation(method) == (IMP)PalettePanoLocal)
+        objc_setAssociatedObject(vf,&PalettePanoClientKey,client,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static char PaletteStillShutterHandlerKey;
 static IMP PaletteOriginalStillShutter;
 
@@ -172,6 +207,7 @@ static NSDictionary *PaletteInputSummary(id value) {
         for (id item in modes) if ([item isKindOfClass:NSNumber.class]) [values addObject:item];
         r[@"supportedModes"] = values;
     }
+    r[@"panoLocalReceiver"] = @(objc_getAssociatedObject(vf,&PalettePanoClientKey) != nil);
     id bar = PaletteRead(vf, @"_panoramaViewController");
     if ([bar isKindOfClass:UIViewController.class]) {
         UIView *v = [bar viewIfLoaded];
@@ -196,6 +232,7 @@ static NSDictionary *PaletteInputSummary(id value) {
             *[[controller methodSignatureForSelector:save] getArgumentTypeAtIndex:2] != 'Q') return NO;
         ((void(*)(id,SEL,id))objc_msgSend)(controller,selector,delegate);
         ((void(*)(id,SEL,NSUInteger))objc_msgSend)(controller,save,delegate ? 1 : 0);
+        PaletteObservePano(PaletteRead(controller, @"viewfinderViewController"),delegate);
         return PaletteRead(controller, @"captureDelegate") == (delegate ?: NSNull.null) &&
             [PaletteRead(controller, @"persistenceBehavior") isEqual:(delegate ? @1 : @0)];
     } @catch (__unused NSException *e) { return NO; }

@@ -11,6 +11,17 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testStillCandidatesDoNotEquateDifferentAssetsOrDates() {
+        var ledger = StyleBatchLedger()
+        for (key,source,output,bytes) in [("1","a","b",10),("2","a","b",10),("3","a","c",20),
+                                           ("4","a","d",10),("5","x","y",10),("6","a","a",10)] {
+            ledger.receipts[key] = StyleBatchReceipt(sourceIdentifier:source,sourceKey:key,status:"converted",
+                                                      outputIdentifier:output,detail:"",bytes:bytes)
+        }
+        XCTAssertEqual(ledger.stillCandidates(source:"a",excluding:"4",bytes:10),["b"])
+        XCTAssertTrue(ledger.stillCandidates(source:"x",excluding:"5",bytes:10).isEmpty)
+    }
+
     func testNightNeedsActualCameraSupport() {
         XCTAssertFalse(SystemStillMode.supportsNight(["captureMode":0]))
         XCTAssertFalse(SystemStillMode.supportsNight(["isNightModeSupported":true,"isBackNightModeSupported":false]))
