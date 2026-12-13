@@ -188,9 +188,13 @@ enum StyleBatchConversion {
                    let width = properties[kCGImagePropertyPixelWidth] as? Int,
                    let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 {
                     let size = StylePorter.captureDeltaSize(width: width, height: height)
+                    // Use the editor's neutral transform and encode the actual color difference in the
+                    // residual. A learned, spatially varying field produced a green lattice on wide sweeps.
+                    let neutral = sample == "system-panorama" ? try StylePorter.neutralStillField() : nil
+                    reversalEvent["neutralPanoramaField"] = neutral != nil
                     let generated = PaletteNativeInputProbe.captureReversal(original: unstyledCapture, styled: input,
                         mapSize: CGSize(width: size.0, height: size.1), orientation: properties[kCGImagePropertyOrientation] as? Int ?? 1,
-                        includeLightMapPreview: calibrateCaptureLightMap)
+                        includeLightMapPreview: calibrateCaptureLightMap, neutralField: neutral)
                     reversalEvent["sourceErrorRGB8"] = generated["sourceErrorRGB8"]
                     reversalEvent["reversalErrorRGB8"] = generated["reversalErrorRGB8"]
                     if let coeff = generated["exportCoefficients"] as? Data, let delta = generated["deltaHEIF"] as? Data {

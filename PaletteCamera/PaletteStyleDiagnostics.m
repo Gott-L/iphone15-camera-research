@@ -198,7 +198,7 @@ static NSDictionary *PaletteInputSummary(id value) {
     [r addEntriesFromDictionary:PaletteScalars(vf, @[@"configuredCaptureMode", @"_resolvedNightMode",
         @"_resolvedNightModeControlMode", @"_isNightModeActiveForCurrentSettings", @"_isNightModeCaptureUIVisible"])];
     id caps = PaletteRead(NSClassFromString(@"CAMCaptureCapabilities"), @"capabilities");
-    [r addEntriesFromDictionary:PaletteScalars(caps, @[@"isBackPanoramaSupported", @"isBackNightModeSupported", @"isNightModeSupported"])];
+    [r addEntriesFromDictionary:PaletteScalars(caps, @[@"hostProcess", @"isBackPanoramaSupported", @"isBackNightModeSupported", @"isFrontNightModeSupported", @"isNightModeSupported"])];
     id modes = PaletteRead(vf, @"_supportedCaptureModes");
     if ([modes isKindOfClass:NSOrderedSet.class]) modes = [modes array];
     if ([modes isKindOfClass:NSSet.class]) modes = [modes allObjects];

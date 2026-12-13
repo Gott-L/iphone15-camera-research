@@ -1,4 +1,5 @@
 import AVFoundation
+import Photos
 import CoreGraphics
 import CoreImage
 import CryptoKit
@@ -20,6 +21,37 @@ final class PaletteCameraTests: XCTestCase {
         }
         XCTAssertEqual(ledger.stillCandidates(source:"a",excluding:"4",bytes:10),["b"])
         XCTAssertTrue(ledger.stillCandidates(source:"x",excluding:"5",bytes:10).isEmpty)
+    }
+
+    func testAppleReturnNeedsDepartureAndRecentSource() {
+        let now = Date()
+        var trip = AppleCameraVisit(started:now)
+        let end = now.addingTimeInterval(9)
+        XCTAssertFalse(trip.valid(at:end))
+        trip.departed = true
+        XCTAssertTrue(trip.contains(now.addingTimeInterval(4),until:end))
+        XCTAssertFalse(trip.contains(now.addingTimeInterval(-1),until:end))
+        XCTAssertFalse(trip.contains(now.addingTimeInterval(10),until:end))
+        XCTAssertFalse(trip.contains(nil,until:end))
+        XCTAssertFalse(trip.valid(at:now.addingTimeInterval(601)))
+        XCTAssertFalse(trip.valid(at:now.addingTimeInterval(-1)))
+    }
+
+    func testAppleReturnExcludesUnsupportedMedia() {
+        XCTAssertTrue(AppleCameraVisit.eligible([.photoHDR]))
+        XCTAssertFalse(AppleCameraVisit.eligible([.photoLive,.photoHDR]))
+        XCTAssertFalse(AppleCameraVisit.eligible(.photoScreenshot))
+        XCTAssertFalse(AppleCameraVisit.eligible(.photoPanorama))
+    }
+
+    func testPanoramaNeutralTransformUsesValidatedStillProfile() throws {
+        let field = try StylePorter.neutralStillField()
+        XCTAssertEqual(field.count,51840)
+        let values = field.withUnsafeBytes { raw in
+            (0..<25920).map { raw.loadUnaligned(fromByteOffset:$0*2,as:UInt16.self) }
+        }
+        XCTAssertEqual(Set(values),Set<UInt16>([0,0x3c00]))
+        XCTAssertEqual(values.filter {$0 == 0x3c00}.count,2592)
     }
 
     func testNightNeedsActualCameraSupport() {

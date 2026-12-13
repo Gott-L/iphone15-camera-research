@@ -24,7 +24,8 @@ FOUNDATION_EXPORT void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint
 @interface PaletteNativeInputProbe : NSObject
 + (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size
     orientation:(NSInteger)orientation includeLightMapPreview:(BOOL)includePreview
-    NS_SWIFT_NAME(captureReversal(original:styled:mapSize:orientation:includeLightMapPreview:));
+    neutralField:(nullable NSData *)neutral
+    NS_SWIFT_NAME(captureReversal(original:styled:mapSize:orientation:includeLightMapPreview:neutralField:));
 + (NSDictionary<NSString *, id> *)runWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(run(log:));
 + (NSDictionary<NSString *, id> *)renderWithLog:(void (^)(NSDictionary<NSString *, id> *))eventLogger NS_SWIFT_NAME(render(log:));
 + (NSDictionary<NSString *, id> *)verifyStyleDeltaFixture:(NSData *)fixture NS_SWIFT_NAME(verifyStyleDelta(fixture:));

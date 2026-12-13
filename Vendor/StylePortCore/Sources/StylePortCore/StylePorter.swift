@@ -149,6 +149,17 @@ public struct StylePortResult: Sendable {
 }
 
 public struct StylePorter: Sendable {
+    /// This is the same identity field used for a neutral SDR import.
+    public static func neutralStillField() throws -> Data {
+        let donor = try DonorProfileLoader.load(named: "48-12")
+        guard let payload = donor.retainedPayloads[donor.manifest.donorStylesItem],
+              let fields = try PropertyListSerialization.propertyList(from: Data(payload),format:nil) as? [String:Any],
+              let field = fields["1"] as? Data, field.count == 51840 else {
+            throw StylePortError.invalidData("Invalid neutral still field")
+        }
+        return field
+    }
+
     public static func captureDeltaSize(width: Int, height: Int) -> (Int, Int) {
         Graft.styleDeltaSize(width: width, height: height) ?? Graft.fittedStyleDeltaSize(width: width, height: height)
     }

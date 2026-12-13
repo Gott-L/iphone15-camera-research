@@ -38,8 +38,13 @@ struct NativeCameraLab: View {
     @State private var pendingMovie: CaptureMode?
     @State private var activeMovie: CaptureMode?
     @State private var pendingSpatial = false
-    @State private var awaitingAppleCamera = false
-    @State private var appleCameraLeft = false
+    private struct NightCandidate: Identifiable {
+        let id: String
+        let image: UIImage
+    }
+    @State private var cameraVisit: AppleCameraVisit?
+    @State private var suggestion: NightCandidate?
+    @State private var checkingNight = false
     @State private var showAppleHint = false
     @State private var pickReturnedStill = false
     @State private var chosenStill: PhotosPickerItem?
@@ -283,6 +288,8 @@ struct NativeCameraLab: View {
                 nativeLiveEnabled = false
                 log(["stage": "native_controller_dismissed_and_flags_restored"])
                 stillMode = .photo
+                cameraVisit = nil
+                suggestion = nil
                 if let target = pendingMovie {
                     pendingMovie = nil
                     activeMovie = target
@@ -325,12 +332,11 @@ struct NativeCameraLab: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { metadataAudit.cancel() }
-            if awaitingAppleCamera, phase == .background { appleCameraLeft = true }
-            if awaitingAppleCamera, appleCameraLeft, phase == .active {
-                awaitingAppleCamera = false
-                appleCameraLeft = false
-                pickReturnedStill = true
-                log(["stage":"system_apple_camera_return"])
+            if phase == .background { cameraVisit?.departed = true }
+            if phase == .active, let visit = cameraVisit, visit.departed {
+                cameraVisit = nil
+                guard showNative, visit.valid(at: Date()) else {return}
+                Task { await checkAppleReturn(visit, end: Date()) }
             }
         }
     }
@@ -431,16 +437,51 @@ struct NativeCameraLab: View {
     }
 
     private func openAppleNight() {
-        guard !awaitingAppleCamera, let url = URL(string:"camera://") else { return }
-        awaitingAppleCamera = true
-        appleCameraLeft = false
-        UIApplication.shared.open(url,options:[:]) { opened in
-            NativeLabLog.write(["stage":"system_apple_camera_open","opened":opened])
-            if !opened {
-                awaitingAppleCamera = false
-                showAppleHint = true
-            }
+        guard !importingStill, !checkingNight, review == nil else { return }
+        cameraVisit = AppleCameraVisit(started:Date())
+        showAppleHint = true
+        log(["stage":"system_apple_camera_wait"])
+    }
+
+    @MainActor private func checkAppleReturn(_ visit: AppleCameraVisit, end: Date) async {
+        guard !checkingNight, !importingStill, showNative, review == nil else {return}
+        checkingNight = true
+        defer {checkingNight = false}
+        showAppleHint = false
+        // Allow PhotoKit to publish the completed asset. Do not guess if the user took several.
+        try? await Task.sleep(for:.milliseconds(850))
+        guard !Task.isCancelled, showNative, scenePhase == .active, review == nil else {return}
+        if let asset = visit.suggestedAsset(until:end),
+           let photo = await SystemPhotos.thumbnail(asset,size:CGSize(width:900,height:900),fullPreview:true),
+           showNative, scenePhase == .active, review == nil {
+            log(["stage":"system_apple_camera_return","suggested":true,
+                 "sourceToken":SystemPhotos.token(asset.localIdentifier)])
+            suggestion = NightCandidate(id:asset.localIdentifier,image:photo)
+        } else if showNative, scenePhase == .active, review == nil {
+            log(["stage":"system_apple_camera_return","suggested":false])
+            pickReturnedStill = true
         }
+    }
+
+    @ViewBuilder private func nightConfirmation(_ candidate: NightCandidate) -> some View {
+        VStack(spacing:18) {
+            Text("给这张照片添加摄影风格？").font(.headline)
+            Image(uiImage:candidate.image).resizable().scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius:12))
+            Text("保留原片，另存一张可在「照片」中调色的副本。").font(.footnote)
+            Button("添加风格并查看") {
+                suggestion = nil
+                Task { await convertStill(identifier:candidate.id) }
+            }.buttonStyle(.borderedProminent)
+            Button("选其他照片") {
+                suggestion = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for:.milliseconds(450))
+                    if showNative { pickReturnedStill = true }
+                }
+            }
+            Button("取消", role:.cancel) { suggestion = nil }
+        }.padding(24).presentationDetents([.large])
     }
 
     private func chooseStillMode(_ mode: SystemStillMode, command: String = "") {
@@ -450,11 +491,11 @@ struct NativeCameraLab: View {
         }
     }
 
-    private func convertPickedStill(_ item: PhotosPickerItem) async {
+    @MainActor private func convertStill(identifier: String?) async {
         guard !importingStill else { return }
         importingStill = true
         defer { importingStill = false; chosenStill = nil }
-        guard let id = item.itemIdentifier,
+        guard let id = identifier,
               let source = PHAsset.fetchAssets(withLocalIdentifiers:[id],options:nil).firstObject else {
             showCaptureNotice("请允许读取所选照片")
             return
@@ -462,25 +503,28 @@ struct NativeCameraLab: View {
         do {
             showCaptureNotice("正在准备原尺寸可调色副本")
             let receipt = try await SystemPhotosStyleBatch.shared.prepareSystemStill(source,saveCopy:true)
-            if receipt["alreadyCompatible"] as? Bool == true {
-                showCaptureNotice("原片已支持摄影风格")
-            } else {
-                nativeThumbnail = nil
-                await nativeLibrary.refresh(requestAccess:false)
-                if let token = receipt["assetToken"] as? String,
-                   let id = SystemPhotosStyleBatch.shared.savedIdentifier(token:token),
-                   let photo = PHAsset.fetchAssets(withLocalIdentifiers:[id],options:nil).firstObject,
-                   let thumbnail = await SystemPhotos.thumbnail(photo,size:CGSize(width:240,height:240)) {
-                    nativeThumbnail = (thumbnail,id)
-                }
-                showCaptureNotice(receipt["reused"] as? Bool == true ? "已找到可调色副本，点左下角查看" : "可调色副本已保存，点左下角查看")
+            let ready = receipt["alreadyCompatible"] as? Bool == true
+            let identifier = ready ? id : (receipt["assetToken"] as? String).flatMap {
+                SystemPhotosStyleBatch.shared.savedIdentifier(token:$0)
+            }
+            var event = receipt
+            event["stage"] = "system_apple_import"
+            log(event)
+            guard let resultID = identifier,
+                  let result = PHAsset.fetchAssets(withLocalIdentifiers:[resultID],options:nil).firstObject,
+                  let preview = await SystemPhotos.thumbnail(result,size:CGSize(width:320,height:320))
+            else { showCaptureNotice("请在系统照片中查看成片");return }
+            nativeThumbnail = (preview,resultID)
+            if showNative, scenePhase == .active, review == nil {
+                try? await Task.sleep(for:.milliseconds(400))
+                if showNative, scenePhase == .active {openCaptureReview()}
             }
         } catch { showCaptureNotice(error.localizedDescription) }
     }
 
     private var modeMenu: some View {
         Menu {
-            Button { openAppleNight() } label: { Label("夜间 · 打开苹果相机",systemImage:"moon.fill") }
+            Button { openAppleNight() } label: { Label("夜间 · 用苹果相机拍摄",systemImage:"moon.fill") }
             ForEach(SystemStillMode.allCases,id:\.rawValue) { mode in
                 Button { chooseStillMode(mode) } label: {
                     Label(mode.title,systemImage:stillMode == mode ? "checkmark" : mode.icon)
@@ -495,7 +539,7 @@ struct NativeCameraLab: View {
                 }
             }
             Section {
-                Button { pickReturnedStill = true } label: {
+                Button { cameraVisit = nil; pickReturnedStill = true } label: {
                     Label("选取夜景或全景原片调色",systemImage:"photo.on.rectangle")
                 }
                 Button("更多设置与工具") { showNative = false }
@@ -506,17 +550,19 @@ struct NativeCameraLab: View {
         }
         .accessibilityLabel("拍摄模式")
         .accessibilityValue(stillMode.title)
-        .disabled(importingStill)
+        .disabled(importingStill || checkingNight)
+        .sheet(item:$suggestion) { candidate in nightConfirmation(candidate) }
         .alert("用苹果相机拍夜景",isPresented:$showAppleHint) {
-            Button("已拍好，选原片") { pickReturnedStill = true }
-            Button("知道了",role:.cancel) {}
+            Button("准备好了") { showCaptureNotice("请打开苹果相机，拍好后返回") }
+            Button("已拍好，选原片") { cameraVisit = nil; pickReturnedStill = true }
+            Button("取消",role:.cancel) { cameraVisit = nil }
         } message: {
-            Text("这台手机没有允许直接跳转。请在苹果相机用黄色月亮拍照，再回到此菜单选择原片调色。")
+            Text("从控制中心或主屏幕打开苹果「相机」，选照片和 1×。等月亮变黄再拍，倒计时结束后回到这里。10 分钟内返回可确认新照片。")
         }
         .photosPicker(isPresented:$pickReturnedStill,selection:$chosenStill,
                       matching:.all(of:[.images,.not(.livePhotos)]),preferredItemEncoding:.current,photoLibrary:.shared())
         .onChange(of:chosenStill) { _, item in
-            if let item { Task { await convertPickedStill(item) } }
+            if let item { cameraVisit = nil; Task { await convertStill(identifier:item.itemIdentifier) } }
         }
     }
 
@@ -877,7 +923,7 @@ struct NativeCameraLab: View {
         nativeProcessor.startInputs(rendering: rendering)
     }
 
-    private func replaySystemStill(key: String, test: UUID, cast: String) async {
+    private func replaySystemStill(key: String, test: UUID, cast: String, save: Bool) async {
         var logItem: [String:Any] = ["stage":"system_pano_replay","commandID":test.uuidString,
                                      "sourceToken":key,"cast":cast]
         defer { log(logItem) }
@@ -907,6 +953,15 @@ struct NativeCameraLab: View {
             logItem["outputSHA256"] = SystemPhotos.hash(output.data)
             logItem["sourceSHA256"] = SystemPhotos.hash(bytes)
             logItem["hdr"] = output.hdrPreserved
+            if save, cast == "Colorful", onCameraExit == nil, ProcessInfo.processInfo.arguments.contains("--native-camera-lab") {
+                let marker = "panorama-check-"+SystemPhotos.hash(output.data)
+                if UserDefaults.standard.bool(forKey:marker) { return }
+                let identifier = try await SystemPhotos.savePhoto(output.data,filename:"PalettePanoTest-"+test.uuidString+".heic",pairedVideo:nil)
+                UserDefaults.standard.set(true,forKey:marker)
+                logItem["assetToken"] = SystemPhotos.token(identifier)
+                logItem["panorama"] = PHAsset.fetchAssets(withLocalIdentifiers:[identifier],options:nil)
+                    .firstObject?.mediaSubtypes.contains(.photoPanorama) == true
+            }
         } catch { logItem["error"] = error.localizedDescription }
     }
 
@@ -957,11 +1012,17 @@ struct NativeCameraLab: View {
             if !showNative, !showSoftware, !specialVideoRecording, !showSpatialViewfinder, !spatialVideoRecording,
                supportsSpatialExperiment, let key = command["sourceToken"], key.count == 64, let test = UUID(uuidString:id),
                let cast = command["cast"], ["Standard","Colorful"].contains(cast) {
-                Task { await replaySystemStill(key:key, test:test, cast:cast) }
+                Task { await replaySystemStill(key:key, test:test, cast:cast, save:command["save"] == "true") }
             }
         case "systemShutter": host?.triggerSpecial()
         case "testLocalDelivery": host?.testLocalCameraDelivery()
         case "appleNightCamera": if showNative { openAppleNight() }
+        case "testNightReturn":
+            if showNative, onCameraExit == nil, let seconds = command["since"].flatMap(Double.init),
+               seconds.isFinite, (0...600).contains(Date().timeIntervalSince1970 - seconds) {
+                let visit = AppleCameraVisit(started:Date(timeIntervalSince1970:seconds),departed:true)
+                Task { await checkAppleReturn(visit,end:Date()) }
+            }
         case "snapshot": host?.snapshot(stage: "usb_requested_snapshot")
         case "sessionOn", "sessionOff": host?.setAutomaticSession(action == "sessionOn")
         case "showStylePicker": host?.showStylePicker()
@@ -1801,7 +1862,9 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
         state["commandID"] = command
         state["requestedMode"] = systemMode.rawValue
         state["ready"] = systemMode.isReady(state)
-        state["usingSystemNight"] = systemMode == .night && systemNight
+        state["nightRouteAvailable"] = systemNight
+        state["usingSystemNight"] = systemMode == .night && systemNight &&
+            state["_isNightModeActiveForCurrentSettings"] as? Bool == true
         state["lowLightOnly"] = systemMode == .night && !systemNight
         state["previewRunning"] = PaletteStyleDiagnostics.preview(for:native)?.session?.isRunning == true
         NativeLabLog.write(state)

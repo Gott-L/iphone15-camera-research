@@ -4,6 +4,40 @@ import Photos
 import StylePortCore
 import UIKit
 
+/// A foreground interruption alone (Control Center, an alert) is not a round trip.
+/// The time window is only a suggestion filter. It is never proof of Night Mode.
+struct AppleCameraVisit {
+    let started: Date
+    var departed = false
+    func valid(at end:Date) -> Bool {
+        let elapsed = end.timeIntervalSince(started)
+        return departed && elapsed >= 0 && elapsed <= 600
+    }
+    func contains(_ date:Date?, until end:Date) -> Bool {
+        guard valid(at:end), let date else {return false}
+        return started <= date && date <= end
+    }
+    static func eligible(_ kind: PHAssetMediaSubtype) -> Bool {
+        kind.intersection([.photoLive,.photoScreenshot,.photoPanorama]).isEmpty
+    }
+    func suggestedAsset(until end:Date) -> PHAsset? {
+        guard valid(at:end), PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized else {return nil}
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format:"creationDate >= %@ AND creationDate <= %@",started as NSDate,end as NSDate)
+        options.includeHiddenAssets = false
+        options.includeAssetSourceTypes = [.typeUserLibrary]
+        options.fetchLimit = 2
+        let assets = PHAsset.fetchAssets(with:.image,options:options)
+        guard assets.count == 1, let asset = assets.firstObject, !asset.isHidden,
+              contains(asset.creationDate,until:end), Self.eligible(asset.mediaSubtypes),
+              let photo = PHAssetResource.assetResources(for:asset).first(where:{$0.type == .photo}),
+              photo.originalFilename.hasPrefix("IMG_"),
+              ["heic","jpg","jpeg"].contains((photo.originalFilename as NSString).pathExtension.lowercased())
+        else {return nil}
+        return asset
+    }
+}
+
 enum SystemStillMode: String, CaseIterable {
     case photo, night, panorama
     var title: String {
@@ -104,7 +138,7 @@ enum SystemStillRenderer {
             let renderer = CameraStyleRendering()
             result = try renderer.editableCameraStill(original, selection:look,mainCamera:true,
                 reuseNativeProcessing:true,includeCaptureReversal:true,tryCaptureGainMap:sourceHDR,
-                calibrateLightMap:sourceHDR,preservePortraitLightMap:false,sample:"system-special",fullResolution:true)
+                calibrateLightMap:sourceHDR,preservePortraitLightMap:false,sample:"system-panorama",fullResolution:true)
         }
         guard try dimensions(result.data) == dims else {throw StyleBatchError.sizeMismatch}
         guard !sourceHDR || StyleBatchConversion.hdrGainMap(result.data) != nil else {throw StyleBatchError.hdrGainMapChanged}

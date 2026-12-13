@@ -798,7 +798,9 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
             NSData *data = inputs[role];
             if (![data isKindOfClass:NSData.class] || data.length == 0) return @{@"reason":@"Missing photo component", @"role":role};
             CIImage *image = [CIImage imageWithData:data options:@{kCIImageApplyOrientationProperty:@YES}];
-            if (!image || CGRectIsEmpty(image.extent) || image.extent.size.width > 8192 || image.extent.size.height > 8192)
+            CGFloat edgeLimit = capture && inputs[@"storedCoefficients"] ? 16384 : 8192;
+            if (!image || CGRectIsEmpty(image.extent) || image.extent.size.width > edgeLimit ||
+                image.extent.size.height > edgeLimit || image.extent.size.width * image.extent.size.height > 68000000)
                 return @{@"reason":@"Invalid photo component", @"role":role};
             images[role] = image;
         }
@@ -866,7 +868,11 @@ static NSDictionary *PNIPhotoReverse(NSDictionary *inputs) {
             }
             NSError *error = nil;
             NSData *coefficients = existing;
-            if ([inputs[@"learn"] boolValue]) {
+            if (capture && existing) {
+                if (![existing isKindOfClass:NSData.class] || existing.length != (size_t)grid.width*(size_t)grid.height*2)
+                    return @{@"reason":@"Unexpected neutral coefficient dimensions"};
+                result[@"exportCoefficients"] = existing;
+            } else if ([inputs[@"learn"] boolValue]) {
                 CIImage *learned = [learner learnStyleFromInputThumbnail:thumbStyled targetThumbnail:thumbOriginal
                     colorSpace:space configuration:config tuningParameters:tuning error:&error];
                 if (!learned || !CGSizeEqualToSize(learned.extent.size, grid)) {
@@ -1000,10 +1006,13 @@ static NSArray *PNINV12Error(CVPixelBufferRef buffer, NSData *reference) {
 }
 
 + (NSDictionary<NSString *, id> *)captureReversalFrom:(NSData *)original styled:(NSData *)styled mapSize:(CGSize)size
-                                        orientation:(NSInteger)orientation includeLightMapPreview:(BOOL)includePreview {
-    return PNIPhotoReverse(@{@"capture":@YES, @"learn":@YES, @"mapSize":[NSValue valueWithCGSize:size],
+                                        orientation:(NSInteger)orientation includeLightMapPreview:(BOOL)includePreview
+                                        neutralField:(NSData *)neutral {
+    NSMutableDictionary *input = [@{@"capture":@YES, @"learn":@YES, @"mapSize":[NSValue valueWithCGSize:size],
         @"orientation":@(orientation), @"includeLightMapPreview":@(includePreview),
-        @"originalImage":original, @"styledImage":styled});
+        @"originalImage":original, @"styledImage":styled} mutableCopy];
+    if (neutral) input[@"storedCoefficients"] = neutral;
+    return PNIPhotoReverse(input);
 }
 + (NSDictionary<NSString *, id> *)learnMovieFrameFrom:(CVPixelBufferRef)source styled:(CVPixelBufferRef)styled {
     @autoreleasepool {
