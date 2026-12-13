@@ -4,6 +4,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CameraHomeView: View {
+    var initialMovie: CaptureMode? = nil
+    var returnToStill: (() -> Void)? = nil
+    @State private var appliedMovie = false
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraService()
     @StateObject private var model = CaptureModel()
@@ -172,6 +175,10 @@ struct CameraHomeView: View {
                 }
             }
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, !layoutPreview {
+                if let initialMovie, !appliedMovie {
+                    appliedMovie = true
+                    camera.setMode(initialMovie)
+                }
                 camera.start()
             }
             await model.reloadRecords()
@@ -197,7 +204,7 @@ struct CameraHomeView: View {
             else if pendingRecord == nil, pendingSystemAsset == nil, model.editor == nil { camera.start() }
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { cancelCountdown() } }
-        .onDisappear { nativeComparisonTask?.cancel(); cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
+        .onDisappear { if initialMovie != nil { camera.stop() }; nativeComparisonTask?.cancel(); cancelCountdown(); UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
@@ -426,7 +433,10 @@ struct CameraHomeView: View {
     private var modePicker: some View {
         HStack(spacing: 13) {
             ForEach(CaptureMode.allCases) { mode in
-                Button { camera.setMode(mode) } label: {
+                Button {
+                    if mode == .photo, let returnToStill { camera.stop(); returnToStill() }
+                    else { camera.setMode(mode) }
+                } label: {
                     Text(mode.label).font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(camera.mode == mode ? .yellow : .white)
                         .lineLimit(1).minimumScaleFactor(0.75)

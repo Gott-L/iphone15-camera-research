@@ -11,6 +11,20 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testSystemCaptureModeRejectsUnconfirmedSwitch() {
+        XCTAssertFalse(SystemStillMode.panorama.isReady([:]))
+        XCTAssertFalse(SystemStillMode.panorama.isReady(["captureMode":0]))
+        XCTAssertTrue(SystemStillMode.panorama.isReady(["captureMode":3]))
+        XCTAssertTrue(SystemStillMode.night.isReady(["captureMode":0]))
+        XCTAssertFalse(SystemStillMode.night.isReady(["captureMode":3]))
+    }
+
+    func testSystemCaptureRejectsNonImagesAndRemoteURLs() {
+        XCTAssertNil(SystemStillReceiver.resource(URL(string:"https://example.org/test.heic")!))
+        XCTAssertNil(SystemStillReceiver.resource(Data(repeating:0,count:4096)))
+        XCTAssertThrowsError(try SystemStillRenderer.dimensions(Data()))
+    }
+
     func testSpatialWriterDrainsVideoWhenPCMIsBlocked() {
         var cursor = SpatialWriterCursor(count: 90, sound: true)
         for i in 0..<90 {

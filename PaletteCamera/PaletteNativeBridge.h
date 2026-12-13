@@ -53,6 +53,10 @@ FOUNDATION_EXPORT void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint
 @end
 
 @interface PaletteStyleDiagnostics : NSObject
++ (NSDictionary<NSString *,id> *)specialState:(UIViewController *)controller NS_SWIFT_NAME(specialState(_:));
++ (BOOL)setSpecialDelegate:(nullable id)delegate controller:(UIViewController *)controller NS_SWIFT_NAME(setSpecialDelegate(_:in:));
++ (BOOL)switchPanorama:(BOOL)enabled controller:(UIViewController *)controller NS_SWIFT_NAME(switchPanorama(_:in:));
++ (BOOL)triggerSystemPhoto:(UIViewController *)controller NS_SWIFT_NAME(triggerSystemPhoto(_:));
 + (NSDictionary<NSString *, id> *)inspectPhoto:(AVCapturePhoto *)photo NS_SWIFT_NAME(inspect(photo:));
 + (NSDictionary<NSString *, id> *)inspectSample:(CMSampleBufferRef)sample NS_SWIFT_NAME(inspect(sample:));
 + (NSDictionary<NSString *, id> *)inspectController:(UIViewController *)controller NS_SWIFT_NAME(inspect(controller:));

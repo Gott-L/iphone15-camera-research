@@ -650,7 +650,7 @@ final class CameraStyleRendering {
                              skinMatte: CIImage? = nil, live: Bool = false, liveSkin: LiveSkinProtection? = nil,
                              reuseNativeProcessing: Bool = true, includeCaptureReversal: Bool = true,
                              tryCaptureGainMap: Bool, requireGainMapStrategy: Bool = false,
-                             calibrateLightMap: Bool, preservePortraitLightMap: Bool, sample: String) throws -> StyleBatchOutput {
+                             calibrateLightMap: Bool, preservePortraitLightMap: Bool, sample: String, fullResolution: Bool = false) throws -> StyleBatchOutput {
         var protectedSkin = false
         let rendered = reuseNativeProcessing && selection.isNeutral ? data : try still(
             data, selection: selection, nativeCapture: true, mainCamera: mainCamera, skinMatte: skinMatte,
@@ -662,7 +662,7 @@ final class CameraStyleRendering {
         let output = try StyleBatchConversion.convert(rendered, date: nil, livePhoto: live, preservePhotoGraph: true,
             captureStyle: captureStyle, unstyledCapture: includeCaptureReversal && !selection.isNeutral ? data : nil,
             calibrateCaptureLightMap: calibrateLightMap, increaseLightMapHighlights: !preservePortraitLightMap && !protectedSkin,
-            sample: sample)
+            sample: sample, fullResolution: fullResolution)
         if calibrateLightMap && !selection.isNeutral {
             NativeLabLog.write(["stage":"a16_capture_light_map_policy", "sample":sample,
                                 "outputSHA256":SystemPhotos.hash(output.data), "protectedSkin":protectedSkin,

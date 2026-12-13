@@ -455,6 +455,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "F1B63FA00115C53FB877AF7E";
 		};
+		"F50872121B7C9CC36249F6E9" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "PaletteCamera/SystemStillCapture.swift";
+			"sourceTree" = "SOURCE_ROOT";
+		};
+		"9F4107D2FC678298A82CF594" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "F50872121B7C9CC36249F6E9";
+		};
 		"F09FDA32B58879CCC2E80A53" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -525,6 +535,7 @@
 				"F428C47829821B00D2118160",
 				"CCF050AAB01BCFF20CC383F7",
 				"F1B63FA00115C53FB877AF7E",
+				"F50872121B7C9CC36249F6E9",
 				"F09FDA32B58879CCC2E80A53",
 				"26B218C7DCF93851B877590A",
 				"BDC7110A82A8726352455D9A",
@@ -581,6 +592,7 @@
 				"18370CB74745836019F01626",
 				"06FFB94D6AD0B80506DA9EDC",
 				"4DCEAA11B4FC1D7CC083231C",
+				"9F4107D2FC678298A82CF594",
 				"225A3497F005150DDBC813A4",
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
@@ -986,7 +998,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "129";
+				"CURRENT_PROJECT_VERSION" = "130";
 			};
 			"name" = "Debug";
 		};
@@ -1003,7 +1015,7 @@
 					"@executable_path/Frameworks",
 				);
 				"MARKETING_VERSION" = "1.0";
-				"CURRENT_PROJECT_VERSION" = "129";
+				"CURRENT_PROJECT_VERSION" = "130";
 			};
 			"name" = "Release";
 		};

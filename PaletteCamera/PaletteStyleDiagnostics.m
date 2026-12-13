@@ -148,6 +148,67 @@ static NSDictionary *PaletteInputSummary(id value) {
 }
 
 @implementation PaletteStyleDiagnostics
+
+// Fixed operations on this app's embedded CameraUI controller only. The 23C55
+// viewfinder compares the graph's mode to 3 for the panorama overlay.
++ (NSDictionary *)specialState:(UIViewController *)controller {
+    id vf = PaletteRead(controller, @"viewfinderViewController");
+    NSMutableDictionary *r = [PaletteScalars(controller, @[@"captureMode", @"captureDevice",
+        @"persistenceBehavior", @"isCapturingPhoto", @"livePhotoMode"]) mutableCopy];
+    [r addEntriesFromDictionary:PaletteScalars(vf, @[@"configuredCaptureMode", @"_resolvedNightMode",
+        @"_resolvedNightModeControlMode", @"_isNightModeActiveForCurrentSettings", @"_isNightModeCaptureUIVisible"])];
+    id caps = PaletteRead(NSClassFromString(@"CAMCaptureCapabilities"), @"capabilities");
+    [r addEntriesFromDictionary:PaletteScalars(caps, @[@"isBackPanoramaSupported", @"isBackNightModeSupported", @"isNightModeSupported"])];
+    id modes = PaletteRead(vf, @"_supportedCaptureModes");
+    if ([modes isKindOfClass:NSOrderedSet.class]) modes = [modes array];
+    if ([modes isKindOfClass:NSSet.class]) modes = [modes allObjects];
+    if ([modes isKindOfClass:NSArray.class]) {
+        NSMutableArray *values = [NSMutableArray array];
+        for (id item in modes) if ([item isKindOfClass:NSNumber.class]) [values addObject:item];
+        r[@"supportedModes"] = values;
+    }
+    id delegate = PaletteRead(controller, @"captureDelegate");
+    r[@"receiver"] = delegate == NSNull.null ? @"none" : NSStringFromClass([delegate class]);
+    return r;
+}
+
++ (BOOL)setSpecialDelegate:(id)delegate controller:(UIViewController *)controller {
+    @try {
+        SEL selector = NSSelectorFromString(@"setCaptureDelegate:");
+        id old = PaletteRead(controller, @"captureDelegate");
+        if (old == delegate) return YES;
+        if ((delegate && old != NSNull.null) || !PaletteVoidMethod(controller, selector, 3) ||
+            *[[controller methodSignatureForSelector:selector] getArgumentTypeAtIndex:2] != '@') return NO;
+        ((void(*)(id,SEL,id))objc_msgSend)(controller,selector,delegate);
+        return PaletteRead(controller, @"captureDelegate") == (delegate ?: NSNull.null);
+    } @catch (__unused NSException *e) { return NO; }
+}
+
++ (BOOL)switchPanorama:(BOOL)enabled controller:(UIViewController *)controller {
+    @try {
+        NSDictionary *state = [self specialState:controller];
+        if (enabled && (![state[@"isBackPanoramaSupported"] isEqual:@YES] ||
+            ([state[@"supportedModes"] count] && ![state[@"supportedModes"] containsObject:@3]))) return NO;
+        SEL s = NSSelectorFromString(@"configureForCaptureMode:captureDevice:");
+        NSMethodSignature *sig = [controller methodSignatureForSelector:s];
+        if (!PaletteVoidMethod(controller,s,4) || *[sig getArgumentTypeAtIndex:2] != 'q' ||
+            *[sig getArgumentTypeAtIndex:3] != 'q') return NO;
+        NSNumber *device = state[@"captureDevice"];
+        if (![device isKindOfClass:NSNumber.class]) return NO;
+        ((void(*)(id,SEL,NSInteger,NSInteger))objc_msgSend)(controller,s,enabled ? 3 : 0,device.integerValue);
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
++ (BOOL)triggerSystemPhoto:(UIViewController *)controller {
+    @try {
+        SEL s = NSSelectorFromString(@"capturePhoto");
+        NSMethodSignature *sig = [controller methodSignatureForSelector:s];
+        if (sig.numberOfArguments != 2 || !strchr("Bc", *sig.methodReturnType)) return NO;
+        return ((BOOL(*)(id,SEL))objc_msgSend)(controller,s);
+    } @catch (__unused NSException *e) { return NO; }
+}
+
 + (NSDictionary *)inspectPhoto:(AVCapturePhoto *)photo {
     id privateMetadata = PaletteRead(photo, @"privateClientMetadata");
     BOOL privatePresent = privateMetadata && privateMetadata != NSNull.null;
