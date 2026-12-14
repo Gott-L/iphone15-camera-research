@@ -12,6 +12,21 @@ import XCTest
 @testable import PaletteCamera
 
 final class PaletteCameraTests: XCTestCase {
+    func testSystemLowLightUsesHardwareBounds() {
+        let normal = CMTime(value:1,timescale:30)
+        let hardware = CMTime(value:1,timescale:4)
+        let half = CMTime(value:1,timescale:2)
+        XCTAssertEqual(LowLightExposure.limit(current:normal,minTime:normal,maxTime:hardware),hardware)
+        XCTAssertEqual(LowLightExposure.limit(current:normal,minTime:normal,maxTime:CMTime(value:2,timescale:1)),half)
+        XCTAssertNil(LowLightExposure.limit(current:half,minTime:normal,maxTime:half))
+        XCTAssertNil(LowLightExposure.limit(current:.invalid,minTime:normal,maxTime:hardware))
+        XCTAssertNil(LowLightExposure.limit(current:normal,minTime:half,maxTime:normal))
+    }
+
+    func testSweepRepairRejectsNonPhoto() {
+        XCTAssertThrowsError(try StylePorter.repairingPanoramaField(Data("not a photo".utf8)))
+    }
+
     func testStillCandidatesDoNotEquateDifferentAssetsOrDates() {
         var ledger = StyleBatchLedger()
         for (key,source,output,bytes) in [("1","a","b",10),("2","a","b",10),("3","a","c",20),

@@ -160,6 +160,28 @@ public struct StylePorter: Sendable {
         return field
     }
 
+    /// Patch only a unique, contiguous still field in an existing styles item.
+    /// Never rewrite offsets, the primary image or the capture's style record.
+    public static func repairingPanoramaField(_ original: Data) throws -> Data {
+        let bytes = original.stylePortBytes
+        let graph = try HEIF.discover(bytes)
+        guard let item = graph.stylesItem else { throw StylePortError.invalidData("Missing style item") }
+        let payload = Data(try HEIF.extractItem(bytes, locations: graph.locations, itemID: item))
+        let identity = try neutralStillField()
+        guard let fields = try PropertyListSerialization.propertyList(from: payload, format:nil) as? [String:Any],
+              let field = fields["1"] as? Data, field.count == identity.count, field != identity,
+              let inside = payload.range(of:field), inside == payload.range(of:field,options:.backwards),
+              let location = original.range(of:payload), location == original.range(of:payload,options:.backwards)
+        else { throw StylePortError.invalidData("No unique legacy field") }
+        var result = original
+        let start = location.lowerBound + payload.distance(from:payload.startIndex,to:inside.lowerBound)
+        result.replaceSubrange(start..<(start + field.count), with:identity)
+        let checked = Data(try HEIF.extractItem(result.stylePortBytes, locations:graph.locations,itemID:item))
+        guard let reparsed = try PropertyListSerialization.propertyList(from:checked,format:nil) as? [String:Any],
+              reparsed["1"] as? Data == identity else { throw StylePortError.invalidData("Field verification failed") }
+        return result
+    }
+
     public static func captureDeltaSize(width: Int, height: Int) -> (Int, Int) {
         Graft.styleDeltaSize(width: width, height: height) ?? Graft.fittedStyleDeltaSize(width: width, height: height)
     }

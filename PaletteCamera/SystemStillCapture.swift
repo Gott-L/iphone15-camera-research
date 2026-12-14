@@ -43,7 +43,7 @@ enum SystemStillMode: String, CaseIterable {
     var title: String {
         switch self {
         case .photo: return "照片"
-        case .night: return "低光 · 系统优先"
+        case .night: return "低光 · 自动慢快门"
         case .panorama: return "全景"
         }
     }
@@ -143,5 +143,86 @@ enum SystemStillRenderer {
         guard try dimensions(result.data) == dims else {throw StyleBatchError.sizeMismatch}
         guard !sourceHDR || StyleBatchConversion.hdrGainMap(result.data) != nil else {throw StyleBatchError.hdrGainMapChanged}
         return result
+    }
+}
+
+enum LowLightExposure {
+    static func limit(current: CMTime, minTime: CMTime, maxTime: CMTime) -> CMTime? {
+        guard current.isNumeric, minTime.isNumeric, maxTime.isNumeric,
+              current.seconds > 0, minTime.seconds > 0, minTime <= maxTime else {return nil}
+        let target = min(maxTime,CMTime(value:1,timescale:2))
+        return target >= minTime && target > current ? target : nil
+    }
+}
+
+/// Explicit sweep provenance only. Never infer a panorama from an arbitrary wide image.
+@MainActor enum SweepLibrary {
+    static let albumKey = "palette.sweep.album.v1"
+    static let title = "Palette · 全景"
+    static func asset(_ id:String) -> PHAsset? {
+        PHAsset.fetchAssets(withLocalIdentifiers:[id],options:nil).firstObject
+    }
+    static func contains(_ id:String, in album:PHAssetCollection) -> Bool {
+        guard let photo = asset(id) else {return false}
+        return PHAsset.fetchAssets(in:album,options:nil).contains(photo)
+    }
+    static func file(_ id:String) async -> [String:Any] {
+        var receipt:[String:Any] = ["stage":"system_still_album","assetToken":SystemPhotos.token(id),"filed":false]
+        defer { NativeLabLog.write(receipt) }
+        guard PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized, let image = asset(id),
+              image.mediaType == .image, !image.isHidden else {return receipt}
+        receipt["photoPanorama"] = image.mediaSubtypes.contains(.photoPanorama)
+        if let smart = PHAssetCollection.fetchAssetCollections(with:.smartAlbum,subtype:.smartAlbumPanoramas,options:nil).firstObject {
+            receipt["smartAlbum"] = contains(id,in:smart)
+        }
+        let defaults = UserDefaults.standard
+        let existing = defaults.string(forKey:albumKey).flatMap {
+            PHAssetCollection.fetchAssetCollections(withLocalIdentifiers:[$0],options:nil).firstObject
+        }
+        if let existing, contains(id,in:existing) {
+            receipt["filed"] = true
+            receipt["existing"] = true
+            return receipt
+        }
+        do {
+            var key = existing?.localIdentifier
+            try await PHPhotoLibrary.shared().performChanges {
+                if let existing {
+                    PHAssetCollectionChangeRequest(for:existing)?.addAssets([image] as NSArray)
+                } else {
+                    let create = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle:title)
+                    key = create.placeholderForCreatedAssetCollection.localIdentifier
+                    create.addAssets([image] as NSArray)
+                }
+            }
+            if let key, let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers:[key],options:nil).firstObject {
+                defaults.set(key,forKey:albumKey)
+                receipt["filed"] = contains(id,in:album)
+                receipt["count"] = PHAsset.fetchAssets(in:album,options:nil).count
+            }
+        } catch {receipt["albumError"] = error.localizedDescription}
+        return receipt
+    }
+
+    static func repair(_ photo:PHAsset, expected:String? = nil) async throws -> String {
+        guard photo.mediaType == .image, !photo.isHidden, photo.pixelWidth > photo.pixelHeight,
+              photo.mediaSubtypes.intersection([.photoLive,.photoScreenshot]).isEmpty else {throw StyleBatchError.invalidOutput}
+        let original = try await SystemPhotos.original(photo)
+        defer {try? FileManager.default.removeItem(at:original.fileURL.deletingLastPathComponent())}
+        let input = original.data
+        let hash = SystemPhotos.hash(input)
+        guard expected == nil || hash == expected else {throw StyleBatchError.readbackMismatch}
+        let marker = "palette.sweep.repaired." + hash
+        if let saved = UserDefaults.standard.string(forKey:marker), asset(saved) != nil {return saved}
+        let output = try await Task.detached(priority:.userInitiated) {
+            let repaired = try StylePorter.repairingPanoramaField(input)
+            guard repaired.count == input.count,
+                  try SystemStillRenderer.dimensions(repaired) == SystemStillRenderer.dimensions(input)
+            else {throw StyleBatchError.sizeMismatch}
+            return repaired
+        }.value
+        let id = try await SystemPhotos.savePhoto(output,filename:"PaletteSweep-\(UUID()).heic")
+        UserDefaults.standard.set(id,forKey:marker)
+        return id
     }
 }
