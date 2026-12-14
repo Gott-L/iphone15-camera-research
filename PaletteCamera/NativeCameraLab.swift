@@ -1862,12 +1862,17 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
     private var systemMode: SystemStillMode = .photo
     private var systemLook = CameraStyleSelection()
     private var systemNight = false
+    private var ownedNightOutput: AVCapturePhotoOutput?
+    private var directNight = false
     private var savedExposure: (AVCaptureDevice, AVCaptureDevice.Format, CMTime, CMTime)?
     private var savedLowLightBoost: (AVCaptureDevice, Bool)?
     var syncMode: ((SystemStillMode) -> Void)?
     private var lastModeCheck: TimeInterval = 0
     private var pendingCameraTest = false
     private func restoreLowLight() {
+        if let output = ownedNightOutput { PaletteStyleDiagnostics.endNightOutput(output) }
+        ownedNightOutput = nil
+        directNight = false
         if let (camera,format,old,ours) = savedExposure, (try? camera.lockForConfiguration()) != nil {
             if camera.activeFormat === format, camera.activeMaxExposureDuration == ours {
                 camera.activeMaxExposureDuration = old
@@ -1890,6 +1895,16 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
               let session = PaletteStyleDiagnostics.preview(for:native)?.session,
               let device = session.inputs.compactMap({ ($0 as? AVCaptureDeviceInput)?.device })
                 .first(where:{$0.hasMediaType(.video)}) else {return}
+        if device.position == .back, let output = session.outputs.compactMap({$0 as? AVCapturePhotoOutput}).first {
+            var probe = PaletteStyleDiagnostics.nightOutput(output,device:device,enable:true)
+            probe["stage"] = "system_lowlight_output"
+            NativeLabLog.write(probe)
+            if probe["enabled"] as? Bool == true && probe["previous"] as? Bool == false {
+                ownedNightOutput = output
+            }
+            directNight = probe["ready"] as? Bool == true
+            if directNight {return}
+        }
         if device.isLowLightBoostSupported, (try? device.lockForConfiguration()) != nil {
             savedLowLightBoost = (device,device.automaticallyEnablesLowLightBoostWhenAvailable)
             device.automaticallyEnablesLowLightBoostWhenAvailable = true
@@ -1994,7 +2009,7 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                     if updated["receiver"] as? String == NSStringFromClass(SystemStillReceiver.self) {
                         _ = PaletteStyleDiagnostics.setSpecialDelegate(nil,in:native)
                     }
-                    captureStatus?(mode == .photo ? "照片" : "低光自动曝光 · 请拿稳手机，已关闭闪光和实况")
+                    captureStatus?(mode == .photo ? "照片" : (directNight ? "系统夜景请求 · 请拿稳手机" : "低光自动曝光 · 请拿稳手机，已关闭闪光和实况"))
                 } else if panorama { captureStatus?("沿箭头扫宽一些，短幅也会收进 Palette 全景相簿") }
                 else { captureStatus?("光线不足时由系统自动决定夜间曝光") }
             } else { captureStatus?("模式切换失败，请先切回后置主摄") }
@@ -2622,6 +2637,26 @@ final class NativeCameraHost: UIViewController, UIGestureRecognizerDelegate {
                             "sample":sample?.directory.lastPathComponent ?? "",
                             "skinAvailable":output.availableSemanticSegmentationMatteTypes.contains(.skin),
                             "skinRequested":settings.enabledSemanticSegmentationMatteTypes.contains(.skin)])
+        if lowLight, directNight, let device, device.position == .back {
+            var info = PaletteStyleDiagnostics.nightOutput(output,device:device,enable:false)
+            info["stage"] = "system_lowlight_submission"
+            if info["ready"] as? Bool == true {
+                // A separate request leaves our regular settings untouched on synchronous rejection.
+                let night = AVCapturePhotoSettings(from:settings)
+                job.nightRequest = true
+                pendingPhoto = job
+                if PaletteStyleDiagnostics.submitNight(night,output:output,delegate:job) {
+                    info["accepted"] = true
+                    info["captureID"] = night.uniqueID
+                    NativeLabLog.write(info)
+                    status("正在拍摄 · 请保持稳定")
+                    return
+                }
+                job.nightRequest = false
+                info["accepted"] = false
+            }
+            NativeLabLog.write(info)
+        }
         pendingPhoto = job
         status("正在拍摄")
         output.capturePhoto(with: settings, delegate: job)
@@ -3004,6 +3039,16 @@ private final class NativeStylePhoto: NSObject, AVCapturePhotoCaptureDelegate {
         let coverTime: CMTime
     }
     private let finish: (Data?, CIImage?, Motion?, Error?) -> Void
+    var nightRequest = false
+    func photoOutput(_ output:AVCapturePhotoOutput, willBeginCaptureFor resolvedSettings:AVCaptureResolvedPhotoSettings) {
+        guard nightRequest else {return}
+        var info = PaletteStyleDiagnostics.nightHints(resolvedSettings)
+        info["stage"] = "system_lowlight_resolved"
+        info["captureID"] = resolvedSettings.uniqueID
+        let duration = resolvedSettings.photoProcessingTimeRange.duration
+        if duration.isNumeric {info["processingDuration"] = duration.seconds}
+        NativeLabLog.write(info)
+    }
     private var photoData: Data?
     private var skin: CIImage?
     private var movie: Motion?

@@ -54,6 +54,10 @@ FOUNDATION_EXPORT void PaletteSetCinematicFocus(AVCaptureDevice *device, CGPoint
 @end
 
 @interface PaletteStyleDiagnostics : NSObject
++ (NSDictionary<NSString *,id> *)nightOutput:(AVCapturePhotoOutput *)output device:(AVCaptureDevice *)device enable:(BOOL)enable NS_SWIFT_NAME(nightOutput(_:device:enable:));
++ (void)endNightOutput:(AVCapturePhotoOutput *)output NS_SWIFT_NAME(endNightOutput(_:));
++ (BOOL)submitNight:(AVCapturePhotoSettings *)settings output:(AVCapturePhotoOutput *)output delegate:(id)delegate NS_SWIFT_NAME(submitNight(_:output:delegate:));
++ (NSDictionary<NSString *,id> *)nightHints:(id)resolved NS_SWIFT_NAME(nightHints(_:));
 + (NSInteger)currentPhotoMode:(UIViewController *)controller NS_SWIFT_NAME(currentPhotoMode(_:));
 + (NSDictionary<NSString *,id> *)specialState:(UIViewController *)controller NS_SWIFT_NAME(specialState(_:));
 + (BOOL)setSpecialDelegate:(nullable id)delegate controller:(UIViewController *)controller NS_SWIFT_NAME(setSpecialDelegate(_:in:));

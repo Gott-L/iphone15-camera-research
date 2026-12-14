@@ -182,7 +182,77 @@ static NSDictionary *PaletteInputSummary(id value) {
     return @{@"present":@([value isKindOfClass:NSDictionary.class]), @"fields":fields, @"visited":@(visited)};
 }
 
+// CameraUI's captureDigitalFlashModeForNightMode: maps Off / Min / Max to 0 / 1 / 2.
+// This SPI is optional. Do not change capability reports or enable unadvertised modes.
+static BOOL PaletteNightSet(id target, NSString *name, NSInteger value, BOOL boolean) {
+    SEL sel = NSSelectorFromString(name);
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    if (!sig || sig.numberOfArguments != 3 || sig.methodReturnType[0] != 'v' ||
+        [sig getArgumentTypeAtIndex:2][0] != (boolean ? 'B' : 'q')) return NO;
+    if (boolean) ((void (*)(id,SEL,BOOL))objc_msgSend)(target,sel,(BOOL)value);
+    else ((void (*)(id,SEL,NSInteger))objc_msgSend)(target,sel,value);
+    return YES;
+}
+
+static NSInteger PaletteAdvertisedNight(id output) {
+    id modes = PaletteRead(output,@"supportedDigitalFlashModes");
+    if (![modes isKindOfClass:NSArray.class] || ![modes containsObject:@0]) return 0;
+    return [modes containsObject:@2] ? 2 : ([modes containsObject:@1] ? 1 : 0);
+}
+
 @implementation PaletteStyleDiagnostics
++ (NSDictionary *)nightOutput:(AVCapturePhotoOutput *)output device:(AVCaptureDevice *)device enable:(BOOL)enable {
+    NSMutableDictionary *r = [NSMutableDictionary dictionary];
+    @try {
+        id format = PaletteRead(device.activeFormat,@"isDigitalFlashSupported");
+        r[@"format"] = [format isEqual:@YES] ? @YES : @NO;
+        NSInteger requested = PaletteAdvertisedNight(output);
+        r[@"advertised"] = @(requested);
+        id previous = PaletteRead(output,@"isDigitalFlashCaptureEnabled");
+        r[@"previous"] = @([previous isEqual:@YES]);
+        if (enable && device.position == AVCaptureDevicePositionBack && requested &&
+            [format isEqual:@YES] && [previous isEqual:@NO]) {
+            PaletteNightSet(output,@"setDigitalFlashCaptureEnabled:",1,YES);
+        }
+        BOOL enabled = [PaletteRead(output,@"isDigitalFlashCaptureEnabled") isEqual:@YES];
+        r[@"enabled"] = @(enabled);
+        r[@"ready"] = @(enabled && requested && [format isEqual:@YES]);
+        [r addEntriesFromDictionary:PaletteScalars(output,@[@"digitalFlashStatus"])];
+        id times = PaletteRead(output,@"digitalFlashExposureTimes");
+        if ([times isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *values = [NSMutableDictionary dictionary];
+            for (id key in times) {
+                id time = times[key];
+                if ([time isKindOfClass:NSNumber.class] && isfinite([time doubleValue]))
+                    values[[key description]] = time;
+                else if ([time isKindOfClass:NSValue.class] && !strcmp([time objCType],@encode(CMTime))) {
+                    double seconds = CMTimeGetSeconds([time CMTimeValue]);
+                    if (isfinite(seconds)) values[[key description]] = @(seconds);
+                }
+            }
+            r[@"times"] = values;
+        }
+    } @catch (NSException *e) {r[@"exception"] = e.name;}
+    return r;
+}
++ (void)endNightOutput:(AVCapturePhotoOutput *)output {
+    @try { PaletteNightSet(output,@"setDigitalFlashCaptureEnabled:",0,YES); }
+    @catch (NSException *e) { }
+}
++ (BOOL)submitNight:(AVCapturePhotoSettings *)settings output:(AVCapturePhotoOutput *)output delegate:(id)delegate {
+    @try {
+        NSInteger mode = PaletteAdvertisedNight(output);
+        if (!mode || ![PaletteRead(output,@"isDigitalFlashCaptureEnabled") isEqual:@YES] ||
+            settings.flashMode != AVCaptureFlashModeOff || settings.livePhotoMovieFileURL || settings.rawPhotoPixelFormatType ||
+            !PaletteNightSet(settings,@"setDigitalFlashMode:",mode,NO) ||
+            ![PaletteRead(settings,@"digitalFlashMode") isEqual:@(mode)]) return NO;
+        [output capturePhotoWithSettings:settings delegate:delegate];
+        return YES;
+    } @catch (NSException *e) {return NO;}
+}
++ (NSDictionary *)nightHints:(id)resolved {
+    return PaletteScalars(resolved,@[@"digitalFlashUserInterfaceHints",@"isFlashEnabled",@"isHDREnabled"]);
+}
 
 // Fixed operations on this app's embedded CameraUI controller only. The 23C55
 // viewfinder compares the graph's mode to 3 for the panorama overlay.
